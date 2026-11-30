@@ -1,11 +1,15 @@
-![WinStateDiag](assets/github-header.png)
+![WinDiag — диагностика Windows и оборудования](assets/windiag-banner.jpg)
 
-# WinStateDiag
+# WinDiag
+
+[WinDiag 1.12 — исходный код кандидата и инструкции сборки](https://github.com/AlexHDman/WinStateDiag/tree/release/v1.12) · [Снимок v1.2.11](https://github.com/AlexHDman/WinStateDiag/tree/v1.2.11)
+
+## WinStateDiag v1.1 · документация основной ветки
 
 **Portable read-only diagnostic center for Windows**
 EN: *Windows System Diagnostics Center* · RU: *Диагностический центр состояния Windows*
 
-Current version: **v1.1** · Windows 10 / 11 x64 · portable, no installer
+Version documented on `main`: **v1.1** · Windows 10 / 11 x64 · portable, no installer
 
 > WinStateDiag **diagnoses and reports**. It does **not** repair Windows and never runs repair commands automatically.
 
@@ -110,4 +114,3 @@ Real WinStateDiag v0.4.0 sessions on Windows.
 ![WinStateDiag v0.4.0 real diagnostic session](assets/screenshots/WinStateDiag-v0.4.0-real-01-v2.jpg)
 
 ![WinStateDiag v0.4.0 real diagnostic session](assets/screenshots/WinStateDiag-v0.4.0-real-02.jpg)
-
