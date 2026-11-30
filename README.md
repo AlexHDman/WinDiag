@@ -2,6 +2,29 @@
 
 # WinDiag
 
+Портативный центр диагностики Windows от EXPC. Три вкладки объединяют проверку системы, тестирование оборудования и инструменты обслуживания.
+
+## Интерфейс WinDiag 1.26
+
+Нажми на миниатюру, чтобы открыть снимок в полном размере.
+
+<table>
+<tr><th colspan="3">РУС</th></tr>
+<tr>
+<td align="center"><a href="assets/screenshots/v1.26/ru-diagnostics.jpg"><img src="assets/screenshots/v1.26/ru-diagnostics-thumb.jpg" width="210" alt="Диагностика · RU"></a><br>Диагностика</td>
+<td align="center"><a href="assets/screenshots/v1.26/ru-hardware.jpg"><img src="assets/screenshots/v1.26/ru-hardware-thumb.jpg" width="210" alt="Оборудование · RU"></a><br>Оборудование</td>
+<td align="center"><a href="assets/screenshots/v1.26/ru-repair.jpg"><img src="assets/screenshots/v1.26/ru-repair-thumb.jpg" width="210" alt="Ремонт · RU"></a><br>Ремонт</td>
+</tr>
+<tr><th colspan="3">EN</th></tr>
+<tr>
+<td align="center"><a href="assets/screenshots/v1.26/en-diagnostics.jpg"><img src="assets/screenshots/v1.26/en-diagnostics-thumb.jpg" width="210" alt="Diagnostics · EN"></a><br>Diagnostics</td>
+<td align="center"><a href="assets/screenshots/v1.26/en-hardware.jpg"><img src="assets/screenshots/v1.26/en-hardware-thumb.jpg" width="210" alt="Hardware · EN"></a><br>Hardware</td>
+<td align="center"><a href="assets/screenshots/v1.26/en-repair.jpg"><img src="assets/screenshots/v1.26/en-repair-thumb.jpg" width="210" alt="Repair · EN"></a><br>Repair</td>
+</tr>
+</table>
+
+**Диагностика** показывает ход 14 проверок. **Оборудование** объединяет показания датчиков, тест SSD/NVMe и анализ дампов. В разделе **Ремонт** доступны портативные утилиты и история их запуска.
+
 [WinDiag 1.12 — исходный код кандидата и инструкции сборки](https://github.com/AlexHDman/WinStateDiag/tree/release/v1.12) · [Снимок v1.2.11](https://github.com/AlexHDman/WinStateDiag/tree/v1.2.11)
 
 ## WinStateDiag v1.1 · документация основной ветки
@@ -106,11 +129,3 @@ Windows 10 / 11 x64, без установки, один файл `WinStateDiag.
 **Отчёт**: одна накопительная ZIP-папка на компьютер и дату в `Reports\`, внутри — `manifest.json` (машиночитаемое описание модулей, файлов и результатов глубоких проверок). После проверки итогового ZIP в папке отчёта остаётся только он; при любой ошибке все файлы сохраняются.
 
 **Анализ отчёта с помощью ИИ:** при загрузке ZIP в ChatGPT, Claude, Gemini или другой ИИ используйте готовый **[`AI_ANALYSIS_PROMPT.md`](AI_ANALYSIS_PROMPT.md)**. Он задаёт правильный порядок анализа всего архива, сопоставление данных между файлами, отделение актуальных проблем от старых событий и системного шума, а также требует подтверждать существенные выводы конкретными данными отчёта.
-
-## Real screenshots / Реальные скриншоты
-
-Real WinStateDiag v0.4.0 sessions on Windows.
-
-![WinStateDiag v0.4.0 real diagnostic session](assets/screenshots/WinStateDiag-v0.4.0-real-01-v2.jpg)
-
-![WinStateDiag v0.4.0 real diagnostic session](assets/screenshots/WinStateDiag-v0.4.0-real-02.jpg)
