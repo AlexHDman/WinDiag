@@ -16,7 +16,7 @@
 //!
 //! Read-only: this only formats evidence already collected.
 
-use crate::crash_dump::{Confidence, DebuggerStatus, DumpAnalysis, DumpKind, Inventory};
+use crate::crash_dump::{DebuggerStatus, DumpAnalysis, DumpKind, Inventory};
 use crate::incidents::LiveKernelReport;
 
 /// The single source of every crash counter (item 40).
@@ -234,7 +234,7 @@ fn minutes(iso: &str) -> Option<i64> {
 fn strongest_analysis(analyses: &[DumpAnalysis]) -> Option<&DumpAnalysis> {
     analyses
         .iter()
-        .filter(|a| matches!(a.confidence, Confidence::High | Confidence::Medium))
+        .filter(|a| a.explain(false).driver.is_some())
         .max_by_key(|a| a.confidence)
 }
 
@@ -291,14 +291,38 @@ pub fn build(inv: &Inventory, analyses: &[DumpAnalysis], ru: bool) -> Report {
                 "No BSOD or unexpected shutdowns; live kernel reports present (Windows recovered by itself).",
             ),
         )
+    } else if !inv.notes.is_empty() {
+        // v1.1 RC: an unreadable source is not "no crashes".
+        (
+            Level::Attention,
+            if ru {
+                format!(
+                    "BSOD и неожиданных отключений за {} дн. не найдено, но сбор неполный: {}.",
+                    crate::incidents::WINDOW_DAYS,
+                    inv.notes.join("; ")
+                )
+            } else {
+                format!(
+                    "No BSOD or unexpected shutdowns found in {} days, but the collection is incomplete: {}.",
+                    crate::incidents::WINDOW_DAYS,
+                    inv.notes.join("; ")
+                )
+            },
+        )
     } else {
         (
             Level::Ok,
-            t(
-                ru,
-                "BSOD, неожиданных отключений и живых отчётов ядра за 60 дней не обнаружено.",
-                "No BSOD, unexpected shutdowns or live kernel reports in 60 days.",
-            ),
+            if ru {
+                format!(
+                    "BSOD, неожиданных отключений и живых отчётов ядра за {} дн. не обнаружено.",
+                    crate::incidents::WINDOW_DAYS
+                )
+            } else {
+                format!(
+                    "No BSOD, unexpected shutdowns or live kernel reports in {} days.",
+                    crate::incidents::WINDOW_DAYS
+                )
+            },
         )
     };
 
@@ -625,7 +649,11 @@ pub fn build(inv: &Inventory, analyses: &[DumpAnalysis], ru: bool) -> Report {
     }
 
     // --- ЧТО ПРОВЕРИТЬ (item 48) -----------------------------------------
-    let mut checks: Vec<String> = Vec::new();
+    let mut checks: Vec<String> = analyses
+        .first()
+        .map(|a| a.explain(ru).next)
+        .into_iter()
+        .collect();
     if let Some(a) = best {
         let m = module_label(a).unwrap_or_default();
         let target = match a.software_owner() {

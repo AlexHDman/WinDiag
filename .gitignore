@@ -8,6 +8,7 @@
 # Diagnostic reports / runtime state (real machine data — never commit)
 /Reports/
 /reports/
+/.WinStateDiag-work/
 **/Reports/
 *.zip
 WinStateDiag.lang
@@ -47,6 +48,10 @@ Thumbs.db
 # only their licence / notice files are tracked.
 /third_party/*/lib/
 /third_party/*/packages/
+/third_party/lhm-expc-source/
+/third_party/powerlab-sampler/target/
+/third_party/powerlab-hardware-helper/bin/
+/third_party/powerlab-hardware-helper/obj/
 /third_party/*.jpg
 # Generated previews / caches
 /assets/expc-header-logo-full.png
@@ -62,3 +67,14 @@ __pycache__/
 
 # Power telemetry research: raw probe output names the machine - local only.
 /research/power_telemetry/logs/
+
+# Private field originals: use separately generated synthetic fixtures for publication.
+/scripts/fixtures/v1.2.11/
+
+# Local secrets and field captures
+.env
+.env.*
+*.pfx
+*.p12
+*.dmp
+*.evtx

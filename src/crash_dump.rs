@@ -140,6 +140,15 @@ impl Inventory {
         }
     }
 
+    /// v1.1 RC: nothing was found but a source could not be read (dump
+    /// folder, MEMORY.DMP, CrashControl, System log). "No dumps / no events"
+    /// is then not "no crashes".
+    pub fn is_incomplete_none(&self) -> bool {
+        self.state() == CrashState::NoCrashes
+            && self.unexpected_shutdowns == 0
+            && !self.notes.is_empty()
+    }
+
     /// Dumps to analyze: newest minidumps first (BugCheck-linked ones are
     /// naturally among them), at most [`MAX_ANALYZED_DUMPS`].
     pub fn analysis_queue(&self) -> Vec<&DumpFile> {
@@ -199,8 +208,8 @@ pub fn parse_wer_bugcheck(text: &str) -> Option<(u32, Vec<u64>)> {
     let params = rest
         .trim_end_matches(')')
         .split(',')
-        .filter(|p| !p.trim().is_empty())
-        .filter_map(hex)
+        // Keep only the proven prefix. A missing argument cannot shift Arg2 into Arg1.
+        .map_while(hex)
         .collect();
     Some((code, params))
 }
@@ -210,16 +219,23 @@ pub fn parse_wer_bugcheck(text: &str) -> Option<(u32, Vec<u64>)> {
 pub const INVENTORY_PS1: &str = r#"$ErrorActionPreference = 'Continue'
 # v1.0.1: the same 30-day window as EXPC stage 07 (incidents::WINDOW_DAYS).
 $since = (Get-Date).AddDays(-30)
+$notes = @()
+# v1.1 RC: "no matching events" is an empty result; any other read failure
+# is a collection gap and is kept as a note (never a silent "no crashes").
+function Note-LogError($what, $err) {
+    if ([string]$err.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') {
+        $script:notes += ('System log not readable (' + $what + '): ' + $err.Exception.Message)
+    }
+}
 $bc = @()
 try {
     $bc += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; Id=1001; StartTime=$since } -ErrorAction Stop | ForEach-Object {
         [PSCustomObject]@{ t = $_.TimeCreated.ToString('s'); src = 'WER1001'; p = @($_.Properties | ForEach-Object { [string]$_.Value }) } })
-} catch { }
+} catch { Note-LogError 'WER 1001' $_ }
 try {
     $bc += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$since } -ErrorAction Stop | ForEach-Object {
         [PSCustomObject]@{ t = $_.TimeCreated.ToString('s'); src = 'KP41'; p = @($_.Properties | Select-Object -First 5 | ForEach-Object { [string]$_.Value }) } })
-} catch { }
-$notes = @()
+} catch { Note-LogError 'Kernel-Power 41' $_ }
 $dirs = @()
 $fullPath = ''
 try {
@@ -290,9 +306,9 @@ if (-not $cdb -and $env:LOCALAPPDATA) {
 # System / Application events of the 10 minutes before it. Read-only.
 $raw = @()
 try { $raw += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-    [PSCustomObject]@{ t = $_.TimeCreated; src = 'KP41'; code = [string](@($_.Properties)[0].Value) } }) } catch { }
+    [PSCustomObject]@{ t = $_.TimeCreated; src = 'KP41'; code = [string](@($_.Properties)[0].Value) } }) } catch { Note-LogError 'Kernel-Power 41 (incidents)' $_ }
 try { $raw += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='EventLog'; Id=6008; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-    [PSCustomObject]@{ t = $_.TimeCreated; src = 'EL6008'; code = '0' } }) } catch { }
+    [PSCustomObject]@{ t = $_.TimeCreated; src = 'EL6008'; code = '0' } }) } catch { Note-LogError 'EventLog 6008' $_ }
 $groups = New-Object System.Collections.Generic.List[object]
 foreach ($e in @($raw | Sort-Object t -Descending)) {
     $g = $null
@@ -462,7 +478,7 @@ pub fn parse_inventory(stdout: &str) -> Option<Inventory> {
                         time: time.clone(),
                         source: BugcheckSource::KernelPower41,
                         code: code as u32,
-                        params: (1..5).filter_map(num).collect(),
+                        params: (1..5).map_while(num).collect(),
                         dump_path: None,
                     }),
                     _ => None,
@@ -662,6 +678,7 @@ impl SymbolStatus {
 /// Fields extracted from `!analyze -v` output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedAnalysis {
+    pub bugcheck_arguments: [Option<String>; 4],
     pub bugcheck_code: Option<u32>,
     pub bugcheck_name: Option<String>,
     pub bugcheck_parameters: Vec<String>,
@@ -775,12 +792,14 @@ pub fn parse_analyze_output(text: &str) -> ParsedAnalysis {
             }
         } else if let Some(v) = field(t, "BUGCHECK_STR") {
             first(&mut p.bugcheck_name, v);
-        } else if let Some(n) = (1..=4).find(|n| t.starts_with(&format!("BUGCHECK_P{n}"))) {
-            if let Some(v) = field(t, &format!("BUGCHECK_P{n}"))
-                && p.bugcheck_parameters.len() < 4
-            {
-                p.bugcheck_parameters.push(v.to_string());
-            }
+        } else if let Some((index, value)) = (1..=4).find_map(|n| {
+            field(t, &format!("BUGCHECK_P{n}"))
+                .or_else(|| field(t, &format!("Arg{n}")))
+                .and_then(|v| v.split([',', ' ', '\t']).next())
+                .filter(|v| hex_argument(v).is_some())
+                .map(|v| (n - 1, v))
+        }) {
+            first(&mut p.bugcheck_arguments[index], value);
         } else if let Some(v) = field(t, "FAILURE_BUCKET_ID") {
             // The explicit field wins over the KEY_VALUES echo.
             p.failure_bucket_id = Some(v.to_string());
@@ -812,8 +831,17 @@ pub fn parse_analyze_output(text: &str) -> ParsedAnalysis {
                 i += 1;
             }
             continue;
-        } else if is_bugcheck_banner(t) && p.bugcheck_name.is_none() {
-            p.bugcheck_name = t.split_whitespace().next().map(str::to_string);
+        } else if is_bugcheck_banner(t) {
+            let mut words = t.split_whitespace();
+            if let Some(name) = words.next() {
+                first(&mut p.bugcheck_name, name);
+            }
+            if p.bugcheck_code.is_none() {
+                p.bugcheck_code = words
+                    .next()
+                    .and_then(|n| hex_argument(n.trim_matches(['(', ')'])))
+                    .and_then(|n| u32::try_from(n).ok());
+            }
         } else {
             let l = t.to_ascii_lowercase();
             if l.contains("symbols can not be loaded")
@@ -844,8 +872,26 @@ pub fn parse_analyze_output(text: &str) -> ParsedAnalysis {
         p.process_name = Some(full);
         p.process_name_truncated = truncated;
     }
+    if let Some(end) = p.bugcheck_arguments.iter().rposition(Option::is_some) {
+        p.bugcheck_parameters = p.bugcheck_arguments[..=end]
+            .iter()
+            .map(|arg| arg.clone().unwrap_or_else(|| "—".into()))
+            .collect();
+    }
     p
 }
+
+fn hex_argument(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(&s.replace('`', ""), 16).ok()
+}
+
+#[path = "crash_narrative.rs"]
+mod narrative;
 
 /// The value of `KEY:` anywhere in a line (the key must start a word).
 fn raw_field(lines: &[String], key: &str) -> Option<String> {
@@ -1230,6 +1276,24 @@ pub fn confidence(
         return Confidence::Low;
     }
     let corroborated = linked.iter().any(|l| l.priority <= 3);
+    let explicated = parsed
+        .probably_caused_by
+        .as_deref()
+        .is_some_and(|v| module_stem(v) == module)
+        || parsed.failure_bucket_id.as_deref().is_some_and(|bucket| {
+            bucket_module(bucket).as_deref() == Some(&module)
+                || bucket
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("_image_{module}.sys"))
+        })
+        || (corroborated
+            && parsed
+                .image_name
+                .as_deref()
+                .is_some_and(|i| module_stem(i) == module));
+    if !explicated {
+        return Confidence::Low;
+    }
     match (corroborated, parsed.symbol_status()) {
         (true, SymbolStatus::Ok) => Confidence::High,
         (true, _) => Confidence::Medium,
@@ -1237,17 +1301,9 @@ pub fn confidence(
     }
 }
 
-/// Memory diagnostics are recommended (never concluded) for memory
-/// corruption, generic kernel corruption, 0x139 without a third-party
-/// culprit, memory-manager bugchecks and low-confidence results.
-pub fn recommend_memory_test(code: Option<u32>, parsed: &ParsedAnalysis, conf: Confidence) -> bool {
-    let third_party = parsed
-        .implicated_module()
-        .is_some_and(|m| !is_generic_module(&m));
-    parsed.memory_corruption()
-        || matches!(code, Some(0x1A | 0x4E | 0x12B))
-        || (code == Some(0x139) && !third_party)
-        || conf == Confidence::Low
+/// Memory diagnostics require positive evidence of corruption or a memory-related stop.
+fn recommend_memory_test(code: Option<u32>, parsed: &ParsedAnalysis) -> bool {
+    parsed.memory_corruption() || matches!(code, Some(0x1A | 0x4E | 0x12B))
 }
 
 // ---------------------------------------------------------------------
@@ -1291,8 +1347,7 @@ impl DumpAnalysis {
             conf = Confidence::ParserIncomplete;
         }
         let code = parsed.bugcheck_code.or(bugcheck.as_ref().map(|b| b.code));
-        let memory =
-            status == AnalysisStatus::Completed && recommend_memory_test(code, &parsed, conf);
+        let memory = status == AnalysisStatus::Completed && recommend_memory_test(code, &parsed);
         Self {
             dump,
             bugcheck,
@@ -1338,6 +1393,22 @@ impl DumpAnalysis {
 
     /// The module shown to the user: a specific module, or nothing when
     /// the cause is not determined (ntoskrnl is never blamed alone).
+    pub fn bugcheck_argument(&self, index: usize) -> Option<u64> {
+        self.parsed
+            .bugcheck_arguments
+            .get(index)
+            .and_then(Option::as_deref)
+            .and_then(hex_argument)
+            .or_else(|| {
+                self.bugcheck
+                    .as_ref()
+                    .filter(|event| Some(event.code) == self.bugcheck_code())?
+                    .params
+                    .get(index)
+                    .copied()
+            })
+    }
+
     pub fn probable_module(&self) -> Option<String> {
         match self.confidence {
             Confidence::High | Confidence::Medium => self
@@ -1472,7 +1543,7 @@ pub fn summary_json(a: &DumpAnalysis, copied_dump: Option<&str>, analysis_file: 
         }
     };
     format!(
-        "{{\n  \"format\": \"winstatediag.crash_dump/1\",\n  \"dump_file\": {},\n  \"dump_kind\": {},\n  \"dump_size\": {},\n  \"dump_timestamp\": {},\n  \"dump_copy_in_report\": {},\n  \"raw_analysis_file\": {},\n  \"bugcheck_event_time\": {},\n  \"bugcheck_code\": {},\n  \"bugcheck_name\": {},\n  \"bugcheck_parameters\": {},\n  \"FAILURE_BUCKET_ID\": {},\n  \"MODULE_NAME\": {},\n  \"IMAGE_NAME\": {},\n  \"PROCESS_NAME\": {},\n  \"SYMBOL_NAME\": {},\n  \"STACK_TEXT\": {},\n  \"module_stack_frames\": {},\n  \"probable_module\": {},\n  \"software_owner\": {},\n  \"software_owner_confirmed\": {},\n  \"symbol_status\": {},\n  \"analysis_status\": {},\n  \"analysis_detail\": {},\n  \"confidence\": {},\n  \"memory_test_recommended\": {},\n  \"linked_driver_evidence\": {},\n  \"linked_event_evidence\": {},\n  \"module_metadata\": {},\n  \"driver_resolution\": {},\n  \"note\": {}\n}}\n",
+        "{{\n  \"format\": \"winstatediag.crash_dump/1\",\n  \"dump_file\": {},\n  \"dump_kind\": {},\n  \"dump_size\": {},\n  \"dump_timestamp\": {},\n  \"dump_copy_in_report\": {},\n  \"raw_analysis_file\": {},\n  \"bugcheck_event_time\": {},\n  \"bugcheck_code\": {},\n  \"bugcheck_name\": {},\n  \"bugcheck_parameters\": {},\n  \"FAILURE_BUCKET_ID\": {},\n  \"MODULE_NAME\": {},\n  \"IMAGE_NAME\": {},\n  \"PROCESS_NAME\": {},\n  \"SYMBOL_NAME\": {},\n  \"STACK_TEXT\": {},\n  \"module_stack_frames\": {},\n  \"probable_module\": {},\n  \"software_owner\": {},\n  \"software_owner_confirmed\": {},\n  \"symbol_status\": {},\n  \"analysis_status\": {},\n  \"analysis_detail\": {},\n  \"confidence\": {},\n  \"memory_test_recommended\": {},\n  \"linked_driver_evidence\": {},\n  \"linked_event_evidence\": {},\n  \"module_metadata\": {},\n  \"driver_resolution\": {},\n  \"explanation\": {{\"ru\": {}, \"en\": {}}},\n  \"note\": {}\n}}\n",
         json::string(&a.dump.name),
         json::string(match a.dump.kind {
             DumpKind::Mini => "minidump",
@@ -1517,6 +1588,8 @@ pub fn summary_json(a: &DumpAnalysis, copied_dump: Option<&str>, analysis_file: 
         list(&events),
         module_info_json(a.module_info.as_ref()),
         resolution_json(a.resolution.as_ref()),
+        a.explain(true).to_json(),
+        a.explain(false).to_json(),
         json::string(
             "Debugger output is a heuristic, not a verdict. ntoskrnl/generic kernel frames are never blamed by themselves. A memory test is a recommendation, not a conclusion."
         ),
@@ -1591,7 +1664,22 @@ pub fn analysis_txt(a: &DumpAnalysis, cdb: Option<&str>) -> Vec<u8> {
     t.push_str(&format!("Debugger: {}\r\n", cdb.unwrap_or("not installed")));
     t.push_str("Command: cdb -z <dump> -y srv*<cache>*https://msdl.microsoft.com/download/symbols -c \"!analyze -v; q\"\r\n");
     t.push_str(&format!("Status: {}\r\n", a.status.code()));
-    t.push_str(&format!("Confidence: {}\r\n", a.confidence.code()));
+    for ru in [true, false] {
+        let explanation = a.explain(ru);
+        for line in [
+            explanation.happened,
+            explanation.cause,
+            explanation.confidence,
+            explanation.next,
+        ]
+        .into_iter()
+        .chain(explanation.facts)
+        .chain(explanation.limits)
+        {
+            t.push_str(&line);
+            t.push_str("\r\n");
+        }
+    }
     t.push_str("------------------------------------------------------------\r\n");
     t.push_str(&a.raw_output.replace("\r\n", "\n").replace('\n', "\r\n"));
     if let Some(m) = &a.module_info {
@@ -2023,7 +2111,10 @@ pub fn resolution_lines(r: &DriverResolution, ru: bool) -> Vec<String> {
 /// Generic kernel frames (ntoskrnl, hal, memory_corruption …) never are.
 /// The base report is not changed; confidence of the analysis was computed
 /// from the base report only (the dump never corroborates itself).
-pub fn extend_audit(base: &AuditReport, analyses: &[DumpAnalysis]) -> AuditReport {
+/// `ru` selects the UI language of the added texts (v1.1 RC: the English
+/// UI showed Russian crash-link texts).
+pub fn extend_audit(base: &AuditReport, analyses: &[DumpAnalysis], ru: bool) -> AuditReport {
+    let tr = |a: &'static str, b: &'static str| if ru { a } else { b };
     use crate::driver_audit::{AuditItem, Category, Evidence};
     let mut report = base.clone();
     for a in analyses
@@ -2051,14 +2142,21 @@ pub fn extend_audit(base: &AuditReport, analyses: &[DumpAnalysis]) -> AuditRepor
             .clone()
             .unwrap_or_else(|| format!("{stem}.sys"));
         let reason = format!(
-            "BugCheck {code}{} — дамп {} указывает модуль {image} (уверенность {}); вывод отладчика — эвристика, не вердикт",
+            "BugCheck {code}{} — {} {} {} {image} ({} {}); {}",
             a.parsed
                 .bugcheck_name
                 .as_deref()
                 .map(|n| format!(" {n}"))
                 .unwrap_or_default(),
+            tr("дамп", "dump"),
             a.dump.name,
-            a.confidence.code()
+            tr("указывает модуль", "points to module"),
+            tr("уверенность", "confidence"),
+            a.confidence.code(),
+            tr(
+                "вывод отладчика — эвристика, не вердикт",
+                "debugger output is a heuristic, not a verdict"
+            )
         );
         let ev = Evidence {
             kind: EvidenceKind::BugcheckDump,
@@ -2092,27 +2190,37 @@ pub fn extend_audit(base: &AuditReport, analyses: &[DumpAnalysis]) -> AuditRepor
             continue;
         }
         let device = match res {
-            Some(r) if !r.present => format!("{image} — драйвер не найден (удалён?)"),
+            Some(r) if !r.present => format!(
+                "{image} — {}",
+                tr("драйвер не найден (удалён?)", "driver not found (removed?)")
+            ),
             Some(r) if !r.devices.is_empty() => r
                 .devices
                 .iter()
                 .map(|d| d.name.clone())
                 .collect::<Vec<_>>()
                 .join("; "),
-            _ => format!("{image} — устройство не найдено"),
+            _ => format!(
+                "{image} — {}",
+                tr("устройство не найдено", "device not found")
+            ),
         };
         let mut item = AuditItem {
             category: Category::Other,
-            label: format!("{image} (дамп BSOD)"),
+            label: format!("{image} ({})", tr("дамп BSOD", "BSOD dump")),
             device,
             vendor: res.map(|r| r.company.clone()).unwrap_or_default(),
             provider: res.map(|r| r.provider.clone()).unwrap_or_default(),
             version: res.map(|r| r.file_version.clone()).unwrap_or_default(),
             date: String::new(),
+            date_source: String::new(),
+            date_raw: String::new(),
             inf: res.map(|r| r.inf.clone()).unwrap_or_default(),
             service,
             pnp_id: String::new(),
             pnp_error_code: res.and_then(|r| r.devices.iter().find_map(|d| d.problem_code)),
+            pnp_source: "dump resolver".into(),
+            pnp_query_error: String::new(),
             signed: res.and_then(|r| match r.signature_status.as_str() {
                 "Valid" => Some(true),
                 "" => None,
@@ -2364,10 +2472,14 @@ Followup:     MachineOwner
             provider: "NVIDIA".into(),
             version: "32.0.15.6094".into(),
             date: "2024-08-14".into(),
+            date_source: String::new(),
+            date_raw: String::new(),
             inf: "oem42.inf".into(),
             service: "nvlddmkm".into(),
             pnp_id: "PCI\\VEN_10DE&DEV_1D01".into(),
             pnp_error_code: Some(0),
+            pnp_source: String::new(),
+            pnp_query_error: String::new(),
             signed: Some(true),
             status: Severity::Problem,
             evidence: vec![
@@ -2520,8 +2632,8 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
         assert_eq!(a.probable_module(), None, "ntoskrnl is never blamed alone");
         assert!(a.linked.is_empty());
         assert!(
-            a.memory_test_recommended,
-            "0x139 without third-party culprit"
+            !a.memory_test_recommended,
+            "a generic 0x139 stack is insufficient to recommend RAM tests"
         );
         let mem = NVIDIA_ANALYZE
             .replace("MODULE_NAME: nvlddmkm", "MODULE_NAME: memory_corruption")
@@ -2746,7 +2858,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
         // Driver Audit: was "0 problems / 0 warnings" — now the culprit is
         // an item with kernel-driver (priority 2) dump evidence.
         assert_eq!(base.count(Severity::Warning), 0);
-        let ext = extend_audit(&base, std::slice::from_ref(&resolved));
+        let ext = extend_audit(&base, std::slice::from_ref(&resolved), true);
         assert_eq!(ext.count(Severity::Warning), 1);
         let item = &ext.items[0];
         assert_eq!(item.service, "RvNetMP60");
@@ -2784,8 +2896,27 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
                 ..Default::default()
             }),
         );
-        let ext = extend_audit(&base, std::slice::from_ref(&a));
+        let ext = extend_audit(&base, std::slice::from_ref(&a), true);
         assert!(ext.items[0].device.contains("не найден"));
+        // v1.1 RC: the English UI gets English link texts.
+        let en = extend_audit(&base, std::slice::from_ref(&a), false);
+        assert!(
+            en.items[0].device.contains("driver not found"),
+            "{}",
+            en.items[0].device
+        );
+        assert!(en.items[0].label.contains("(BSOD dump)"));
+        let reason = &en.items[0].evidence[0].reason;
+        assert!(
+            reason.contains("points to module") && reason.contains("heuristic"),
+            "{reason}"
+        );
+        assert!(
+            !reason
+                .chars()
+                .any(|c| ('а'..='я').contains(&c.to_ascii_lowercase())),
+            "{reason}"
+        );
         assert!(
             resolution_lines(a.resolution.as_ref().unwrap(), false)[0]
                 .contains("not found on this computer")
@@ -2799,7 +2930,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
             Some(&base),
         );
         assert_eq!(nt.third_party_module(), None);
-        assert!(extend_audit(&base, &[nt]).items.is_empty());
+        assert!(extend_audit(&base, &[nt], true).items.is_empty());
     }
 
     #[test]
@@ -2813,10 +2944,14 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
             provider: String::new(),
             version: String::new(),
             date: String::new(),
+            date_source: String::new(),
+            date_raw: String::new(),
             inf: String::new(),
             service: "RvNetMP60".into(),
             pnp_id: String::new(),
             pnp_error_code: None,
+            pnp_source: String::new(),
+            pnp_query_error: String::new(),
             signed: Some(true),
             status: Severity::Ok,
             evidence: Vec::new(),
@@ -2828,7 +2963,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
             case_raw(),
             Some(&base),
         );
-        let ext = extend_audit(&base, &[a]);
+        let ext = extend_audit(&base, &[a], true);
         assert_eq!(ext.items.len(), 1, "no duplicate item");
         assert_eq!(ext.items[0].status, Severity::Warning);
     }
@@ -2961,7 +3096,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
 
     // ---- v1.0.1 Phase 01: crash analyzer correctness ------------------
 
-    /// Modern WinDbg (cdbX64) `!analyze -v` as GALINA-HOME produced it
+    /// Modern WinDbg (cdbX64) `!analyze -v` with synthetic fixture values
     /// (sanitized: machine identity removed): KEY_VALUES block, trailing
     /// spaces, tabs, a symbol warning for the third-party driver, DML
     /// link markup and a SECOND analyze echo with other values.
@@ -3029,7 +3164,7 @@ IMAGE_NAME:  ntkrnlmp.exe\n";
         let a = modern();
         let p = &a.parsed;
         assert_eq!(p.bugcheck_code, Some(0x139));
-        assert_eq!(p.bugcheck_parameters.first().map(String::as_str), Some("3"));
+        assert_eq!(a.bugcheck_argument(0), Some(3));
         assert_eq!(
             p.module_name.as_deref(),
             Some("RvNetMP60"),

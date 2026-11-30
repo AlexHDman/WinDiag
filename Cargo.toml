@@ -1,6 +1,6 @@
 [package]
 name = "win_state_diag"
-version = "1.1.0"
+version = "1.27.0"
 edition = "2024"
 authors = ["EXPC Design and Production"]
 description = "Portable Windows state diagnostic center"
@@ -16,10 +16,32 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+powerlab-core = { path = "third_party/powerlab-core" }
 egui = "0.36"
 eframe = "0.36"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+
+regex = "1.13.1"
+quick-xml = "0.41"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_Xps",
+    "Win32_System_Memory",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 
 [build-dependencies]
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 winresource = "0.1"
 
 [profile.release]
@@ -28,6 +50,3 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
-
-
-

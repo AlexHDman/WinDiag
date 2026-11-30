@@ -32,6 +32,7 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
             fraction: Some(1.0),
             right_text: "100%".into(),
             active: false,
+            started: true,
             finding: None,
             result: Some(if i == 4 {
                 crate::details::StageState::Info
@@ -47,6 +48,7 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
             .to_string(),
             short_finding: String::new(),
             duration: format!("00:{:02}", 1 + i % 5),
+            repair_available: false,
         })
         .collect();
 
@@ -85,17 +87,26 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
     };
 
     DashboardVm {
+        bios: BiosVm::default(),
+        ai_export_enabled: true,
+        ai_export_busy: false,
+        drivers_progress: String::new(),
         lang,
         controls_enabled: true,
         stop_enabled: false,
         crypto: CryptoVm::HashOk,
         crypto_caption: Some(format!("{} · 16:05", d.origin_preflight_short)),
         crypto_recheck_enabled: true,
+        crypto_csp: "CSP 5.0.13800".into(),
+        crypto_csp_tone: Tone::Success,
+        crypto_rehash_enabled: false,
         drivers_caption: Some(format!("{} · 16:05", d.origin_preflight_short)),
         drivers_check_enabled: true,
         computer_name: COMPUTER_NAME.into(),
         stages,
         overall: OverallVm {
+            detail: "Режим: Основная · глубокие проверки не выбирались".into(),
+            retry_export: false,
             fraction: 1.0,
             percent_text: "100%".into(),
             status_text: d.overall_status_done.into(),
@@ -227,6 +238,7 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
                 .replace("{d}", "0"),
             debugger: d.crash_dbg_missing.into(),
             debugger_tone: Tone::Warning,
+            debugger_installed: false,
             debugger_missing: true,
             busy: false,
             can_analyze: false,
@@ -237,6 +249,11 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
             install: None,
         },
         sensors: SensorsVm {
+            hardware: Default::default(),
+            aida: None,
+            cooling: Vec::new(),
+            board_voltages: Vec::new(),
+            dimm_temperatures: Vec::new(),
             matrix: Vec::new(),
             refs: Vec::new(),
             temps: Vec::new(),

@@ -3,6 +3,7 @@
 //! Pure UI: no diagnostic, PowerShell, ZIP or SSD-benchmark logic here.
 
 pub mod capture;
+pub mod cpu_benchmark;
 pub mod dashboard;
 pub mod fixture;
 pub mod fonts;

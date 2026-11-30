@@ -1,0 +1,21 @@
+[package]
+name = "powerlab-sampler"
+version = "0.3.0"
+edition = "2021"
+license = "proprietary"
+authors = ["EXPC Design and Production"]
+publish = false
+autobins = false
+
+[dependencies]
+powerlab-core = { path = "../powerlab-core" }
+
+[[bin]]
+name = "powerlab-sampler"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

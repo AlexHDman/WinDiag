@@ -15,7 +15,7 @@
 // grid, see docs/UI_VISUAL_MASTER.md); not every token is referenced by code.
 #![allow(dead_code)]
 
-use egui::{Color32, Pos2, Rect, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Stroke, pos2, vec2};
 
 // ---------------------------------------------------------------------------
 // Reference canvas
@@ -31,6 +31,12 @@ pub const CANVAS_W: f32 = 1376.0;
 /// v1.0: the master's 1108 px client height plus `layout::BODY_SHIFT`, so
 /// the full approved EXPC logo gets its vertical breathing room.
 pub const CANVAS_H: f32 = 1108.0 + layout::BODY_SHIFT;
+
+/// The thin violet outline shared by the active A9 panel and child windows.
+pub const ACTIVE_DIAGNOSTICS_STROKE: Stroke = Stroke {
+    width: 1.0,
+    color: color::EXPC_ACTIVE_BORDER,
+};
 
 /// Master rect (x, y, w, h in master px) -> canvas rect relative to `origin`.
 pub fn mrect(origin: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -131,6 +137,10 @@ pub mod layout {
     /// Round ⟳ (fresh read-only check): centre and diameter.
     pub const CRYPTO_RECHECK_CENTER: [f32; 2] = [533.0, 154.0];
     pub const CRYPTO_RECHECK_D: f32 = 30.0;
+    /// v1.1 UI contract: compact CSP line under the name, and the round
+    /// ReHash button right of the HASH icon (same size as ⟳ above it).
+    pub const CRYPTO_CSP_BASELINE: f32 = 179.0;
+    pub const CRYPTO_REHASH_CENTER: [f32; 2] = [533.0, 215.0];
     /// Status disc — centred in the card, directly above the status.
     pub const CRYPTO_ICON: R = [439.0, 188.0, 54.0, 54.0];
     /// Status word sits under the disc: disc + word read as one object.
@@ -147,7 +157,7 @@ pub mod layout {
     pub const HW_CHECK_LABEL_BASELINE: f32 = 415.5;
     pub const HW_CAPTION_X: f32 = 91.0;
     pub const HW_CAPTION_BASELINE: f32 = 440.5;
-    pub const HW_BUTTON: R = [386.0, 393.0, 152.0, 42.0];
+    pub const HW_BUTTON: R = [386.0, 398.0, 152.0, PAGE_ACTION_HEIGHT];
 
     /// Five stage rows plus an "…" row (the window follows the active
     /// stage; hidden stages are listed on hover).
@@ -214,7 +224,7 @@ pub mod layout {
     pub const RESULT_BUTTON_FOLDER: R = [425.0, 1011.0, 113.0, 40.0];
 
     /// v0.4.4: Start Diagnostics lives in the common header.
-    pub const START_BUTTON: R = [600.0, 50.0, 330.0, 40.0];
+    pub const START_BUTTON: R = [560.0, 50.0, 460.0, 40.0];
 
     // ---- Right column ----
     pub const OVERALL_CARD: R = [571.0, 121.0, 788.0, 245.0];
@@ -313,8 +323,8 @@ pub mod layout {
 
     /// Run Test / Details: one row, equal heights, clear air above (frame)
     /// and below (metadata strip).
-    pub const SSD_BUTTON_PRIMARY: R = [583.0, 834.0, 217.0, 37.0];
-    pub const SSD_BUTTON_SECONDARY: R = [817.0, 834.0, 151.0, 37.0];
+    pub const SSD_BUTTON_PRIMARY: R = [583.0, 836.5, 217.0, PAGE_ACTION_HEIGHT];
+    pub const SSD_BUTTON_SECONDARY: R = [817.0, 836.5, 151.0, PAGE_ACTION_HEIGHT];
 
     /// Lower metadata strip: 2 rows x 3 columns
     /// (Profile | Passes | Duration / Read spread | Write spread | Stability).
@@ -365,6 +375,20 @@ pub mod layout {
     #[allow(dead_code)]
     pub const HW_RESULT_SHIFT: [f32; 2] = [0.0, -91.0];
     pub const HW_SSD_SHIFT: [f32; 2] = [0.0, -257.0];
+    /// v1.1 UI contract (page A order): the computer passport opens page A
+    /// (moved from y 648 to the top, 121) and the client / CryptoPro /
+    /// EXPC-mode / driver group moves down by the passport height + gap.
+    /// The journal moves up into the freed space and Group Policy closes
+    /// the page. Height-neutral: the column still ends at y 1099.
+    pub const DIAG_PASSPORT_SHIFT: [f32; 2] = [0.0, -527.0];
+    pub const DIAG_TOP_GROUP_SHIFT: [f32; 2] = [0.0, 161.0];
+    pub const DIAG_JOURNAL_SHIFT: [f32; 2] = [0.0, -68.0];
+    pub const DIAG_GPO_SHIFT: [f32; 2] = [0.0, 242.0];
+    /// v1.1 block index badge (A1… / B1…): a compact bright-yellow tab that
+    /// sits on the card's top border, left aligned (x offset, w, h).
+    pub const BLOCK_INDEX_DX: f32 = 9.0;
+    pub const BLOCK_INDEX_W: f32 = 26.0;
+    pub const BLOCK_INDEX_H: f32 = 15.0;
     /// Diagnostics page.
     /// v0.4.4 GPO card (kept for reference; v0.4.5 shows GPO as a thin row
     /// inside the passport card).
@@ -374,7 +398,7 @@ pub mod layout {
     pub const PASSPORT_CARD: R = [19.0, 648.0, 539.0, 151.0];
     /// v1.0 Group Policy / ADMX as its own very small secondary card: title
     /// + [Проверить] [Детали] on one line, the status on the next.
-    pub const GPO_COMPACT_CARD: R = [19.0, 809.0, 539.0, 58.0];
+    pub const GPO_COMPACT_CARD: R = [19.0, 809.0, 539.0, 48.0];
     /// Compact report action row (replaces the large Result card). v1.0:
     /// no longer drawn on the dashboard — the idle "Диагностика не
     /// выполнялась" block is gone; [Отчёт] [Папка] live in the journal
@@ -384,7 +408,7 @@ pub mod layout {
     /// v0.4.5 client/computer copy icon (between the "Клиент" label and the
     /// field).
     pub const CLIENT_COPY_BUTTON: R = [124.0, 139.0, 26.0, 26.0];
-    pub const JOURNAL_COMPACT_CARD: R = [19.0, 877.0, 539.0, 222.0];
+    pub const JOURNAL_COMPACT_CARD: R = [19.0, 877.0, 539.0, 240.0];
     pub const STAGE_TABLE_CARD: R = [571.0, 378.0, 788.0, 721.0];
     /// Stage table header: opens the full EXPC results window.
     pub const STAGE_TABLE_DETAILS_BUTTON: R = [1187.0, 386.0, 160.0, 27.0];
@@ -393,8 +417,8 @@ pub mod layout {
     pub const JOURNAL_COMPACT_CLEAR_BUTTON: R = [458.0, 885.0, 88.0, 26.0];
     /// v1.0 report actions in the journal header (enabled once a report
     /// exists): [Отчёт] [Папка].
-    pub const JOURNAL_COMPACT_REPORT_BUTTON: R = [182.0, 885.0, 86.0, 26.0];
-    pub const JOURNAL_COMPACT_FOLDER_BUTTON: R = [274.0, 885.0, 86.0, 26.0];
+    pub const JOURNAL_COMPACT_REPORT_BUTTON: R = [40.0, 917.0, 86.0, 26.0];
+    pub const JOURNAL_COMPACT_FOLDER_BUTTON: R = [224.0, 917.0, 86.0, 26.0];
     /// Hardware page.
     pub const SYSTEM_STATE_CARD: R = [19.0, 220.0, 539.0, 98.0];
     /// v0.4.5 sensor card: the Hardware page no longer repeats Driver Audit
@@ -410,6 +434,7 @@ pub mod layout {
 
     // ---- Controls ----
     pub const BUTTON_RADIUS: u8 = 6;
+    pub const PAGE_ACTION_HEIGHT: f32 = 32.0;
     pub const PROGRESS_BAR_RADIUS: u8 = 6;
 }
 
@@ -516,6 +541,29 @@ pub mod color {
     ];
 
     pub const YELLOW_WARNING: Color32 = hex(0xf0c83a);
+    pub const SENSOR_ACTION_GOLD: Color32 = hex(0xd9ad57);
+    pub const SENSOR_AIDA_FILL: Color32 = hex(0x37171d);
+    pub const SENSOR_AIDA_HOVER: Color32 = hex(0x552029);
+    pub const SENSOR_AIDA_PRESSED: Color32 = hex(0x652a31);
+    pub const SENSOR_AIDA_TEXT: Color32 = hex(0xffa03e);
+    /// v1.1 block index badge: bright yellow with near-black text (a
+    /// navigation marker, never a status colour).
+    pub const BLOCK_INDEX_FILL: Color32 = hex(0xffd60a);
+    pub const BLOCK_INDEX_TEXT: Color32 = hex(0x161200);
+    /// v1.1 hardware IDENTITY palette (brand / component accents of the
+    /// passport values). Identity is never a health state: red AMD is not
+    /// a fault, green Windows is not "OK".
+    pub const IDENT_WINDOWS: Color32 = hex(0x5ad16a);
+    pub const IDENT_INTEL: Color32 = hex(0x3d9bff);
+    pub const IDENT_AMD: Color32 = hex(0xff4d4f);
+    pub const IDENT_RAM: Color32 = hex(0xc46bff);
+    pub const IDENT_BOARD: Color32 = hex(0xff9a3c);
+    pub const IDENT_BIOS: Color32 = hex(0x2ed3c4);
+    /// Passport labels (white) and neutral values.
+    pub const PASSPORT_LABEL: Color32 = hex(0xffffff);
+    /// Passport 2.0 current measurements: a neutral soft blue (never the
+    /// healthy green — a measurement is not a verdict).
+    pub const PASSPORT_MEASURED: Color32 = hex(0x9ad7ff);
     /// One restrained gold accent family shared by: active RU/EN, the
     /// selected SSD card, the SSD connector and the READ/WRITE frame —
     /// tuned to sit with the EXPC gold logo, never fluorescent.
@@ -578,14 +626,35 @@ pub mod color {
     pub const RADIO_FILL_OFF: Color32 = hex(0x0a1c2c);
 
     pub const BUTTON_SECONDARY_FILL: Color32 = hex(0x10253b);
-    /// v0.4.4: purple is reserved for PAGE NAVIGATION only.
+    #[derive(Clone, Copy)]
+    pub struct TabPalette {
+        pub fill: Color32,
+        pub border: Color32,
+        pub selected_fill: Color32,
+        pub selected_border: Color32,
+    }
+    pub const DIAGNOSTICS_TAB: TabPalette = TabPalette {
+        fill: hex(0x0e2a21),
+        border: hex(0x347f5b),
+        selected_fill: hex(0x176344),
+        selected_border: hex(0x62ffab),
+    };
+    pub const HARDWARE_TAB: TabPalette = TabPalette {
+        fill: hex(0x302513),
+        border: hex(0x93742e),
+        selected_fill: hex(0x705217),
+        selected_border: hex(0xffde65),
+    };
+    pub const REPAIR_TAB: TabPalette = TabPalette {
+        fill: hex(0x331c25),
+        border: hex(0x975363),
+        selected_fill: hex(0x842c3c),
+        selected_border: hex(0xff8e95),
+    };
+    // Purple tokens used by the separate PowerLab action.
     pub const PAGE_TAB_ACTIVE_FILL: Color32 = hex(0x4a1f94);
-    pub const PAGE_TAB_ACTIVE_BORDER: Color32 = hex(0xb57aff);
     pub const PAGE_TAB_ACTIVE_GLOW: Color32 = hex(0x8a4cf0);
     pub const PAGE_TAB_ACTIVE_TEXT: Color32 = hex(0xffffff);
-    pub const PAGE_TAB_INACTIVE_FILL: Color32 = hex(0x0d0a1e);
-    pub const PAGE_TAB_INACTIVE_BORDER: Color32 = hex(0x2c2148);
-    pub const PAGE_TAB_INACTIVE_TEXT: Color32 = hex(0x8576a8);
     /// v1.0 EXPC active-diagnostics focus: 1 px violet frame, soft outer
     /// glow (calm breathing) and the active row's subtle violet background.
     pub const EXPC_ACTIVE_BORDER: Color32 = hex(0xa678ff);
@@ -675,6 +744,8 @@ pub mod typography {
     pub const SLOGAN: TextStyle = s(17.2, Regular);
     /// Generic card title (fallback for titles without a measured size).
     pub const CARD_TITLE: TextStyle = s(17.6, Semibold);
+    /// v1.1 block index badge text (A1 / B1).
+    pub const BLOCK_INDEX: TextStyle = s(11.5, Bold);
     pub const TITLE_EXPC: TextStyle = s(17.75, Semibold);
     pub const TITLE_HARDWARE: TextStyle = s(18.0, Semibold);
     pub const TITLE_STAGES: TextStyle = s(17.8, Semibold);

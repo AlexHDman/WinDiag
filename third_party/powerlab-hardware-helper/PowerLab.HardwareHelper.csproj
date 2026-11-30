@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <SelfContained>true</SelfContained>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>powerlab-hardware-helper</AssemblyName>
+    <PathMap>$(MSBuildThisFileDirectory)=/PowerLab.HardwareHelper/</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../lhm-expc-source/LibreHardwareMonitor-0.9.6-EXPC/LibreHardwareMonitorLib/LibreHardwareMonitorLib.csproj"
+                      AdditionalProperties="TargetFrameworks=net10.0;GeneratePackageOnBuild=false" />
+    <EmbeddedResource Include="../../embedded/HardwareSupport/Detection.ps1" LogicalName="Shared.Detection.ps1" />
+  </ItemGroup>
+</Project>

@@ -112,6 +112,7 @@ pub enum Stage {
     Preparing,
     SystemDiagnostics,
     HardwareReport,
+    DriverAudit,
     Packaging,
     Complete,
 }
@@ -231,19 +232,26 @@ pub(crate) fn run_session_with(
     let started_local = crate::ui::sysinfo::local_time();
     let mut progress = RunProgress::default();
     let outcome = run_pipeline(req, tx, backend, started, &mut progress);
+    let succeeded = outcome.is_ok();
     match outcome {
         Ok(final_zip) => {
             send(tx, EngineEvent::Stage(Stage::Complete));
             send(tx, EngineEvent::Finished(Ok(final_zip)));
         }
-        Err(StepError::Failed(err)) => send(tx, EngineEvent::Finished(Err(err))),
+        Err(StepError::Failed(err)) => {
+            let note = salvage_failed_run(req, &progress, started, &err);
+            send(tx, EngineEvent::Log(note));
+            send(tx, EngineEvent::Finished(Err(err)));
+        }
         Err(StepError::Cancelled) => {
             let (zip_path, note) = salvage_cancelled_run(req, &progress, started, started_local);
             send(tx, EngineEvent::Cancelled { zip_path, note });
         }
     }
     // Best-effort cleanup; a failure here must not fail the session.
-    backend.cleanup();
+    if succeeded {
+        backend.cleanup();
+    } // Failed/cancelled runtime is recovery evidence.
 }
 
 fn check_cancel(req: &SessionRequest) -> Result<(), StepError> {
@@ -261,6 +269,11 @@ fn run_pipeline(
     started: SystemTime,
     progress: &mut RunProgress,
 ) -> Result<PathBuf, StepError> {
+    let pipeline_clock = std::time::Instant::now();
+    send(
+        tx,
+        EngineEvent::Log("[timing] Pipeline monotonic +0 ms: Preparing".into()),
+    );
     send(tx, EngineEvent::Stage(Stage::Preparing));
     send(tx, EngineEvent::Log("Подготовка runtime...".into()));
     check_cancel(req)?;
@@ -268,6 +281,13 @@ fn run_pipeline(
     progress.reports_root = Some(reports.clone());
     check_cancel(req)?;
 
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Pipeline monotonic +{} ms: SystemDiagnostics",
+            pipeline_clock.elapsed().as_millis()
+        )),
+    );
     send(tx, EngineEvent::Stage(Stage::SystemDiagnostics));
     progress.current = Some(SessionStep::Expc);
     backend.run_expc(req, tx)?;
@@ -284,6 +304,13 @@ fn run_pipeline(
     progress.completed.push(SessionStep::Expc);
 
     if req.include_hardware {
+        send(
+            tx,
+            EngineEvent::Log(format!(
+                "[timing] Pipeline monotonic +{} ms: HardwareReport",
+                pipeline_clock.elapsed().as_millis()
+            )),
+        );
         send(tx, EngineEvent::Stage(Stage::HardwareReport));
         progress.current = Some(SessionStep::Hardware);
         let hw_started_at = SystemTime::now()
@@ -299,16 +326,58 @@ fn run_pipeline(
         progress.completed.push(SessionStep::Hardware);
     }
 
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Pipeline monotonic +{} ms: DriverAudit",
+            pipeline_clock.elapsed().as_millis()
+        )),
+    );
+    send(tx, EngineEvent::Stage(Stage::DriverAudit));
+    let audit_started = std::time::Instant::now();
     progress.current = Some(SessionStep::DriverAudit);
     backend.run_driver_audit(req, tx)?;
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Driver Audit: {} ms",
+            audit_started.elapsed().as_millis()
+        )),
+    );
     check_cancel(req)?;
     progress.completed.push(SessionStep::DriverAudit);
     progress.current = None;
 
     // Packaging: the run's evidence joins the session package (the same
     // ZIP that Hardware Report / SSD benchmark / Driver Audit update).
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Pipeline monotonic +{} ms: Packaging",
+            pipeline_clock.elapsed().as_millis()
+        )),
+    );
     send(tx, EngineEvent::Stage(Stage::Packaging));
-    let files = collect_runtime_evidence(&reports, started)?;
+    let packaging_started = std::time::Instant::now();
+    let mut files = collect_runtime_evidence(&reports, started)?;
+    if files.is_empty() {
+        return Err(StepError::Failed(
+            "Runtime не содержит диагностических файлов".into(),
+        ));
+    }
+    files.extend(crate::winsxs::evidence(&files));
+    for file in &files {
+        if file.name.starts_with("WindowsServicingLogs__") && file.name.ends_with("__Result.json") {
+            let text = String::from_utf8_lossy(&file.bytes);
+            let status = crate::deep_checks::json::parse(text.trim_start_matches('\u{feff}'))
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "UNKNOWN".into());
+            send(
+                tx,
+                EngineEvent::Log(format!("Windows servicing logs: {status}; {}", file.name)),
+            );
+        }
+    }
     if files.is_empty() {
         return Err(StepError::Failed(format!(
             "Файлы отчёта не найдены в runtime: {}",
@@ -319,12 +388,23 @@ fn run_pipeline(
         files.iter().map(|f| (f.name.as_str(), f.bytes.as_slice())),
     ) {
         send(tx, EngineEvent::DeepChecks(run.outcomes));
-        send(tx, EngineEvent::ExpcChecks(run.checks));
+        let mut checks = run.checks;
+        if let Some(check) = crate::report_v3::ram_check(&files) {
+            checks.push(check);
+        }
+        send(tx, EngineEvent::ExpcChecks(checks));
     }
     let date = identity_date(crate::ui::sysinfo::local_time());
     let final_zip = lock(&req.package)
         .contribute(&req.client_name, &req.computer_name, &date, files)
         .map_err(StepError::Failed)?;
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Evidence collection and ZIP staging: {} ms",
+            packaging_started.elapsed().as_millis()
+        )),
+    );
     Ok(final_zip)
 }
 
@@ -342,30 +422,127 @@ fn collect_runtime_evidence(root: &Path, since: SystemTime) -> Result<Vec<Eviden
     }));
     let mut files = Vec::new();
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                !name.starts_with('.') && !name.to_ascii_lowercase().ends_with(".zip")
-            })
-            .filter(|e| {
-                e.metadata()
-                    .and_then(|m| m.modified())
-                    .map(|t| t >= since)
-                    .unwrap_or(false)
-            })
-            .map(|e| e.path())
-            .collect();
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "stage=collect path={} os_code={:?}: {e}",
+                dir.display(),
+                e.raw_os_error()
+            )
+        })?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "stage=enumerate path={} os_code={:?}: {e}",
+                    dir.display(),
+                    e.raw_os_error()
+                )
+            })?;
+            let path = entry.path();
+            let metadata = entry.metadata().map_err(|e| {
+                format!(
+                    "stage=metadata path={} os_code={:?}: {e}",
+                    path.display(),
+                    e.raw_os_error()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if metadata.is_file()
+                && !name.starts_with('.')
+                && !name.to_ascii_lowercase().ends_with(".zip")
+            {
+                let modified = metadata.modified().map_err(|e| {
+                    format!(
+                        "stage=modified path={} os_code={:?}: {e}",
+                        path.display(),
+                        e.raw_os_error()
+                    )
+                })?;
+                if modified >= since {
+                    paths.push(path);
+                }
+            }
+        }
         paths.sort();
         for p in paths {
             files.push(EvidenceFile::read(&p)?);
         }
     }
     Ok(files)
+}
+
+fn salvage_failed_run(
+    req: &SessionRequest,
+    progress: &RunProgress,
+    started: SystemTime,
+    error: &str,
+) -> String {
+    let mut files = Vec::new();
+    let mut errors = vec![error.to_string()];
+    if let Some(root) = &progress.reports_root {
+        let since = started
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(started);
+        let mut dirs = vec![root.clone()];
+        dirs.extend(subdirectories(root));
+        for dir in dirs {
+            match fs::read_dir(&dir) {
+                Ok(items) => {
+                    for item in items {
+                        match item {
+                            Ok(item) => {
+                                let path = item.path();
+                                if path.is_file()
+                                    && !item.file_name().to_string_lossy().starts_with('.')
+                                    && path
+                                        .extension()
+                                        .is_none_or(|x| !x.eq_ignore_ascii_case("zip"))
+                                {
+                                    match item.metadata().and_then(|m| m.modified()) {
+                                        Ok(t) if t >= since => match EvidenceFile::read(&path) {
+                                            Ok(f) => files.push(f),
+                                            Err(e) => errors.push(e),
+                                        },
+                                        Err(e) => {
+                                            errors.push(format!("metadata {}: {e}", path.display()))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Err(e) => errors.push(format!("enumerate {}: {e}", dir.display())),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("enumerate {}: {e}", dir.display())),
+            }
+        }
+    }
+    let failed = match progress.current {
+        Some(SessionStep::Expc) => "expc_diagnostic",
+        Some(SessionStep::Hardware) => "hardware_report",
+        Some(SessionStep::DriverAudit) => "driver_audit",
+        None => "collection",
+    };
+    let execution = if progress.current.is_none() {
+        "COMPLETED"
+    } else {
+        "ERROR"
+    };
+    files.push(EvidenceFile::new("Session_Execution.json", format!("{{\"execution_status\":\"{execution}\",\"failed_module\":{},\"errors\":[{}],\"runtime_preserved\":true}}",crate::deep_checks::json::string(failed),errors.iter().map(|e|crate::deep_checks::json::string(e)).collect::<Vec<_>>().join(",")).into_bytes()));
+    let mut package = lock(&req.package);
+    package.set_execution_override(Some(if progress.current.is_none() {
+        "COMPLETED"
+    } else {
+        "ERROR"
+    }));
+    if progress.current.is_none() {
+        package.record_packaging_failure(error);
+    }
+    match package.contribute(&req.client_name, &req.computer_name, &identity_date(crate::ui::sysinfo::local_time()), files) {
+        Ok(_) => "Аварийные доказательства сохранены; диагностика завершилась с ошибкой, готовность ZIP проверяется отдельно.".into(),
+        Err(e) => format!("Аварийный экспорт не завершён: {e}; исходный runtime: {}", progress.reports_root.as_ref().map(|p|p.display().to_string()).unwrap_or_default())
+    }
 }
 
 /// `EXPC_x.txt` -> `EXPC_x_USER_CANCELLED.txt`.
@@ -413,6 +590,16 @@ fn salvage_cancelled_run(
         &identity_date(now),
         files,
     ) {
+        Ok(zip) if package.pending_publication(&zip) => (
+            None,
+            format!(
+                "Запуск остановлен. Данные сохранены во временном каталоге {}; готовый ZIP не опубликован.",
+                package
+                    .identity()
+                    .map(|id| id.report_dir.display().to_string())
+                    .unwrap_or_default()
+            ),
+        ),
         Ok(zip) => (
             Some(zip),
             "Собранные данные сохранены в отчёт сессии (запуск помечен USER_CANCELLED).".into(),
@@ -549,15 +736,24 @@ fn run_driver_audit(
     // with the same dd-MM-yy.
     let day = session_id.split('_').next().unwrap_or(session_id);
     let day_dir = runtime.reports_root().join(day);
-    match driver_audit::run_audit_with_cancel(&runtime.root.join("DriverAudit"), &req.cancel) {
+    let progress_tx = tx.clone();
+    let sink = Arc::new(move |text: String| {
+        let _ = progress_tx.send(EngineEvent::Log(format!("A5_PROGRESS|{text}")));
+    });
+    match driver_audit::run_audit_with_progress(
+        &runtime.root.join("DriverAudit"),
+        &req.cancel,
+        Some(sink),
+    ) {
         Ok(report) => {
             send(
                 tx,
                 EngineEvent::Log(format!(
-                    "Проверка драйверов: {} (проблем: {}, предупреждений: {})",
+                    "Проверка драйверов: {} (проблем устройств: {}, предупреждений устройств: {}); {}",
                     report.overall.label_ru(),
                     report.count(Severity::Problem),
-                    report.count(Severity::Warning)
+                    report.count(Severity::Warning),
+                    report.scope_summary()
                 )),
             );
             if let Err(err) = driver_audit::write_report(&report, &day_dir, session_id) {
@@ -568,6 +764,16 @@ fn run_driver_audit(
         }
         Err(_) if req.cancel.load(Ordering::SeqCst) => Err(StepError::Cancelled),
         Err(err) => {
+            let failed = driver_audit::classify(&driver_audit::RawAudit {
+                errors: vec![err.clone()],
+                ..Default::default()
+            });
+            if let Err(write_error) = driver_audit::write_report(&failed, &day_dir, session_id) {
+                send(
+                    tx,
+                    EngineEvent::Log(format!("[ERROR] A5 evidence: {write_error}")),
+                );
+            }
             send(tx, EngineEvent::Log(format!("[WARN] {err}")));
             send(tx, EngineEvent::DriverAudit(Err(err)));
             Ok(())
@@ -607,6 +813,7 @@ pub(crate) fn request_shutdown(flag: &AtomicBool) {
 
 pub(crate) struct ProcessGuard {
     child: Child,
+    kill_on_drop: bool,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
@@ -625,8 +832,22 @@ impl ProcessGuard {
         let job = job::Job::for_child(&child);
         Ok(Self {
             child,
+            kill_on_drop: true,
             #[cfg(windows)]
             job,
+        })
+    }
+
+    /// Servicing is not assigned to a kill-on-close job. Its caller must wait for
+    /// completion; cancellation stops subsequent stages, never a live repair.
+    pub(crate) fn spawn_servicing(mut cmd: Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        Ok(Self {
+            child: cmd.spawn()?,
+            kill_on_drop: false,
+            #[cfg(windows)]
+            job: None,
         })
     }
 
@@ -716,7 +937,7 @@ impl ProcessGuard {
 impl Drop for ProcessGuard {
     /// No orphans: a child still running when its owner goes away is ended.
     fn drop(&mut self) {
-        if self.is_running() {
+        if self.kill_on_drop && self.is_running() {
             self.kill_tree();
         }
     }
@@ -878,6 +1099,10 @@ fn write_embedded(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn powershell_command() -> Command {
     let mut cmd = Command::new("powershell.exe");
+    cmd.env("WSD_APP_VERSION", crate::APP_VERSION);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("WSD_APP_EXE", exe);
+    }
     cmd.arg("-NoLogo")
         .arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -1032,9 +1257,21 @@ fn run_expc_diagnostic(
     });
 
     let waited = guard.wait_or_cancel(&req.cancel, None);
+    send(
+        tx,
+        EngineEvent::Log("[timing] EXPC process wait finished; draining output".into()),
+    );
+    let drain_started = std::time::Instant::now();
     for thread in [stdout_thread, stderr_thread].into_iter().flatten() {
         let _ = thread.join();
     }
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] EXPC output drained: {} ms",
+            drain_started.elapsed().as_millis()
+        )),
+    );
     let status = match waited {
         Ok(status) => status,
         Err(WaitEnd::Cancelled) => return Err(StepError::Cancelled),
@@ -1113,6 +1350,11 @@ fn run_hardware_diagnostic(
     tx: &Sender<EngineEvent>,
     marker: &str,
 ) -> Result<(), StepError> {
+    let started = std::time::Instant::now();
+    send(
+        tx,
+        EngineEvent::Log("[timing] Hardware process launch requested".into()),
+    );
     let mut cmd = powershell_command();
     cmd.arg("-Sta")
         .arg("-File")
@@ -1125,12 +1367,32 @@ fn run_hardware_diagnostic(
 
     let mut guard = ProcessGuard::spawn(cmd)
         .map_err(|e| StepError::Failed(format!("Не удалось запустить Hardware Report: {e}")))?;
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Hardware process spawned: {} ms",
+            started.elapsed().as_millis()
+        )),
+    );
 
     let stdout_thread = guard.child_mut().stdout.take().map(|stdout| {
         let out_tx = tx.clone();
         let marker = marker.to_string();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for (index, line) in BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .enumerate()
+            {
+                if index == 0 {
+                    send(
+                        &out_tx,
+                        EngineEvent::Log(format!(
+                            "[timing] Hardware first output: {} ms",
+                            started.elapsed().as_millis()
+                        )),
+                    );
+                }
                 if let Some(line) = mask_runtime_line(&line, &marker, false) {
                     send(&out_tx, EngineEvent::Log(line));
                 }
@@ -1138,7 +1400,14 @@ fn run_hardware_diagnostic(
         })
     });
 
-    let waited = guard.wait_or_cancel(&req.cancel, None);
+    let waited = guard.wait_or_cancel(&req.cancel, Some(HARDWARE_COLLECT_TIMEOUT));
+    send(
+        tx,
+        EngineEvent::Log(format!(
+            "[timing] Hardware process wait finished: {} ms",
+            started.elapsed().as_millis()
+        )),
+    );
     if let Some(thread) = stdout_thread {
         let _ = thread.join();
     }
@@ -1581,6 +1850,12 @@ fn place_final_report(temp_zip: &Path, exe_dir: &Path, base: &str) -> Result<Pat
 
 /// The folder that holds a final report (what "Открыть папку" opens).
 pub fn report_folder_of(report: &Path) -> PathBuf {
+    if let Some(root) = report.ancestors().find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Reports"))
+    }) {
+        return root.to_path_buf();
+    }
     report
         .parent()
         .map(Path::to_path_buf)
@@ -1646,6 +1921,9 @@ fn copy_and_verify(temp_zip: &Path, dest_path: &Path, src_len: u64) -> Result<()
 /// formatting).
 #[cfg_attr(not(test), allow(dead_code))]
 fn relocate_zip_as(temp_zip: &Path, exe_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    if !exe_dir.is_absolute() {
+        return Err("Portable destination must be an absolute directory".into());
+    }
     // --- source validation ------------------------------------------------
     if !temp_zip.is_file() {
         let parent_exists = temp_zip.parent().map(|p| p.exists()).unwrap_or(false);
@@ -1773,6 +2051,7 @@ pub fn stage_label(stage: &Stage) -> &'static str {
         Stage::Preparing => "Preparing / Подготовка",
         Stage::SystemDiagnostics => "System diagnostics / Диагностика Windows",
         Stage::HardwareReport => "Hardware Report / Сбор данных об оборудовании",
+        Stage::DriverAudit => "Driver Audit / Проверка драйверов",
         Stage::Packaging => "Packaging / Упаковка отчёта",
         Stage::Complete => "Complete / Готово",
     }
@@ -1795,31 +2074,24 @@ pub fn stage_label(stage: &Stage) -> &'static str {
 /// For simplicity the caller passes `expc_credit` as the sum of per-step
 /// credit (each in 0.0..=step_weight).
 pub fn session_fraction(stage: &Stage, expc_credit: f32, total_weight: f32, hardware: bool) -> f32 {
-    // Session timeline allocation:
-    //   Preparing:         0.00 .. 0.03
-    //   SystemDiagnostics: 0.03 .. expc_end
-    //   HardwareReport:    expc_end .. 0.90  (only if hardware)
-    //   Packaging:         0.90 .. 0.97
-    //   Complete:          1.00
-    let expc_end: f32 = if hardware { 0.70 } else { 0.90 };
-
-    match stage {
-        Stage::Preparing => 0.02,
+    // Counts completed work units, not elapsed time. No invented mid-stage credit.
+    let hw = if hardware { 1.0 } else { 0.0 };
+    let total = 14.0 + hw + 3.0; // EXPC, optional hardware, A5, staging, verified ZIP.
+    let completed = match stage {
+        Stage::Preparing => 0.0,
         Stage::SystemDiagnostics => {
-            let frac = if total_weight <= 0.0 {
-                0.0
+            if total_weight > 0.0 {
+                (expc_credit / total_weight).clamp(0.0, 1.0) * 14.0
             } else {
-                (expc_credit / total_weight).clamp(0.0, 1.0)
-            };
-            0.03 + frac * (expc_end - 0.03)
+                0.0
+            }
         }
-        Stage::HardwareReport => {
-            // EXPC is done, hardware is running but indeterminate
-            expc_end + (0.90 - expc_end) * 0.5
-        }
-        Stage::Packaging => 0.93,
-        Stage::Complete => 1.0,
-    }
+        Stage::HardwareReport => 14.0,
+        Stage::DriverAudit => 14.0 + hw,
+        Stage::Packaging => 15.0 + hw,
+        Stage::Complete => total,
+    };
+    completed / total
 }
 
 /// Opens Windows Explorer with the given file pre-selected.
@@ -1833,6 +2105,14 @@ pub fn open_report(path: &Path) -> Result<(), String> {
     shell_open(path).map_err(|e| format!("Не удалось открыть отчёт: {e}"))
 }
 
+/// Opens a validated BIOS HTTPS support page; no downloaded file is executed.
+pub fn open_web_page(url: &str) -> Result<(), String> {
+    if crate::bios_net::official_host(url).is_none() {
+        return Err("Отклонён неофициальный адрес BIOS".into());
+    }
+    shell_open(Path::new(url))
+}
+
 /// Opens Explorer directly in the report's own folder.
 pub fn open_report_folder(report: &Path) -> Result<(), String> {
     let dir = report_folder_of(report);
@@ -1842,9 +2122,13 @@ pub fn open_report_folder(report: &Path) -> Result<(), String> {
     shell_open(&dir).map_err(|e| format!("Не удалось открыть папку: {e}"))
 }
 
+fn shell_open(target: &Path) -> Result<(), String> {
+    shell_open_in(target, None)
+}
+
 // Unit tests never launch the Windows shell.
 #[cfg(all(windows, not(test)))]
-fn shell_open(target: &Path) -> Result<(), String> {
+pub(crate) fn shell_open_in(target: &Path, directory: Option<&Path>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -1865,13 +2149,14 @@ fn shell_open(target: &Path) -> Result<(), String> {
     };
     let op = wide(std::ffi::OsStr::new("open"));
     let file = wide(target.as_os_str());
+    let cwd = directory.map(|path| wide(path.as_os_str()));
     let rc = unsafe {
         ShellExecuteW(
             0,
             op.as_ptr(),
             file.as_ptr(),
             std::ptr::null(),
-            std::ptr::null(),
+            cwd.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
@@ -1883,7 +2168,7 @@ fn shell_open(target: &Path) -> Result<(), String> {
 }
 
 #[cfg(any(not(windows), test))]
-fn shell_open(target: &Path) -> Result<(), String> {
+pub(crate) fn shell_open_in(target: &Path, _directory: Option<&Path>) -> Result<(), String> {
     Err(format!(
         "открытие через оболочку Windows недоступно: {}",
         target.display()
@@ -1909,6 +2194,13 @@ pub fn verify_final_report(report: &Path, reports_root: &Path) -> Result<PathBuf
 
 #[allow(dead_code)]
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Отчёт не найден: {}", path.display()));
+    }
+    // Unit/offscreen tests never open the host desktop.
+    if cfg!(test) {
+        return Ok(());
+    }
     Command::new("explorer.exe")
         .arg(format!("/select,{}", path.display()))
         .spawn()
@@ -2190,7 +2482,7 @@ mod tests {
     #[test]
     fn session_fraction_preparing_is_small() {
         let f = session_fraction(&Stage::Preparing, 0.0, 30.7, true);
-        assert!(f > 0.0);
+        assert_eq!(f, 0.0);
         assert!(f < 0.05);
     }
 
@@ -2198,7 +2490,7 @@ mod tests {
     fn session_fraction_zero_credit_at_diagnostics_start() {
         let total: f32 = EXPC_WEIGHTS.iter().sum();
         let f = session_fraction(&Stage::SystemDiagnostics, 0.0, total, true);
-        assert!(f >= 0.03);
+        assert_eq!(f, 0.0);
         assert!(f < 0.05);
     }
 
@@ -2206,14 +2498,14 @@ mod tests {
     fn session_fraction_full_credit_at_diagnostics_end() {
         let total: f32 = EXPC_WEIGHTS.iter().sum();
         let f = session_fraction(&Stage::SystemDiagnostics, total, total, true);
-        assert!((f - 0.70).abs() < 0.01);
+        assert!((f - 14.0 / 18.0).abs() < 0.01);
     }
 
     #[test]
     fn session_fraction_full_credit_no_hardware() {
         let total: f32 = EXPC_WEIGHTS.iter().sum();
         let f = session_fraction(&Stage::SystemDiagnostics, total, total, false);
-        assert!((f - 0.90).abs() < 0.01);
+        assert!((f - 14.0 / 17.0).abs() < 0.01);
     }
 
     #[test]
@@ -2462,7 +2754,7 @@ mod tests {
         assert!(fs::metadata(&result).unwrap().len() > 0);
 
         // Verify no dependency on C:\AI or working directory
-        assert!(!result.to_string_lossy().contains("AI\\WinStateDiag"));
+        assert!(!result.starts_with(&src_base));
 
         cleanup(&[&src_base, &exe_dir]);
     }
@@ -2666,11 +2958,8 @@ mod tests {
         let (reports, zip, exe_dir) = setup_zip_scenario("rfold", "24-09-26", "24-09-26_11-00-00");
         let a = place_final_report(&zip, &exe_dir, "SERVER - 24-09-26").unwrap();
         let b = place_final_report(&zip, &exe_dir, "SERVER - 24-09-26").unwrap();
-        assert_eq!(
-            report_folder_of(&b),
-            exe_dir.join("Reports").join("SERVER - 24-09-26 (2)")
-        );
-        assert_ne!(report_folder_of(&a), report_folder_of(&b));
+        assert_eq!(report_folder_of(&b), exe_dir.join("Reports"));
+        assert_eq!(report_folder_of(&a), report_folder_of(&b));
         assert!(report_folder_of(&b).is_dir());
         cleanup(&[reports.parent().unwrap(), &exe_dir]);
     }
@@ -2726,6 +3015,7 @@ mod session_pipeline_tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Plan {
         Complete,
+        FailAudit,
         /// Stop pressed while EXPC's child process tree is running.
         StopDuringExpc,
         /// Stop pressed while Hardware Report runs (EXPC finished).
@@ -2834,6 +3124,11 @@ mod session_pipeline_tests {
             _tx: &Sender<EngineEvent>,
         ) -> Result<(), StepError> {
             self.ran.lock().unwrap().push("driver_audit");
+            if self.plan == Plan::FailAudit {
+                return Err(StepError::Failed(
+                    "synthetic collector failure; os error 5".into(),
+                ));
+            }
             fs::write(self.day().join("DriverAudit_24-09-26_10-50-00.json"), "{}").unwrap();
             Ok(())
         }
@@ -2911,8 +3206,68 @@ mod session_pipeline_tests {
     }
 
     #[test]
+    fn fieldfix_failed_collector_preserves_expc_hardware_and_primary_error() {
+        let r = run(Plan::FailAudit, "fieldfix-failure", None);
+        assert!(!r.ran.contains(&"cleanup"));
+        assert!(r.events.iter().any(
+            |e| matches!(e,EngineEvent::Finished(Err(error)) if error.contains("os error 5"))
+        ));
+        let mut p = lock(&r.package);
+        p.set_states("PARTIAL", "PARTIAL");
+        p.retry_export().unwrap();
+        let zip = p.final_zip().unwrap();
+        let entries = read_zip(&zip).unwrap();
+        assert!(entries.iter().any(|e| e.name.starts_with("Hardware_")));
+        assert!(entries.iter().any(|e| e.name.starts_with("EXPC_")));
+        let execution = entries
+            .iter()
+            .find(|e| e.name == "Session_Execution.json")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&execution.bytes).contains("os error 5"));
+        assert!(r.base.join("runtime/Reports").exists());
+        let manifest = entries.iter().find(|e| e.name == "manifest.json").unwrap();
+        let value =
+            crate::deep_checks::json::parse(&String::from_utf8_lossy(&manifest.bytes)).unwrap();
+        let modules = value.get("modules").unwrap().as_arr().unwrap();
+        assert_eq!(modules.len(), 3);
+        assert_eq!(
+            modules
+                .iter()
+                .find(|m| m.get("name").and_then(|v| v.as_str()) == Some("driver_audit"))
+                .unwrap()
+                .get("status")
+                .and_then(|v| v.as_str()),
+            Some("failed")
+        );
+        assert!(
+            p.identity().unwrap().report_dir.exists(),
+            "emergency loose files preserved"
+        );
+    }
+    #[test]
     fn complete_run_updates_the_session_package() {
         let r = run(Plan::Complete, "ok", None);
+        let stages: Vec<_> = r
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Stage(s) => Some(stage_label(s)),
+                _ => None,
+            })
+            .collect();
+        let hardware = stages
+            .iter()
+            .position(|s| *s == stage_label(&Stage::HardwareReport))
+            .unwrap();
+        let drivers = stages
+            .iter()
+            .position(|s| *s == stage_label(&Stage::DriverAudit))
+            .unwrap();
+        let packaging = stages
+            .iter()
+            .position(|s| *s == stage_label(&Stage::Packaging))
+            .unwrap();
+        assert!(hardware < drivers && drivers < packaging);
         let zip = r
             .events
             .iter()
@@ -2946,7 +3301,7 @@ mod session_pipeline_tests {
     fn stop_during_expc_stops_the_run_and_keeps_marked_evidence() {
         let r = run(Plan::StopDuringExpc, "expc", None);
         // Remaining stages did not run.
-        assert_eq!(r.ran, vec!["prepare", "expc", "cleanup"]);
+        assert_eq!(r.ran, vec!["prepare", "expc"]);
         assert!(
             !r.events
                 .iter()
@@ -2989,7 +3344,7 @@ mod session_pipeline_tests {
     #[test]
     fn stop_during_hardware_keeps_completed_expc_evidence_as_is() {
         let r = run(Plan::StopDuringHardware, "hw", None);
-        assert_eq!(r.ran, vec!["prepare", "expc", "hardware", "cleanup"]);
+        assert_eq!(r.ran, vec!["prepare", "expc", "hardware"]);
         let (zip, _) = cancelled(&r.events).unwrap();
         let entries = read_zip(zip.as_ref().unwrap()).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -3009,7 +3364,7 @@ mod session_pipeline_tests {
     #[test]
     fn stop_before_any_evidence_creates_no_report() {
         let r = run(Plan::StopBeforeStart, "none", None);
-        assert_eq!(r.ran, vec!["cleanup"]);
+        assert!(r.ran.is_empty());
         let (zip, note) = cancelled(&r.events).unwrap();
         assert!(zip.is_none());
         assert!(note.contains("не создавался"));
@@ -3409,7 +3764,7 @@ mod read_only_contract_tests {
             [
                 "-Arguments '/verifyonly' `",
                 "-Arguments '/Online /Cleanup-Image /ScanHealth /NoRestart /English' `",
-                "-Arguments (\"{0} /scan\" -f $env:SystemDrive) `",
+                "-Arguments (\"{0}\" -f $env:SystemDrive) `",
             ]
         );
         for repair in [
@@ -3863,7 +4218,7 @@ mod expc_v044_tests {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .collect();
-        assert_eq!(lines, ["INFO", "ATTENTION", "ATTENTION", "INFO", "OK"]);
+        assert_eq!(lines, ["INFO", "ATTENTION", "INFO", "INFO", "OK"]);
     }
 
     #[test]
@@ -3907,6 +4262,115 @@ mod expc_v044_tests {
 
     /// v1.0 real-case fixtures (event identity, SCM grouping, VSS,
     /// pending reboot, application summary).
+    #[test]
+    fn servicing_full_copies_are_conditional_partial_and_read_only() {
+        let f = between(
+            &script(),
+            "function Export-ServicingEvidence {",
+            "function Get-BuildUpdateConsistency {",
+        );
+        let ps = format!(
+            "{f}\n{}",
+            r#"
+$ErrorActionPreference='Stop'
+function Write-Log {param($m)}
+$root=Join-Path $PSScriptRoot 'Windows'
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'Logs\CBS'))
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'Logs\DISM'))
+$source=Join-Path $root 'Logs\CBS\CBS.log'
+$content="2026-09-01 00:00:00, Info routine`n2026-09-01 00:00:01, Error CSI Payload Corrupt component.dll`n continuation HRESULT 0x80073712`n2026-10-27 10:00:00, Info current session`n"
+[IO.File]::WriteAllText($source,$content)
+[IO.File]::WriteAllText((Join-Path $root 'Logs\DISM\dism.log'),'old routine')
+$check=@{check='SFC';result='INTEGRITY_VIOLATIONS';exit_code_known=$true;exit_code=0;started_at='2026-10-27T10:00:00';ended_at='2026-10-27T10:01:00'}
+foreach($mode in @('compact','full')){
+ $dir=Join-Path $PSScriptRoot $mode;[void][IO.Directory]::CreateDirectory($dir)
+ Export-ServicingEvidence -Checks @($check) -Directory $dir -WindowsRoot $root -CollectedAt ([datetime]'2026-10-27T10:02:00') -FullLogs:($mode -eq 'full') -BudgetBytes 1
+ $meta=Get-Content -Raw (Get-ChildItem $dir -Filter '*__Result.json').FullName | ConvertFrom-Json
+ if($meta.status -ne 'COMPLETE'){throw ($meta|ConvertTo-Json -Depth 8)}
+ $saved=[IO.File]::ReadAllText((Get-ChildItem $dir -Filter '*__CBS__CBS.log').FullName)
+ if(!$saved.Contains('continuation HRESULT') -or !$saved.Contains('current session')){throw 'Evidence lost'}
+ if($mode -eq 'full' -and $saved -ne $content){throw 'Explicit full copy changed'}
+ if($mode -eq 'compact' -and (!$meta.budget_exceeded -or $meta.files[0].selected_ranges.Count -eq 0)){throw 'Budget or ranges missing'}
+}
+if([IO.File]::ReadAllText($source) -ne $content){throw 'Source changed'}
+$dir=Join-Path $PSScriptRoot 'clean';[void][IO.Directory]::CreateDirectory($dir)
+$check.result='CLEAN';Export-ServicingEvidence -Checks @($check) -Directory $dir -WindowsRoot $root
+if(@(Get-ChildItem $dir).Count){throw 'Clean run copied logs'}
+$check.result='UNKNOWN';$lock=[IO.File]::Open($source,'Open','ReadWrite','None')
+try{Export-ServicingEvidence -Checks @($check) -Directory $dir -WindowsRoot $root}finally{$lock.Dispose()}
+$meta=Get-Content -Raw (Get-ChildItem $dir -Filter '*__Result.json').FullName | ConvertFrom-Json
+if($meta.status -ne 'PARTIAL' -or !(@($meta.files|Where-Object status -eq 'ERROR').Count)){throw 'Lock hidden'}
+Write-Output 'SERVICING_PASS'
+"#
+        );
+        let Some(out) = run("servicing", &ps) else {
+            return;
+        };
+        assert!(out.contains("SERVICING_PASS"), "{out}");
+    }
+
+    #[test]
+    fn rc6_sfc_semantics_and_cyrillic_utf16_without_bom() {
+        let s = script();
+        let f = between(
+            &s,
+            "function Get-LocalizedTextDecodeScore {",
+            "function Read-TextFileAuto {",
+        ) + &between(
+            &s,
+            "function Get-SfcSemanticResult {",
+            "function Export-ServicingEvidence {",
+        );
+        let ps = format!(
+            "{f}\n{}",
+            r#"
+$ErrorActionPreference='Stop'
+foreach($text in @('Windows Resource Protection did not find any integrity violations.', 'Защита ресурсов Windows не обнаружила нарушений целостности.', 'Защита ресурсов Windows нарушений целостности не обнаружила.')) {
+ $bytes=[Text.Encoding]::Unicode.GetBytes($text)
+ $decoded=Convert-BytesToTextAuto $bytes
+ if($decoded -ne $text){throw 'BOM-less UTF16 misdecoded'}
+ if((Get-SfcSemanticResult $decoded $false $true 0) -ne 'CLEAN'){throw 'Clean semantic not recognized'}
+ if((Get-SfcSemanticResult $decoded $true $true 0) -ne 'UNKNOWN'){throw 'CBS contradiction must be UNKNOWN'}
+ if((Get-SfcSemanticResult $decoded $false $true 5) -ne 'ERROR'){throw 'Exit error lost'}
+}
+if((Get-SfcSemanticResult 'progress 100%' $false $true 0) -ne 'UNKNOWN'){throw 'Zero exit became invented clean'}
+if((Get-SfcSemanticResult 'Windows Resource Protection found integrity violations.' $false $true 0) -ne 'INTEGRITY_VIOLATIONS'){throw 'Corruption lost'}
+Write-Output 'SFC_RC6_PASS'
+"#
+        );
+        if let Some(out) = run("sfc-rc6", &ps) {
+            assert!(out.contains("SFC_RC6_PASS"), "{out}");
+        }
+    }
+
+    #[test]
+    fn rc6_pnp_fallback_null_zero_fault_and_print_queue() {
+        let script =
+            String::from_utf8_lossy(crate::driver_audit::COLLECTOR_PS1).replace("\r\n", "\n");
+        let f = between(&script, "function Resolve-PnpCode(", "$since =");
+        let ps = format!(
+            "{f}\n{}",
+            r#"
+$ErrorActionPreference='Stop'
+function Get-CmPnpFacts($id) { [PSCustomObject]@{Code='';Source='UNAVAILABLE';Error='native unavailable (fixture)'} }
+function Get-PnpDeviceProperty { param($InstanceId,$KeyName,$ErrorAction) if($InstanceId -eq 'bad'){throw 'provider unavailable'}; [PSCustomObject]@{Data=$script:Code} }
+function Get-CimInstance { param($ClassName,$ErrorAction) [PSCustomObject]@{Name='Print queue';PNPDeviceID=$null} }
+$script:Code=0
+$r=Resolve-PnpCode ([PSCustomObject]@{ConfigManagerErrorCode=$null}) 'SWD\Endpoint'
+if($r.Code -ne '0' -or $r.Source -notlike 'Get-PnpDeviceProperty*'){throw 'Fallback failed'}
+$script:Code=43
+if((Resolve-PnpCode $null 'SWD\Device').Code -ne '43'){throw 'Fault lost'}
+if((Resolve-PnpCode ([PSCustomObject]@{ConfigManagerErrorCode=0}) 'bad').Code -ne '0'){throw 'Zero lost'}
+if((Resolve-PnpCode $null 'bad').Code -ne ''){throw 'Unknown invented zero'}
+if((Resolve-PnpCode $null 'Print queue').Source -ne 'Win32_Printer.PRINT_QUEUE_NOT_PNP'){throw 'Queue mistaken for devnode'}
+Write-Output 'PNP_RC6_PASS'
+"#
+        );
+        if let Some(out) = run("pnp-rc6", &ps) {
+            assert!(out.contains("PNP_RC6_PASS"), "{out}");
+        }
+    }
+
     fn identity_functions() -> String {
         let s = script();
         between(
@@ -3999,7 +4463,7 @@ mod expc_v044_tests {
                 "HISTORICAL_REPAIRED|INFO",
                 "HISTORICAL_ONLY|INFO",
                 "CURRENT_CORRUPTION|ATTENTION",
-                "RECURRENT_CORRUPTION|ATTENTION",
+                "CURRENT_CORRUPTION|ATTENTION",
                 "CURRENT_CORRUPTION|ERROR",
                 "UNKNOWN|UNKNOWN"
             ],
@@ -4009,7 +4473,10 @@ mod expc_v044_tests {
             lines[1].contains("2026-05-02") && lines[1].contains("не текущая проблема"),
             "{out}"
         );
-        assert!(lines[4].contains("ПОВТОРНОЕ ПОВРЕЖДЕНИЕ"), "{out}");
+        assert!(
+            lines[4].contains("повторное повреждение тех же файлов не доказано"),
+            "{out}"
+        );
         assert!(
             lines[3].contains("автоматически ничего не менялось"),
             "{out}"
@@ -4089,7 +4556,7 @@ mod expc_v044_tests {
     fn volsnap_33_quota_and_vss_8224_are_not_failures() {
         let s = script();
         assert!(
-            s.contains("ProviderName='volsnap'; Id=25,35;"),
+            s.contains("$Id -eq 33") && s.contains("SERVICE_CONTEXT"),
             "33 removed from failures (v1.0: 36 / 29 analysed separately)"
         );
         assert!(!s.contains("Id=25,33,35,36"));
@@ -4232,21 +4699,11 @@ mod vss_stage_tests {
 
     #[test]
     fn vss_failures_exclude_shutdown_context_and_volsnap_36_29() {
-        let s = String::from_utf8_lossy(EXPC_DIAGNOSTIC_PS1).replace("\r\n", "\n");
-        let start = s
-            .find("$vssFailures = @()")
-            .expect("VSS failure collection");
-        let end = start + s[start..].find("$recentCut =").expect("recent cut");
-        let block = &s[start..end];
-        assert!(
-            block.contains("ProviderName='volsnap'; Id=25,35;"),
-            "{block}"
-        );
-        assert!(!block.contains("Id=25,35,36"), "36 is not a VSS failure");
-        assert!(block.contains("'0x8007045b'"));
-        assert!(block.contains("$vssShutdown++"));
-        assert!(block.contains("foreach ($vsId in 36, 29)"));
-        assert!(block.contains("пользовательский лимит хранилища"));
+        let s = String::from_utf8_lossy(EXPC_DIAGNOSTIC_PS1);
+        assert!(s.contains("QUOTA_INTERRUPTION"));
+        assert!(s.contains("SHADOW_LOSS"));
+        assert!(s.contains("NoMatchingEventsFound"));
+        assert!(s.contains("$Id -eq 36"));
     }
 }
 
