@@ -13,15 +13,15 @@
 <table>
 <tr><th colspan="3">РУС</th></tr>
 <tr>
-<td align="center"><a href="assets/screenshots/v1.26/ru-diagnostics.jpg"><img src="assets/screenshots/v1.26/ru-diagnostics-thumb.jpg" width="210" alt="Диагностика · RU"></a><br>Диагностика</td>
-<td align="center"><a href="assets/screenshots/v1.26/ru-hardware.jpg"><img src="assets/screenshots/v1.26/ru-hardware-thumb.jpg" width="210" alt="Оборудование · RU"></a><br>Оборудование</td>
-<td align="center"><a href="assets/screenshots/v1.26/ru-repair.jpg"><img src="assets/screenshots/v1.26/ru-repair-thumb.jpg" width="210" alt="Ремонт · RU"></a><br>Ремонт</td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-diagnostics.jpg"><img src="assets/screenshots/v1.26/ru-diagnostics-thumb.jpg" width="210" alt="Диагностика · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-diagnostics.jpg">Диагностика</a></td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-hardware.jpg"><img src="assets/screenshots/v1.26/ru-hardware-thumb.jpg" width="210" alt="Оборудование · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-hardware.jpg">Оборудование</a></td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-repair.jpg"><img src="assets/screenshots/v1.26/ru-repair-thumb.jpg" width="210" alt="Ремонт · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-repair.jpg">Ремонт</a></td>
 </tr>
 <tr><th colspan="3">EN</th></tr>
 <tr>
-<td align="center"><a href="assets/screenshots/v1.26/en-diagnostics.jpg"><img src="assets/screenshots/v1.26/en-diagnostics-thumb.jpg" width="210" alt="Diagnostics · EN"></a><br>Diagnostics</td>
-<td align="center"><a href="assets/screenshots/v1.26/en-hardware.jpg"><img src="assets/screenshots/v1.26/en-hardware-thumb.jpg" width="210" alt="Hardware · EN"></a><br>Hardware</td>
-<td align="center"><a href="assets/screenshots/v1.26/en-repair.jpg"><img src="assets/screenshots/v1.26/en-repair-thumb.jpg" width="210" alt="Repair · EN"></a><br>Repair</td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-diagnostics.jpg"><img src="assets/screenshots/v1.26/en-diagnostics-thumb.jpg" width="210" alt="Diagnostics · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-diagnostics.jpg">Diagnostics</a></td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-hardware.jpg"><img src="assets/screenshots/v1.26/en-hardware-thumb.jpg" width="210" alt="Hardware · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-hardware.jpg">Hardware</a></td>
+<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-repair.jpg"><img src="assets/screenshots/v1.26/en-repair-thumb.jpg" width="210" alt="Repair · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-repair.jpg">Repair</a></td>
 </tr>
 </table>
 
