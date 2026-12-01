@@ -6,6 +6,11 @@
 
 **[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinStateDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
 
+## Field Reports · Практика диагностики
+
+- [001 · Lenovo — DISM 0x800f0915 и отсутствующие файлы OOBE](docs/field-reports/001-lenovo-dism-0x800f0915.md)
+- [002 · DEXP — восстановление Windows 11 26H2 на сборке 26300.10075](docs/field-reports/002-dexp-component-store.md)
+
 ## Интерфейс 1.26
 
 Нажми на миниатюру, чтобы открыть полноразмерный снимок.
