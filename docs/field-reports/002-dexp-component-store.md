@@ -1,19 +1,24 @@
-# DEXP all-in-one — reported component-store repair issue on build 26300.10075
+# DEXP all-in-one — component store verified clean after Windows Update repair reinstall
 
-**EXPC / WinDiag field report 002 · Observed 1 December 2026 · Windows 11 26H2 · Awaiting post-repair scan**
+**EXPC / WinDiag field report 002 · 1–2 December 2026 · Windows 11 26H2, build 26300.10075**
 
-The technician reported a component-store repair symptom similar to the [Lenovo case](001-lenovo-dism-0x800f0915.md) and started a repair reinstall through Windows Update. The DEXP diagnostic snapshot independently establishes the installed build and update history. Confirmation of the exact DISM error and affected files is pending.
+The DEXP component store still required repair immediately after DISM reported a successful repair on 1 December. The technician then performed a repair reinstall through Windows Update. On 2 December a fresh scan found no component-store corruption on the same OS build.
 
-## Diagnostic evidence
+## Diagnostic timeline
 
-| Source | Recorded on the DEXP |
-| --- | --- |
-| WinDiag 1.29 system summary, 1 December at 22:43 | Windows build `26300.10075` |
-| Installed-update inventory | `KB5132057`, `KB5132056` and `KB5137006` are listed with installation date 20 November 2026. |
-| WinSxS reliability report | SFC and DISM were skipped in this capture. No CBS or DISM logs were available to the collector. |
+Times are local to the device. The 2 December WinDiag 1.29 export includes both the previous evening's repair history and the morning's native command output.
 
-The snapshot contains no scan result from before or after the updates. The Lenovo error code and OOBE file list therefore cannot be assigned to this device from the available evidence.
+| Date and time | Evidence | Result |
+| --- | --- | --- |
+| 1 Dec, 22:43 | Initial snapshot | Build `26300.10075`. The installed-update inventory listed `KB5132057`, `KB5132056` and `KB5137006` dated 20 November. SFC and DISM were skipped in this snapshot. |
+| 1 Dec, 23:13:45 | DISM repair output and archived `repair-CBS.log` | RestoreHealth reported success. CBS recorded 2,404 corruption detections and 2,404 repairs, operation result `0x0`. |
+| 1 Dec, 23:16:33 | Immediate ScanHealth output and archived `verify-CBS.log` | DISM reported that the store was repairable. CBS counted 369 detections in this scan; examples include the component-store entries for `RemoteAppLifetimeManager.exe` and `ci.dll`. This was a detection-only pass. |
+| 2 Dec, 10:26:09 | `sfc /verifyonly` | No integrity violations reported; exit code 0. |
+| 2 Dec, 10:28:56 | `DISM /Online /Cleanup-Image /ScanHealth /NoRestart /English` | Native output: **“No component store corruption detected.”** Exit code 0. |
+| 2 Dec, 10:30:48 | Read-only `chkdsk C:` | No file-system problems reported; exit code 0. |
 
-## Repair outcome
+## Outcome and limits
 
-Pending. After the repair reinstall and restart, record the build and the final line from `DISM /Online /Cleanup-Image /ScanHealth`. If the store is still reported as repairable, capture the corresponding CBS session to identify the affected components.
+The post-reinstall snapshot still identifies build `26300.10075` and records two pending-restart markers, `CBS RebootPending` and `PendingFileRenameOperations`. The clean result applies to the morning scan.
+
+The DEXP logs establish the pre-reinstall corruption and post-reinstall recovery. The captured RestoreHealth run returned success; the error `0x800f0915` belongs to the [Lenovo case](001-lenovo-dism-0x800f0915.md). No scan predating the November update is available to establish what caused the DEXP corruption.
