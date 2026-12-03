@@ -2,35 +2,39 @@
 
 # WinDiag
 
-Портативный центр диагностики и обслуживания Windows 10 / 11 x64 от EXPC. Три вкладки объединяют диагностику системы, проверку оборудования и ремонт по явному действию пользователя.
+Портативный центр диагностики и обслуживания Windows 10 / 11 x64 от EXPC. В доступной для скачивания версии 1.27 три вкладки объединяют диагностику системы, проверку оборудования и ремонт по явному действию пользователя.
 
 **[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinStateDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
+
+## WinDiag 1.31 · EXPC Satin
+
+Предпросмотр локальной сборки. Нажми на миниатюру, чтобы открыть снимок в полном размере.
+
+Preview build · Click a thumbnail to view the full screenshot.
+
+<table>
+<tr><th colspan="4">RU</th></tr>
+<tr>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-diagnostics.webp"><img src="assets/screenshots/v1.31/ru-diagnostics-thumb.webp" width="210" alt="Диагностика · RU"></a><br><strong>Диагностика</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-hardware.webp"><img src="assets/screenshots/v1.31/ru-hardware-thumb.webp" width="210" alt="Оборудование · RU"></a><br><strong>Оборудование</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-repair.webp"><img src="assets/screenshots/v1.31/ru-repair-thumb.webp" width="210" alt="Ремонт · RU"></a><br><strong>Ремонт</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-maintenance.webp"><img src="assets/screenshots/v1.31/ru-maintenance-thumb.webp" width="210" alt="Обслуживание · RU"></a><br><strong>Обслуживание</strong></td>
+</tr>
+<tr><th colspan="4">EN</th></tr>
+<tr>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-diagnostics.webp"><img src="assets/screenshots/v1.31/en-diagnostics-thumb.webp" width="210" alt="Diagnostics · EN"></a><br><strong>Diagnostics</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-hardware.webp"><img src="assets/screenshots/v1.31/en-hardware-thumb.webp" width="210" alt="Hardware · EN"></a><br><strong>Hardware</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-repair.webp"><img src="assets/screenshots/v1.31/en-repair-thumb.webp" width="210" alt="Repair · EN"></a><br><strong>Repair</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-maintenance.webp"><img src="assets/screenshots/v1.31/en-maintenance-thumb.webp" width="210" alt="Maintenance · EN"></a><br><strong>Maintenance</strong></td>
+</tr>
+</table>
+
+[Задать вопрос о WinDiag · Ask a question](https://github.com/AlexHDman/WinStateDiag/issues/new)
 
 ## Field Reports · Практика диагностики
 
 - [001 · Lenovo — DISM 0x800f0915 и отсутствующие файлы OOBE](docs/field-reports/001-lenovo-dism-0x800f0915.md)
 - [002 · DEXP — восстановление Windows 11 26H2 на сборке 26300.10075](docs/field-reports/002-dexp-component-store.md)
-
-## Интерфейс 1.26
-
-Нажми на миниатюру, чтобы открыть полноразмерный снимок.
-
-<table>
-<tr><th colspan="3">РУС</th></tr>
-<tr>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-diagnostics.jpg"><img src="assets/screenshots/v1.26/ru-diagnostics-thumb.jpg" width="210" alt="Диагностика · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-diagnostics.jpg">Диагностика</a></td>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-hardware.jpg"><img src="assets/screenshots/v1.26/ru-hardware-thumb.jpg" width="210" alt="Оборудование · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-hardware.jpg">Оборудование</a></td>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-repair.jpg"><img src="assets/screenshots/v1.26/ru-repair-thumb.jpg" width="210" alt="Ремонт · RU"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/ru-repair.jpg">Ремонт</a></td>
-</tr>
-<tr><th colspan="3">EN</th></tr>
-<tr>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-diagnostics.jpg"><img src="assets/screenshots/v1.26/en-diagnostics-thumb.jpg" width="210" alt="Diagnostics · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-diagnostics.jpg">Diagnostics</a></td>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-hardware.jpg"><img src="assets/screenshots/v1.26/en-hardware-thumb.jpg" width="210" alt="Hardware · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-hardware.jpg">Hardware</a></td>
-<td align="center"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-repair.jpg"><img src="assets/screenshots/v1.26/en-repair-thumb.jpg" width="210" alt="Repair · EN"></a><br><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.26/en-repair.jpg">Repair</a></td>
-</tr>
-</table>
-
-[Страница «Ремонт» в 1.27 · offscreen-снимок](assets/screenshots/v1.27/ru-repair-offscreen.png)
 
 ## Возможности 1.27
 
