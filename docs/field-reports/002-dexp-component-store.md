@@ -22,3 +22,5 @@ Times are local to the device. The 2 December WinDiag 1.29 export includes both 
 The post-reinstall snapshot still identifies build `26300.10075` and records two pending-restart markers, `CBS RebootPending` and `PendingFileRenameOperations`. The clean result applies to the morning scan.
 
 The DEXP logs establish the pre-reinstall corruption and post-reinstall recovery. The captured RestoreHealth run returned success; the error `0x800f0915` belongs to the [Lenovo case](001-lenovo-dism-0x800f0915.md). No scan predating the November update is available to establish what caused the DEXP corruption.
+
+[003 · MSI Z890 — DDR5 speed reporting after a BIOS update](003-msi-ddr5-speed.md)

@@ -19,3 +19,5 @@ The command result establishes that online repair could not obtain all required 
 A repair reinstall through Windows Update was started. A post-restart `DISM /Online /Cleanup-Image /ScanHealth` result and a pre-update baseline are unavailable.
 
 [Related Microsoft Q&A report](https://learn.microsoft.com/en-us/answers/questions/6067996/dism-unable-to-fix-corrupt-component-store-after-i) · [Companion DEXP observation](002-dexp-component-store.md)
+
+[003 · MSI Z890 — DDR5 speed reporting after a BIOS update](003-msi-ddr5-speed.md)

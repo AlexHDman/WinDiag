@@ -35,6 +35,7 @@ Preview build · Click a thumbnail to view the full screenshot.
 
 - [001 · Lenovo — DISM 0x800f0915 и отсутствующие файлы OOBE](docs/field-reports/001-lenovo-dism-0x800f0915.md)
 - [002 · DEXP — восстановление Windows 11 26H2 на сборке 26300.10075](docs/field-reports/002-dexp-component-store.md)
+- [003 · MSI Z890 — показания DDR5 вернулись с 7667 до 8400 МТ/с после обновления BIOS](docs/field-reports/003-msi-ddr5-speed.md)
 
 ## Возможности 1.27
 
