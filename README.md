@@ -4,7 +4,7 @@
 
 Портативный центр диагностики и обслуживания Windows 10 / 11 x64 от EXPC. В доступной для скачивания версии 1.27 три вкладки объединяют диагностику системы, проверку оборудования и ремонт по явному действию пользователя.
 
-**[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinStateDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
+**[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
 
 ## WinDiag 1.31 · EXPC Satin
 
@@ -15,21 +15,21 @@ Preview build · Click a thumbnail to view the full screenshot.
 <table>
 <tr><th colspan="4">RU</th></tr>
 <tr>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-diagnostics.webp"><img src="assets/screenshots/v1.31/ru-diagnostics-thumb.webp" width="210" alt="Диагностика · RU"></a><br><strong>Диагностика</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-hardware.webp"><img src="assets/screenshots/v1.31/ru-hardware-thumb.webp" width="210" alt="Оборудование · RU"></a><br><strong>Оборудование</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-repair.webp"><img src="assets/screenshots/v1.31/ru-repair-thumb.webp" width="210" alt="Ремонт · RU"></a><br><strong>Ремонт</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/ru-maintenance.webp"><img src="assets/screenshots/v1.31/ru-maintenance-thumb.webp" width="210" alt="Обслуживание · RU"></a><br><strong>Обслуживание</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/ru-diagnostics.webp"><img src="assets/screenshots/v1.31/ru-diagnostics-thumb.webp" width="210" alt="Диагностика · RU"></a><br><strong>Диагностика</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/ru-hardware.webp"><img src="assets/screenshots/v1.31/ru-hardware-thumb.webp" width="210" alt="Оборудование · RU"></a><br><strong>Оборудование</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/ru-repair.webp"><img src="assets/screenshots/v1.31/ru-repair-thumb.webp" width="210" alt="Ремонт · RU"></a><br><strong>Ремонт</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/ru-maintenance.webp"><img src="assets/screenshots/v1.31/ru-maintenance-thumb.webp" width="210" alt="Обслуживание · RU"></a><br><strong>Обслуживание</strong></td>
 </tr>
 <tr><th colspan="4">EN</th></tr>
 <tr>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-diagnostics.webp"><img src="assets/screenshots/v1.31/en-diagnostics-thumb.webp" width="210" alt="Diagnostics · EN"></a><br><strong>Diagnostics</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-hardware.webp"><img src="assets/screenshots/v1.31/en-hardware-thumb.webp" width="210" alt="Hardware · EN"></a><br><strong>Hardware</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-repair.webp"><img src="assets/screenshots/v1.31/en-repair-thumb.webp" width="210" alt="Repair · EN"></a><br><strong>Repair</strong></td>
-<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinStateDiag/main/assets/screenshots/v1.31/en-maintenance.webp"><img src="assets/screenshots/v1.31/en-maintenance-thumb.webp" width="210" alt="Maintenance · EN"></a><br><strong>Maintenance</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/en-diagnostics.webp"><img src="assets/screenshots/v1.31/en-diagnostics-thumb.webp" width="210" alt="Diagnostics · EN"></a><br><strong>Diagnostics</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/en-hardware.webp"><img src="assets/screenshots/v1.31/en-hardware-thumb.webp" width="210" alt="Hardware · EN"></a><br><strong>Hardware</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/en-repair.webp"><img src="assets/screenshots/v1.31/en-repair-thumb.webp" width="210" alt="Repair · EN"></a><br><strong>Repair</strong></td>
+<td align="center" width="25%"><a href="https://raw.githubusercontent.com/AlexHDman/WinDiag/main/assets/screenshots/v1.31/en-maintenance.webp"><img src="assets/screenshots/v1.31/en-maintenance-thumb.webp" width="210" alt="Maintenance · EN"></a><br><strong>Maintenance</strong></td>
 </tr>
 </table>
 
-[Задать вопрос о WinDiag · Ask a question](https://github.com/AlexHDman/WinStateDiag/issues/new)
+[Задать вопрос о WinDiag · Ask a question](https://github.com/AlexHDman/WinDiag/issues/new)
 
 ## Field Reports · Практика диагностики
 
@@ -58,4 +58,4 @@ cargo build --release --locked --bin win_state_diag
 
 ## История
 
-[CHANGELOG](CHANGELOG.md) · [WinDiag 1.12](https://github.com/AlexHDman/WinStateDiag/tree/release/v1.12) · [WinStateDiag v1.2.11](https://github.com/AlexHDman/WinStateDiag/tree/v1.2.11) · [Документация WinStateDiag v1.1](https://github.com/AlexHDman/WinStateDiag/blob/6b06c5a1cd1f395ff19a2491f5d32af1a8e413ea/README.md#winstatediag-v11--документация-основной-ветки)
+[CHANGELOG](CHANGELOG.md) · [WinDiag 1.12](https://github.com/AlexHDman/WinDiag/tree/release/v1.12) · [WinStateDiag v1.2.11](https://github.com/AlexHDman/WinDiag/tree/v1.2.11) · [Документация WinStateDiag v1.1](https://github.com/AlexHDman/WinDiag/blob/6b06c5a1cd1f395ff19a2491f5d32af1a8e413ea/README.md#winstatediag-v11--документация-основной-ветки)
