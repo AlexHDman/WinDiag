@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-pub const RELEASES_PAGE: &str = "https://github.com/AlexHDman/WinStateDiag/releases";
-const API: &str = "https://api.github.com/repos/AlexHDman/WinStateDiag/releases/latest";
-const LIST: &str = "https://api.github.com/repos/AlexHDman/WinStateDiag/releases?per_page=20";
+pub const RELEASES_PAGE: &str = "https://github.com/AlexHDman/WinDiag/releases";
+const API: &str = "https://api.github.com/repos/AlexHDman/WinDiag/releases/latest";
+const LIST: &str = "https://api.github.com/repos/AlexHDman/WinDiag/releases?per_page=20";
 const LIMIT: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
