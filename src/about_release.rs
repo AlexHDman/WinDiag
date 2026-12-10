@@ -429,6 +429,14 @@ try {
 }
 
 pub fn fetch() -> Release {
+    crate::lifecycle::measure(
+        crate::lifecycle::Log::Startup,
+        "github-release-check",
+        fetch_release,
+    )
+}
+
+fn fetch_release() -> Release {
     match request(API) {
         Ok(Reply::Body(body)) => parse_latest(&body, installed()),
         Ok(Reply::Missing) => match request(LIST) {

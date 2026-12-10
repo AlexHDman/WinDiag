@@ -39,7 +39,12 @@ pub fn migrate_legacy(exe: &Path) -> std::io::Result<()> {
     Ok(())
 }
 fn copy_missing(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::io::Write;
+    if crate::engine::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "WinDiag is closing",
+        ));
+    }
     if is_link(source)? || !source.is_file() {
         return Ok(());
     }
@@ -67,18 +72,9 @@ fn copy_missing(source: &Path, target: &Path) -> std::io::Result<()> {
             };
         }
     }
+    use std::io::Write;
     fs::create_dir_all(target.parent().unwrap())?;
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)?;
-    let saved = out.write_all(&bytes).and_then(|_| out.sync_all());
-    drop(out);
-    if saved.is_err() {
-        // Only the file exclusively created above is ours to remove.
-        let _ = fs::remove_file(&target);
-    }
-    saved
+    crate::diagnostic_markdown::write_atomic(&target, false, |out| out.write_all(&bytes))
 }
 fn is_link(path: &Path) -> std::io::Result<bool> {
     let meta = match fs::symlink_metadata(path) {

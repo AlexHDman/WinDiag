@@ -1,6 +1,6 @@
 [package]
 name = "win_state_diag"
-version = "1.27.0"
+version = "1.44.0"
 edition = "2024"
 authors = ["EXPC Design and Production"]
 description = "Portable Windows state diagnostic center"
@@ -23,19 +23,33 @@ flate2 = { version = "1.1.10", default-features = false, features = ["rust_backe
 
 regex = "1.13.1"
 quick-xml = "0.41"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+subtle = "2.6"
+zeroize = "1.8"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_SecurityCenter"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_ProcessStatus",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_Xps",
+    "Win32_Storage_FileSystem",
     "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }

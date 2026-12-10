@@ -28,7 +28,7 @@ pub const SMART_READ_THRESHOLDS: u8 = 0xD1;
 pub const SMART_CMD: u8 = 0xB0;
 
 /// One SMART attribute with its threshold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attribute {
     pub id: u8,
     pub current: u8,

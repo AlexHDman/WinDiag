@@ -7,6 +7,10 @@ Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $root 'embedded/WinS
 $n=0
 function Check($yes,$label){if(!$yes){throw $label};$script:n++}
 function File($name,$body='CMMM fixture content'){ $p=Join-Path $work $name;[IO.File]::WriteAllText($p,$body,[Text.Encoding]::ASCII);$p }
+$short=File 'thumbcache_short.db' ('CMMM' + ('x' * 20))
+$shortItem=[WinDiagThumbnailCleanup]::Inspect($work,$short,'','',$false)
+Check ($shortItem.Bytes -eq 24 -and (Get-Item -LiteralPath $short).Length -eq 24) 'logical size equals actual file length including 24-byte file'
+Check ($null -ne $shortItem.AllocatedBytes -and $shortItem.AllocatedBytes -ge 0) 'allocation is independently queried through file handle'
 $p=File 'thumbcache_1.db'
 $item=[WinDiagThumbnailCleanup]::Inspect($work,$p,'','',$false)
 Check ([IO.File]::Exists($p)) 'analysis retains source'

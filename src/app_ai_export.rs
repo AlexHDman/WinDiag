@@ -7,7 +7,7 @@ impl WinStateDiagApp {
         let p = report_package::lock(&self.package);
         if let Some(id) = p.identity() {
             return Some(crate::ai_export::Input {
-                zip: (!p.needs_finalize()).then(|| id.zip_path.clone()),
+                zip: p.final_zip(),
                 directory: Some(id.evidence_dir()),
                 base: id.base.clone(),
             });
@@ -152,8 +152,26 @@ mod ai_export_flow_tests {
         crate::ui::fonts::install(&ctx);
         let vm = crate::ui::fixture::master_vm();
         let mut actions = Vec::new();
-        let b = crate::ui::tokens::layout::JOURNAL_COMPACT_REPORT_BUTTON;
-        let at = crate::ui::tokens::mrect(egui::Pos2::ZERO, b[0], b[1], b[2], b[3]).center();
+        let mut vm = vm;
+        vm.markdown_ready = true;
+        vm.lang = Language::Ru;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1200.))),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(input, |ui| {
+            crate::ui::pages::draw_journal_compact(ui, egui::Pos2::ZERO, &vm, &mut actions);
+        });
+        fn title_center(shape: &egui::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == "ИИ" =>
+                    Some(text.pos + text.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(title_center),
+                _ => None,
+            }
+        }
+        let at = rendered.shapes.iter().find_map(|shape| title_center(&shape.shape)).expect("A6 AI button");
+        rendered.textures_delta.clear();
         for pressed in [None, Some(true), Some(false)] {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -207,8 +225,8 @@ mod ai_export_flow_tests {
         let (mut app, zip) = fixture();
         let before = std::fs::read(&zip).unwrap();
         let actions = click_a6();
-        assert!(matches!(actions.as_slice(), [Action::OpenAiAnalysis]));
-        // 1.11: the primary button opens the report; AI.zip remains an explicit context action.
+        assert!(matches!(actions.as_slice(), [Action::ExportReportZip]));
+        // The legacy contextual AI.zip stays available and never launches diagnostics.
         app.apply(Action::ExportAi);
         assert!(app.ai_export.rx.is_some());
         // A second click during the active worker cannot queue another export.

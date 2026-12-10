@@ -29,6 +29,7 @@ pub(super) struct RepairUi {
     pub verified: Vec<DeepCheckOutcome>,
     pub directory: Option<PathBuf>,
     pub open: bool,
+    pub started: Option<Instant>,
     pub message: String,
     pub logged_popup_message: String,
     pub logged_popup_progress: String,
@@ -257,6 +258,11 @@ impl WinStateDiagApp {
         self.begin_operation(false);
         self.claim_package("repair");
         self.repair_ui.pending = None;
+        self.repair_ui.started = Some(Instant::now());
+        if self.repair_ui.from_center {
+            self.repair_center.completion = None;
+            self.repair_center.started = self.repair_ui.started;
+        }
         self.repair_ui.active = Some((id.clone(), plan.clone()));
         if plan.check == DeepCheck::Dism {
             self.repair_center.last_dism_was_check = false;
@@ -410,10 +416,35 @@ impl WinStateDiagApp {
         self.repair_ui.message = report.message.clone();
         if self.repair_ui.from_center {
             self.repair_center.message = format!("{} · {}", report.label(), report.message);
+            let status = if report.status == "SUCCESS_VERIFIED"
+                && report.verified != Some(CheckResult::Ok)
+            {
+                "VERIFICATION_FAILED".to_owned()
+            } else {
+                report.status.clone()
+            };
+            self.repair_center.completion = Some(super::CenterCompletion {
+                operation: None,
+                detail: Some(super::RepairDetail::Windows(report.plan.check)),
+                title: if report.plan.check == DeepCheck::Chkdsk {
+                    self.repair_center
+                        .volume_title(&report.plan.drive, &self.repair_center.volume_serial)
+                } else {
+                    format!("{} · {}", report.plan.check.key(), report.plan.drive)
+                },
+                status,
+                message: report.message.clone(),
+                finished: report.completed_at.clone(),
+                elapsed: self
+                    .repair_ui
+                    .started
+                    .map_or(Duration::ZERO, |s| s.elapsed()),
+                directory: self.repair_ui.directory.clone().unwrap_or_default(),
+                raw: report.text(),
+            });
         }
         self.repair_ui.reports.push(report);
         self.contribute_evidence("repair", "Repair", files);
-        self.manifest_states_checked = None;
     }
     pub(super) fn poll_repair(&mut self) {
         let result = self.repair_ui.rx.as_ref().map(|rx| rx.try_recv());
@@ -530,13 +561,13 @@ impl WinStateDiagApp {
                 let both = self.deep_check_at(DeepCheck::Sfc.step_index()).is_some_and(repair::eligible)
                     && self.deep_check_at(DeepCheck::Dism.step_index()).is_some_and(repair::eligible);
                 if self.repair_ui.pending.as_ref().is_some_and(|p|p.check==DeepCheck::Dism) {
-                    if both {ui.checkbox(&mut self.repair_ui.combined,"Восстановить Windows: DISM → ScanHealth → SFC → VerifyOnly");}
+                    if both {super::repair_toggle(ui,"combine","Восстановить Windows: DISM → ScanHealth → SFC → VerifyOnly",&mut self.repair_ui.combined,false);}
                     ui.label("Источник: Windows Update по умолчанию. При недоступности выбери путь к совместимому install.wim и индекс; preflight проверит версию, редакцию и языки.");
                     ui.text_edit_singleline(&mut self.repair_ui.source_path);
                     ui.add(egui::DragValue::new(&mut self.repair_ui.source_index).range(1..=1000).prefix("Индекс WIM: "));
                     if let Some(p)=&mut self.repair_ui.pending {p.source=(!self.repair_ui.source_path.trim().is_empty()).then(||(self.repair_ui.source_path.trim().into(),self.repair_ui.source_index));}
                 }
-                if let Some(plan) = &mut self.repair_ui.pending && plan.check == DeepCheck::Chkdsk { ui.checkbox(&mut plan.online_scan, "Онлайн /scan: может исправлять NTFS; offline /spotfix не запускать");
+                if let Some(plan) = &mut self.repair_ui.pending && plan.check == DeepCheck::Chkdsk { super::repair_toggle(ui,"online-scan","Онлайн /scan: может исправлять NTFS; offline /spotfix не запускать",&mut plan.online_scan,false);
                 }
                 if let Some(plan) = &self.repair_ui.pending {
                     ui.strong(format!("{} · системный том {}", plan.check.key(), plan.drive));
@@ -550,7 +581,7 @@ impl WinStateDiagApp {
                     if self.repair_ui.combined {ui.monospace("DISM /Online /Cleanup-Image /ScanHealth → sfc /scannow → sfc /verifyonly");}
                     if plan.check == DeepCheck::Chkdsk && !plan.online_scan {
                         ui.colored_label(c::YELLOW_WARNING, "Системный NTFS-том / рабочий сервер: /spotfix может требовать offline-обслуживания. Автоматической перезагрузки и принудительного отключения тома нет. Планирование не означает завершённый ремонт.");
-                        ui.checkbox(&mut self.repair_ui.maintenance,"Окно обслуживания согласовано; разрешаю /spotfix и возможное планирование при следующей ручной перезагрузке");
+                        super::repair_toggle(ui,"maintenance-consent","Окно обслуживания согласовано; разрешаю /spotfix и ручное планирование",&mut self.repair_ui.maintenance,true);
                     }
                     ui.label(format!("Повторная проверка: {}", plan.verification()));
                     if plan.check == DeepCheck::Sfc && self.deep_check_at(DeepCheck::Dism.step_index()).is_some_and(repair::eligible) {

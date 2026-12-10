@@ -307,6 +307,9 @@ fn text_allowed(name: &str) -> bool {
     if n.ends_with(".ai.txt")
         || n.contains("private_key")
         || n.contains("credentials")
+        || n.contains("owner-profile")
+        || n.ends_with(".permit")
+        || n.contains("authpending")
         || n.contains("passwords")
         || n.contains("secrets")
     {
@@ -522,7 +525,20 @@ struct Redactor {
     count: usize,
     known: HashMap<String, String>,
     known_pattern: Option<Regex>,
+    keep_public_report_labels: bool,
 }
+fn public_report_label(key: &str, value: &str) -> bool {
+    if key.eq_ignore_ascii_case("owner") && value == "WinDiag PowerLab shared stream" {
+        return true;
+    }
+    static DRIVER_PATH: OnceLock<Regex> = OnceLock::new();
+    DRIVER_PATH
+        .get_or_init(|| {
+            rx(r"(?i)^(?:[A-Z]:)?\\Windows\\System32\\drivers\\[a-z0-9_.-]{1,64}\.sys$")
+        })
+        .is_match(value)
+}
+
 fn field_kind(key: &str) -> u8 {
     let k: String = key
         .to_lowercase()
@@ -679,7 +695,8 @@ impl Redactor {
             else {
                 continue;
             };
-            if value.len() < 4
+            if (self.keep_public_report_labels && kind == 2 && public_report_label(&key, &value))
+                || value.len() < 4
                 || value.len() > 4096
                 || matches!(
                     value.to_lowercase().as_str(),
@@ -751,6 +768,13 @@ impl Redactor {
                 continue;
             }
             let to = value_end(s, m.end())?;
+            if self.keep_public_report_labels
+                && kind == 2
+                && serde_json::from_str::<String>(&s[m.end()..to])
+                    .is_ok_and(|value| public_report_label(&key, &value))
+            {
+                continue;
+            }
             out.push_str(&s[end..m.end()]);
             out.push('"');
             out.push_str(&self.replacement(&s[m.end()..to], kind));
@@ -758,6 +782,10 @@ impl Redactor {
             end = to;
         }
         out.push_str(&s[end..]);
+        Ok(self.redact_text(out))
+    }
+
+    fn redact_text(&mut self, mut out: String) -> String {
         static PATTERNS: OnceLock<Vec<(Regex, u8)>> = OnceLock::new();
         let patterns=PATTERNS.get_or_init(||vec![
             (rx(r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"),1),
@@ -815,8 +843,7 @@ impl Redactor {
                 clean.push(c);
             }
         }
-        out = clean;
-        Ok(out)
+        clean
     }
 }
 fn selected_text(s: &str, budget: usize) -> (String, usize) {
@@ -1210,7 +1237,18 @@ pub(crate) fn analysis_decode(bytes: &[u8], name: &str) -> Result<(String, Strin
     decode(bytes, name)
 }
 pub(crate) fn analysis_mask(text: &str, seeds: &[String]) -> Result<String, String> {
-    let mut r = Redactor::default();
+    analysis_redactor(text, seeds, false)?.redact(text)
+}
+
+fn analysis_redactor(
+    text: &str,
+    seeds: &[String],
+    keep_public_report_labels: bool,
+) -> Result<Redactor, String> {
+    let mut r = Redactor {
+        keep_public_report_labels,
+        ..Default::default()
+    };
     r.learn(text)?;
     for seed in seeds.iter().filter(|s| s.len() >= 2 && s.len() <= 4096) {
         let value = crate::deep_checks::json::string(seed);
@@ -1222,7 +1260,7 @@ pub(crate) fn analysis_mask(text: &str, seeds: &[String]) -> Result<String, Stri
     for c in labels.captures_iter(text) {
         if field_kind(c[1].trim()) == 2 {
             let v = c[2].trim().trim_matches('"');
-            if v.len() >= 2 {
+            if v.len() >= 2 && !(keep_public_report_labels && public_report_label(c[1].trim(), v)) {
                 let learned = r.replacement(&crate::deep_checks::json::string(v), 2);
                 r.known.insert(v.into(), learned);
             }
@@ -1232,8 +1270,175 @@ pub(crate) fn analysis_mask(text: &str, seeds: &[String]) -> Result<String, Stri
         return Err("Слишком много идентификаторов для безопасной подготовки".into());
     }
     r.prepare()?;
-    r.redact(text)
+    r.count = 0;
+    Ok(r)
 }
+
+/// Keep JSON token boundaries intact even when a string value contains markup,
+/// another JSON document or a credential label in free text.
+pub(crate) fn report_mask(
+    text: &str,
+    seeds: &[String],
+    json: bool,
+    session_id: &str,
+) -> Result<(String, usize), String> {
+    let mut redact = analysis_redactor(text, seeds, true)?;
+    if !json {
+        let protected = mask_embedded_pnp(text, session_id, &mut redact.count)?;
+        let protected = redact.redact(&protected)?;
+        return Ok((protected, redact.count));
+    }
+
+    static TOKENS: OnceLock<Regex> = OnceLock::new();
+    let tokens = TOKENS.get_or_init(|| rx(r#""(?:[^"\\]|\\.)*""#));
+    let mut protected = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut value_field = None;
+    for token in tokens.find_iter(text) {
+        if token.start() < cursor {
+            continue;
+        }
+        let value: String = serde_json::from_str(token.as_str())
+            .map_err(|e| format!("JSON string at {}: {e}", token.start()))?;
+        let tail = text[token.end()..].trim_start();
+        if let Some(rest) = tail.strip_prefix(':') {
+            let start = text.len() - rest.trim_start().len();
+            value_field = Some((start, value.clone()));
+            let key: String = value
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            let instance = matches!(
+                key.as_str(),
+                "pnpid" | "pnpdeviceid" | "deviceinstanceid" | "instanceid"
+            );
+            let secret = field_kind(&key) == 1
+                || [
+                    "recoverykey",
+                    "activationkey",
+                    "ключактивации",
+                    "резервныйключ",
+                ]
+                .iter()
+                .any(|s| key.contains(s));
+            let identity = field_kind(&key) == 2 && !text[start..].starts_with(['{', '[']);
+            if secret || identity || instance {
+                let end = value_end(text, start)?;
+                let original =
+                    serde_json::from_str::<String>(&text[start..end]).unwrap_or_default();
+                if matches!(&text[start..end], "null" | "\"\"")
+                    || (identity && !secret && !instance && public_report_label(&key, &original))
+                {
+                    // Preserve absence without inventing a pseudonym.
+                    protected.push_str(&text[cursor..end]);
+                    cursor = end;
+                    continue;
+                }
+                if instance && root_device_ordinal(&original) {
+                    // ROOT software enumerator ordinal, without a hardware serial suffix.
+                    protected.push_str(&text[cursor..end]);
+                    cursor = end;
+                    continue;
+                }
+                let replacement = if instance && !original.is_empty() {
+                    redact.count += 1;
+                    pnp_alias(&original, session_id)?
+                } else {
+                    redact.replacement(&text[start..end], if secret { 1 } else { 2 })
+                };
+                protected.push_str(&text[cursor..start]);
+                protected
+                    .push_str(&serde_json::to_string(&replacement).map_err(|e| e.to_string())?);
+                cursor = end;
+                continue;
+            }
+        }
+        let version = value_field.as_ref().is_some_and(|(start, key)| {
+            *start == token.start()
+                && key.to_ascii_lowercase().contains("version")
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
+        });
+        let masked = mask_embedded_pnp(&value, session_id, &mut redact.count)?;
+        let clean = if version {
+            masked
+        } else if masked.contains("\":") || masked.contains("\" :") {
+            redact.redact(&masked)?
+        } else {
+            redact.redact_text(masked)
+        };
+        protected.push_str(&text[cursor..token.start()]);
+        if value == clean {
+            protected.push_str(token.as_str());
+        } else {
+            protected.push_str(&serde_json::to_string(&clean).map_err(|e| e.to_string())?);
+        }
+        cursor = token.end();
+    }
+    protected.push_str(&text[cursor..]);
+    Ok((protected, redact.count))
+}
+
+fn pnp_alias(original: &str, session_id: &str) -> Result<String, String> {
+    let canonical = original.to_ascii_uppercase();
+    let hash = crate::content_hash::sha256(format!("{session_id}\0{canonical}").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let alias = format!("UNIT-{}", &hash[..12]);
+    let Some((prefix, _)) = canonical.rsplit_once('\\') else {
+        return Ok(alias);
+    };
+    let bus = prefix.split('\\').next().unwrap_or_default();
+    if matches!(bus, "BTHENUM" | "BTHLEDEVICE" | "BTH") && prefix.contains("\\DEV_") {
+        return Ok(format!("{bus}\\{alias}"));
+    }
+    Ok(format!("{prefix}\\{alias}"))
+}
+
+/// Event properties can carry both an instance ID and an interface path.
+/// Only model-level prefixes survive export.
+fn mask_embedded_pnp(text: &str, session_id: &str, count: &mut usize) -> Result<String, String> {
+    static INSTANCE: OnceLock<Regex> = OnceLock::new();
+    let pattern = INSTANCE.get_or_init(|| rx(r#"(?i)(?:\\\\\?\\(?:USB|HID|PCI|BTHENUM|BTHLEDEVICE)#[^#\s"<>]+#[^#\s"<>]+#\{[0-9A-F-]{36}\}|\b(?:PCI|USB|USBSTOR|SCSI|BTH|BTHENUM|BTHLEDEVICE|HID|ACPI|HTREE|SWD|STORAGE|HDAUDIO|DISPLAY|VMBUS|ROOT|IDE|LPTENUM|WPD|MMDEVAPI|XUSB)\\[^\\\s";|<>]+\\[A-Z0-9_&.{}#%+:-]+|\b(?:BTHENUM|BTHLEDEVICE|BTH)\\DEV_[0-9A-F]{12}\b)"#));
+    let mut cursor = 0;
+    let mut out = String::new();
+    for item in pattern.find_iter(text) {
+        let original = item.as_str();
+        if root_device_ordinal(original)
+            || original
+                .rsplit_once('\\')
+                .is_some_and(|(_, id)| id.starts_with("UNIT-"))
+        {
+            continue;
+        }
+        let alias = if let Some(path) = original.strip_prefix(r"\\?\") {
+            let instance = path.split('#').take(3).collect::<Vec<_>>().join("\\");
+            pnp_alias(&instance, session_id)?
+        } else {
+            pnp_alias(original, session_id)?
+        };
+        out.push_str(&text[cursor..item.start()]);
+        out.push_str(&alias);
+        cursor = item.end();
+        *count += 1;
+    }
+    if cursor == 0 {
+        return Ok(text.to_owned());
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+fn root_device_ordinal(value: &str) -> bool {
+    let mut segments = value.split('\\');
+    matches!((segments.next(), segments.next(), segments.next(), segments.next()),
+        (Some(root),Some(class),Some(ordinal),None)
+        if root.eq_ignore_ascii_case("ROOT") && !class.is_empty()
+            && class.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && ordinal.len() == 4 && ordinal.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(crate) struct AnalysisArchive {
     pub text: String,
     pub omitted: Vec<String>,

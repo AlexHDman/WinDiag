@@ -366,7 +366,16 @@ pub fn build_stage_details(
             StepProgress::Done => {
                 let deep_check = DeepCheck::of_step_index(i);
                 if let Some(o) = deep_check.and_then(|k| deep.iter().find(|o| o.check == k)) {
-                    d.state = state_of_result(o.effective_result());
+                    use crate::deep_checks::ChkdskFinding;
+                    d.state = match o.finding_class() {
+                        Some(
+                            ChkdskFinding::RepairRequired | ChkdskFinding::OfflineRepairRequired,
+                        ) => StageState::Problem,
+                        Some(ChkdskFinding::Inconclusive | ChkdskFinding::ScanFailed) => {
+                            StageState::Attention
+                        }
+                        _ => state_of_result(o.effective_result()),
+                    };
                     if !o.detail.is_empty() {
                         d.findings.push(o.detail.clone());
                     }
@@ -690,10 +699,12 @@ pub(crate) mod tests {
 
     pub(crate) fn report() -> AuditReport {
         AuditReport {
+            analysis: Default::default(),
             generated: "2026-09-30 10:11:12".into(),
             window_days: 30,
             complete: true,
             devices_scanned: 159,
+            device_inventory: Vec::new(),
             overall: Severity::Problem,
             items: vec![
                 item("GoodDev", "GOOD", Severity::Ok, vec![]),

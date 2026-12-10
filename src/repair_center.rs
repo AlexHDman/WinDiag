@@ -27,26 +27,128 @@ pub struct Installer {
     pub publisher: String,
     pub version: String,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DismSourceKind {
+    Iso,
+    WimEsd,
+    Folder,
+    #[default]
+    WindowsUpdate,
+}
+impl DismSourceKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Iso => "ISO",
+            Self::WimEsd => "WIM_ESD",
+            Self::Folder => "FOLDER",
+            Self::WindowsUpdate => "WINDOWS_UPDATE",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DismSource {
+    pub kind: DismSourceKind,
+    pub path: String,
+    pub candidate: Option<String>,
+    pub index: Option<u32>,
+}
+impl DismSource {
+    fn valid(&self) -> bool {
+        let suffix = |extensions: &[&str]| {
+            Path::new(&self.path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        };
+        let kind = match self.kind {
+            DismSourceKind::WindowsUpdate => {
+                return self.path.is_empty() && self.candidate.is_none() && self.index.is_none();
+            }
+            DismSourceKind::Iso => suffix(&["iso"]),
+            DismSourceKind::WimEsd => suffix(&["wim", "esd", "swm"]) && self.candidate.is_none(),
+            DismSourceKind::Folder => true,
+        };
+        kind && valid_servicing_path(&self.path)
+            && self.index.is_none_or(|index| index > 0)
+            && self.candidate.as_deref().is_none_or(|candidate| {
+                !candidate.is_empty()
+                    && !candidate.contains(':')
+                    && !unsafe_servicing_characters(candidate)
+                    && Path::new(candidate)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "Kind": self.kind.key(),
+            "Path": self.path,
+            "Candidate": self.candidate,
+            "Index": self.index,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DismRestoreOptions {
+    pub source: DismSource,
+    pub allow_windows_update: bool,
+    pub verify_scan_health: bool,
+    pub verify_sfc: bool,
+}
+
+fn unsafe_servicing_characters(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '<' | '>' | '|' | '?' | '*'))
+}
+
+fn valid_servicing_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !unsafe_servicing_characters(value)
+        && Path::new(value).is_absolute()
+        && (!cfg!(windows)
+            || matches!(bytes, [letter, b':', b'/' | b'\\', tail @ ..]
+                if letter.is_ascii_alphabetic() && !tail.contains(&b':')))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Analyze,
     AnalyzeInstaller(String),
+    #[allow(dead_code)] // Retained for legacy operation records and the MSI engine.
     AnalyzeProduct(String),
+    #[allow(dead_code)] // Retained for legacy operation records and the MSI engine.
     MsiInstall(Installer),
     History,
     Compare(PathBuf, PathBuf),
     ThumbnailCleanup(Vec<CacheFile>),
     UpdateCache,
+    UpdateDeepCleanup,
+    UpdateRepair,
     UpdateCheck,
     UpdateSearch,
     VolumeInventory,
     CheckSystem(DeepCheck),
+    DismCheckHealth,
+    DismSourceProbe(DismSource),
+    DismRestore(DismRestoreOptions),
+    SfcRestore,
+    SfcFile {
+        path: String,
+        repair: bool,
+    },
+    StabilizationCheck,
     CheckVolume(String),
     RepairVolume(String),
     ScheduleVolume(String),
     PreviousAnalysis,
     PreviousWindowsCleanup,
     VerifyPreviousWindows,
+    #[allow(dead_code)] // Retained for legacy operation records and the MSI engine.
     MsiRepair(String),
     MsiRemove(String),
     ComponentAnalysis,
@@ -58,6 +160,8 @@ impl Operation {
         matches!(
             self,
             Self::UpdateCache
+                | Self::UpdateDeepCleanup
+                | Self::UpdateRepair
                 | Self::MsiInstall(_)
                 | Self::ThumbnailCleanup(_)
                 | Self::RepairVolume(_)
@@ -67,6 +171,9 @@ impl Operation {
                 | Self::MsiRemove(_)
                 | Self::ComponentCleanup
                 | Self::ComponentResetBase
+                | Self::DismRestore(_)
+                | Self::SfcRestore
+                | Self::SfcFile { repair: true, .. }
         )
     }
     pub fn label(&self) -> &str {
@@ -79,12 +186,21 @@ impl Operation {
             Self::Compare(_, _) => "Сравнение диагностических отчётов",
             Self::ThumbnailCleanup(_) => "Очистка выбранных эскизов Windows",
             Self::UpdateCache => "Очистить кэш загрузок",
+            Self::UpdateDeepCleanup => "Глубокая очистка Windows Update",
+            Self::UpdateRepair => "Восстановление Windows Update",
             Self::UpdateCheck => "Проверить Windows Update",
             Self::UpdateSearch => "Поиск обновлений Windows",
             Self::VolumeInventory => "Список томов",
             Self::CheckSystem(DeepCheck::Sfc) => "Проверка SFC",
             Self::CheckSystem(DeepCheck::Dism) => "Проверка DISM",
             Self::CheckSystem(DeepCheck::Chkdsk) => "Проверка CHKDSK",
+            Self::DismCheckHealth => "Быстрая проверка DISM",
+            Self::DismSourceProbe(_) => "Проверка источника DISM",
+            Self::DismRestore(_) => "Восстановление DISM",
+            Self::SfcRestore => "Восстановление системных файлов",
+            Self::SfcFile { repair: false, .. } => "Проверка системного файла",
+            Self::SfcFile { repair: true, .. } => "Восстановление системного файла",
+            Self::StabilizationCheck => "Готовность к стабилизации Windows",
             Self::PreviousAnalysis => "Оценка Windows.old",
             Self::PreviousWindowsCleanup => "Удалить предыдущую Windows",
             Self::VerifyPreviousWindows => "Проверить удаление Windows.old",
@@ -108,12 +224,27 @@ impl Operation {
             Self::Compare(_, _) => ("Compare", ""),
             Self::ThumbnailCleanup(_) => ("ThumbnailCleanup", ""),
             Self::UpdateCache => ("UpdateCache", ""),
+            Self::UpdateDeepCleanup => ("UpdateDeepCleanup", ""),
+            Self::UpdateRepair => ("UpdateRepair", ""),
             Self::UpdateCheck => ("UpdateCheck", ""),
             Self::UpdateSearch => ("UpdateSearch", ""),
             Self::VolumeInventory => ("VolumeInventory", ""),
             Self::CheckSystem(DeepCheck::Sfc) => ("CheckSfc", ""),
             Self::CheckSystem(DeepCheck::Dism) => ("CheckDism", ""),
             Self::CheckSystem(DeepCheck::Chkdsk) => ("", ""),
+            Self::DismCheckHealth => ("DismCheckHealth", ""),
+            Self::DismSourceProbe(source) => ("DismSourceProbe", &source.path),
+            Self::DismRestore(options) => ("DismRestore", &options.source.path),
+            Self::SfcRestore => ("SfcRestore", ""),
+            Self::SfcFile { path, repair } => (
+                if *repair {
+                    "SfcRepairFile"
+                } else {
+                    "SfcVerifyFile"
+                },
+                path,
+            ),
+            Self::StabilizationCheck => ("StabilizationCheck", ""),
             Self::PreviousAnalysis => ("PreviousAnalysis", ""),
             Self::PreviousWindowsCleanup => ("PreviousWindowsCleanup", ""),
             Self::VerifyPreviousWindows => ("VerifyPreviousWindows", ""),
@@ -129,11 +260,83 @@ impl Operation {
     }
     pub fn valid(&self) -> bool {
         match self {
+            Self::DismSourceProbe(source) => source.valid(),
+            Self::DismRestore(options) => options.source.valid(),
+            Self::SfcFile { path, .. } => valid_servicing_path(path),
             Self::AnalyzeInstaller(p)=>Path::new(p).is_absolute() && p.to_ascii_lowercase().ends_with(".msi") && !p.chars().any(|c|c.is_control() || c=='"'),
             Self::MsiInstall(p)=>Operation::AnalyzeInstaller(p.path.clone()).valid() && Operation::MsiRemove(p.product.clone()).valid() && p.hash.len()==64 && p.hash.bytes().all(|b|b.is_ascii_hexdigit()) && !p.publisher.is_empty(),Self::ThumbnailCleanup(files)=>!files.is_empty() && files.len()<=128 && files.iter().all(|f|Path::new(&f.path).is_absolute() && f.hash.len()==64 && f.hash.bytes().all(|b|b.is_ascii_hexdigit()) && !f.identity.is_empty()),Self::CheckVolume(v)|Self::RepairVolume(v)|Self::ScheduleVolume(v)=>v.len()==2 && v.as_bytes()[0].is_ascii_uppercase() && v.ends_with(':'),Self::MsiRepair(g)|Self::MsiRemove(g)|Self::AnalyzeProduct(g)=>regex::Regex::new(r"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$").unwrap().is_match(g),Self::CheckSystem(DeepCheck::Chkdsk)=>false,_=>true}
     }
+    pub fn command_preview(&self) -> String {
+        match self {
+            Self::CheckSystem(DeepCheck::Sfc) => "sfc.exe /verifyonly".into(),
+            Self::CheckSystem(DeepCheck::Dism) => {
+                "dism.exe /Online /Cleanup-Image /ScanHealth".into()
+            }
+            Self::DismCheckHealth => "dism.exe /Online /Cleanup-Image /CheckHealth".into(),
+            Self::ComponentAnalysis => {
+                "dism.exe /Online /Cleanup-Image /AnalyzeComponentStore".into()
+            }
+            Self::DismRestore(options) => {
+                let mut cmd = String::from("dism.exe /Online /Cleanup-Image /RestoreHealth");
+                match options.source.kind {
+                    DismSourceKind::WindowsUpdate => {}
+                    DismSourceKind::WimEsd => {
+                        let path = &options.source.path;
+                        let format = if path.to_ascii_lowercase().ends_with(".esd") {
+                            "esd"
+                        } else {
+                            "wim"
+                        };
+                        let index = options
+                            .source
+                            .index
+                            .map_or_else(|| "<index>".into(), |index| index.to_string());
+                        cmd.push_str(&format!(" \"/Source:{format}:{path}:{index}\""));
+                    }
+                    DismSourceKind::Iso | DismSourceKind::Folder => {
+                        cmd.push_str(" /Source:<resolved source>")
+                    }
+                }
+                if options.source.kind != DismSourceKind::WindowsUpdate
+                    && !options.allow_windows_update
+                {
+                    cmd.push_str(" /LimitAccess");
+                }
+                cmd
+            }
+            Self::SfcRestore => "sfc.exe /scannow".into(),
+            Self::SfcFile { path, repair } => {
+                let flag = if *repair { "/scanfile" } else { "/verifyfile" };
+                format!("sfc.exe \"{flag}={path}\"")
+            }
+            Self::CheckVolume(drive) => format!("chkdsk.exe {drive} /scan (NTFS)"),
+            Self::RepairVolume(drive) | Self::ScheduleVolume(drive) => {
+                format!("chkdsk.exe {drive} /spotfix")
+            }
+            Self::ComponentCleanup => {
+                "dism.exe /Online /Cleanup-Image /StartComponentCleanup".into()
+            }
+            Self::ComponentResetBase => {
+                "dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase".into()
+            }
+            Self::StabilizationCheck => {
+                "DISM /ScanHealth → SFC /verifyonly → DISM /AnalyzeComponentStore".into()
+            }
+            _ => String::new(),
+        }
+    }
+
     pub fn consequences(&self) -> &str {
         match self {
+            Self::DismRestore(_) => {
+                "DISM изменит хранилище компонентов. Возможны длительное обслуживание и необходимость ручной перезагрузки."
+            }
+            Self::SfcRestore => {
+                "SFC проверит и при необходимости восстановит защищённые системные файлы. Перезагрузка не выполняется автоматически."
+            }
+            Self::SfcFile { repair: true, .. } => {
+                "SFC попытается восстановить выбранный защищённый системный файл. Перезагрузка не выполняется автоматически."
+            }
             Self::MsiInstall(_) => {
                 "Будет установлен выбранный подписанный MSI-пакет. Установщик может выполнять собственные изменения системы. Подпись не гарантирует безопасность. Автоматическая перезагрузка запрещена."
             }
@@ -143,6 +346,12 @@ impl Operation {
             Self::UpdateCache => {
                 "Будет сохранён журнал ошибок и переименован только кэш загрузок Windows Update. Службы будут возвращены к исходному состоянию. Старые данные сохранятся. Политики и разрешения не меняются."
             }
+            Self::UpdateDeepCleanup => {
+                "Будут сброшены кэш загрузок и локальная база истории Windows Update. Старые папки сохранятся для восстановления. Установленные обновления останутся. Освобождение места не ожидается."
+            }
+            Self::UpdateRepair => {
+                "Будут сброшены Download, DataStore и catroot2 Windows Update. Старые папки сохранятся. Службы вернутся к исходному состоянию; при доступности будет выполнен поиск через настроенный сервер обновлений."
+            }
             Self::RepairVolume(_) => {
                 "CHKDSK /spotfix изменяет файловую систему. Сделай резервную копию. Если том занят, назначение проверки при загрузке потребует отдельного разрешения."
             }
@@ -150,7 +359,7 @@ impl Operation {
                 "Windows получит разрешение проверить и исправить выбранный том при загрузке. Это может занять длительное время. Сделай резервную копию и перезагрузи компьютер вручную."
             }
             Self::PreviousWindowsCleanup => {
-                "Штатное удаление Windows.old лишит возможности отката к предыдущей Windows. Скопируй нужные файлы. В параметрах хранилища выбери только предыдущую установку Windows, затем проверь результат здесь."
+                "Windows удалит файлы предыдущей установки и остатки обновления системы. Откат к предыдущей Windows станет недоступен. Сохрани нужные файлы до запуска."
             }
             Self::ComponentResetBase => {
                 "DISM ResetBase делает удаление уже установленных пакетов обновлений невозможным. Сохрани резервную копию и подтверди глубокую очистку отдельно."
@@ -239,7 +448,7 @@ fn set_json(parts: &mut Vec<(String, Value)>, field: &str, value: &str) {
     }
 }
 
-fn render_json(value: &Value) -> String {
+pub(crate) fn render_json(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
@@ -268,13 +477,16 @@ fn payload(
 ) -> String {
     let quote = |s: &str| s.replace('\'', "''");
     format!(
-        "{}\n$ExpectedJSON='{}'\n$Operation='{}'\n$Target='{}'\n$Evidence='{}'\n$HistoryRoot='{}'\n{}",
+        "{}\n$ExpectedJSON='{}'\n$Operation='{}'\n$Target='{}'\n$Evidence='{}'\n$HistoryRoot='{}'\n{}\n{}\n{}\n{}",
         crate::ps_exec::PS_PRELUDE,
         quote(expected),
         kind,
         quote(target),
         quote(&directory.to_string_lossy()),
         quote(&history_root.to_string_lossy()),
+        include_str!("../embedded/WinStateDiag/RepairPreflight.ps1").trim_start_matches('\u{feff}'),
+        include_str!("../embedded/WinStateDiag/DismServicing.ps1").trim_start_matches('\u{feff}'),
+        include_str!("../embedded/WinStateDiag/NtfsDiagnostics.ps1").trim_start_matches('\u{feff}'),
         include_str!("../embedded/WinStateDiag/RepairCenter.ps1")
             .trim_start_matches('\u{feff}')
             .replace(
@@ -308,8 +520,19 @@ fn normalize_result(op: &Operation, raw: String) -> Result<String, String> {
     use deep_checks::ChkdskFinding::{Clean, Failed, ProblemsFound, Repaired};
     use deep_checks::chkdsk_finding as check_disk;
     let status = match (op, reported) {
-        (Operation::CheckSystem(check), "SYSTEM_CHECK") => {
-            match system_outcome(*check, &value).map(|v| v.result) {
+        (
+            Operation::CheckSystem(_)
+            | Operation::DismCheckHealth
+            | Operation::SfcFile { repair: false, .. },
+            "SYSTEM_CHECK",
+        ) => {
+            let check = match op {
+                Operation::DismCheckHealth => DeepCheck::Dism,
+                Operation::SfcFile { .. } => DeepCheck::Sfc,
+                Operation::CheckSystem(check) => *check,
+                _ => unreachable!(),
+            };
+            match system_outcome(check, &value).map(|v| v.result) {
                 Some(deep_checks::CheckResult::Ok) => "SYSTEM_CLEAN",
                 Some(deep_checks::CheckResult::Attention) => "PROBLEMS_FOUND",
                 Some(deep_checks::CheckResult::Error) => "FAILED",
@@ -347,7 +570,7 @@ fn normalize_result(op: &Operation, raw: String) -> Result<String, String> {
             Some(Repaired) => "BOOT_REPAIRED",
             Some(ProblemsFound) => "PROBLEMS_FOUND",
             Some(Failed) => "FAILED",
-            None => "BOOT_CHECK_OBSERVED",
+            _ => "BOOT_CHECK_OBSERVED",
         },
         _ => reported,
     };
@@ -473,7 +696,7 @@ pub(crate) fn load_history(root: &Path, identity: &str, cancel: &AtomicBool) -> 
                 let result = run_process(
                     &payload("ProbeScheduled", "", &path, &scope, root),
                     cancel,
-                    false,
+                    None,
                     None,
                 )
                 .and_then(|raw| normalize_result(&Operation::History, raw));
@@ -576,7 +799,7 @@ pub fn run(
         let result = run_process(
             &payload("VolumeInventory", "", &root, "{}", &root),
             &cancel,
-            false,
+            None,
             None,
         );
         return match result {
@@ -592,6 +815,7 @@ pub fn run(
             },
         };
     }
+    let start = Instant::now();
     let execute = || -> Result<String, String> {
         if !op.valid() {
             return Err("Недопустимый объект".into());
@@ -600,13 +824,14 @@ pub fn run(
         std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let q = json::string;
         let record = format!(
-            "{{\"computer\":{},\"operation\":{},\"kind\":{},\"confirmed\":{},\"producer_version\":{},\"started_at\":{}}}",
+            "{{\"computer\":{},\"operation\":{},\"kind\":{},\"confirmed\":{},\"producer_version\":{},\"started_at\":{},\"planned_command\":{}}}",
             q(&identity),
             q(op.label()),
             q(op.parameters().0),
             op.mutating(),
             q(crate::APP_VERSION),
-            q(&crate::repair::timestamp())
+            q(&crate::repair::timestamp()),
+            q(&op.command_preview())
         );
         let object_label = match &op {
             Operation::MsiRepair(id) | Operation::MsiRemove(id) | Operation::AnalyzeProduct(id) => {
@@ -634,7 +859,7 @@ pub fn run(
             return Err("Отменено до запуска".into());
         }
         let (kind, target) = op.parameters();
-        let expected=crate::repair_center::parse(&snapshot).map_or("{}".into(),|v|{let target=op.parameters().1;let key=if matches!(op,Operation::MsiRemove(_)|Operation::MsiRepair(_)){"Programs"}else{"Volumes"};let found=rows(&v,key).iter().find(|v|field(v,if key=="Programs"{"ProductCode"}else{"Drive"})==target);found.map_or("{}".into(),|v|format!("{{\"Name\":{},\"Version\":{},\"Publisher\":{},\"Context\":{},\"VolumeSerialNumber\":{}}}",json::string(field(v,"Name")),json::string(field(v,"Version")),json::string(field(v,"Publisher")),json::string(field(v,"Context")),json::string(field(v,"VolumeSerialNumber"))))});
+        let expected=crate::repair_center::parse(&snapshot).or_else(|| json::parse(&snapshot)).map_or("{}".into(),|v|{let target=op.parameters().1;let key=if matches!(op,Operation::MsiRemove(_)|Operation::MsiRepair(_)){"Programs"}else{"Volumes"};let found=rows(&v,key).iter().find(|v|field(v,if key=="Programs"{"ProductCode"}else{"Drive"})==target);found.map_or("{}".into(),|v|format!("{{\"Name\":{},\"Version\":{},\"Publisher\":{},\"Context\":{},\"VolumeSerialNumber\":{}}}",json::string(field(v,"Name")),json::string(field(v,"Version")),json::string(field(v,"Publisher")),json::string(field(v,"Context")),json::string(field(v,"VolumeSerialNumber"))))});
         let expected = if let Operation::ThumbnailCleanup(files) = &op {
             format!(
                 "[{}]",
@@ -664,13 +889,24 @@ pub fn run(
         } else {
             expected
         };
-        let expected = if op == Operation::VerifyPreviousWindows {
-            snapshot.clone()
-        } else {
-            expected
+        let expected = match &op {
+            Operation::VerifyPreviousWindows | Operation::ComponentResetBase => snapshot.clone(),
+            Operation::DismSourceProbe(source) => {
+                serde_json::json!({"Source":source.json()}).to_string()
+            }
+            Operation::DismRestore(options) => serde_json::json!({
+                "Source": options.source.json(),
+                "AllowWindowsUpdate": options.allow_windows_update,
+                "VerifyScanHealth": options.verify_scan_health,
+                "VerifySfc": options.verify_sfc,
+            })
+            .to_string(),
+            _ => expected,
         };
         let script = payload(kind, target, &dir, &expected, &root);
-        let raw = match run_process(&script, &cancel, op.mutating(), Some(&progress)) {
+        let protect_servicing = op.mutating() || matches!(op, Operation::CheckVolume(_));
+        let servicing = protect_servicing.then_some(dir.as_path());
+        let raw = match run_process(&script, &cancel, servicing, Some(&progress)) {
             Ok(raw) => normalize_result(&op, raw)?,
             Err(error) if op == Operation::UpdateSearch => {
                 let local = std::fs::read_to_string(dir.join("update-local.json"))
@@ -706,14 +942,25 @@ pub fn run(
                 "FAILED" => "REPAIR_FAILED",
                 _ => "RESULT_UNKNOWN",
             };
+            let execution = value.get("Execution");
+            let actual_command = execution.map_or("", |output| field(output, "Command"));
             let terminal = format!(
-                "{{\"repair_id\":{},\"computer\":{},\"source\":\"REPAIR_CENTER\",\"check\":{},\"status\":{},\"repair_status\":{},\"completed_at\":{},\"raw_result\":{}}}",
+                "{{\"repair_id\":{},\"computer\":{},\"source\":\"REPAIR_CENTER\",\"check\":{},\"status\":{},\"repair_status\":{},\"completed_at\":{},\"elapsed_ms\":{},\"command\":{},\"exit_code\":{},\"raw_result\":{}}}",
                 json::string(&id),
                 json::string(&identity),
                 json::string(op.parameters().0),
                 json::string(status),
                 json::string(verification),
                 json::string(&crate::repair::timestamp()),
+                start.elapsed().as_millis(),
+                json::string(if actual_command.is_empty() {
+                    field(&value, "Command")
+                } else {
+                    actual_command
+                }),
+                execution
+                    .and_then(|output| number(output, "ExitCode"))
+                    .map_or_else(|| "null".into(), |code| code.to_string()),
                 json::string(&raw)
             );
             std::fs::write(dir.join(format!("result-{id}.json")), terminal)
@@ -973,8 +1220,15 @@ pub fn status_label(code: &str) -> &str {
         "CLEANUP_COMPLETED" => "Очистка выбранных объектов завершена",
         "CHECK_COMPLETED" => "Проверка завершена; см. результат",
         "SYSTEM_CLEAN" | "DISK_CLEAN" => "Нарушений не найдено",
+        "SOURCE_PROBED" => "Подтверждён подходящий источник",
+        "SOURCE_REVIEW" => "Источники проверены; требуется выбор или уточнение",
+        "STABILIZATION_READY" => "Готовность к стабилизации подтверждена",
+        "STABILIZATION_BLOCKED" => "Готовность к стабилизации не подтверждена",
         "PROBLEMS_FOUND" => "Обнаружены нарушения",
         "SYSTEM_UNKNOWN" | "DISK_UNKNOWN" => "Результат проверки не подтверждён",
+        "DISK_REPAIRED_ONLINE" => "Исправлено онлайн",
+        "UNSUPPORTED" => "Метод проверки не поддерживается",
+        "SKIPPED" => "Проверка пропущена",
         "REPAIR_VERIFIED" => "Исправлено и проверено",
         "NEEDS_SCHEDULE" => "Том занят · можно запланировать проверку",
         "SCHEDULED" => "Запланировано · ожидается ручная перезагрузка",
@@ -990,6 +1244,9 @@ pub fn status_label(code: &str) -> &str {
         "PREVIOUS_ANALYZED" => "Предыдущая Windows: оценка готова",
         "AWAITING_WINDOWS_CLEANUP" => "Ожидается удаление в параметрах Windows",
         "CLEANUP_VERIFIED" => "Удаление подтверждено",
+        "PREVIOUS_ABSENT" => "Предыдущая установка Windows отсутствует",
+        "UPDATE_DEEP_CLEANED" => "Кэш и локальная история Windows Update сброшены",
+        "UPDATE_REPAIR_VERIFIED" => "Windows Update ответил на проверочный поиск",
         "SUCCESS_VERIFIED" => "Исправлено и проверено",
         "CANCELLED" => "Отменено",
         "BLOCKED" => "Запуск заблокирован",
@@ -1007,7 +1264,7 @@ pub fn status_label(code: &str) -> &str {
 fn run_process(
     script: &str,
     cancel: &AtomicBool,
-    mutating: bool,
+    servicing: Option<&Path>,
     progress: Option<&LiveProgress>,
 ) -> Result<String, String> {
     use std::{
@@ -1017,6 +1274,14 @@ fn run_process(
 
     let mut command = Command::new("powershell.exe");
     let entry = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))";
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        command.env(
+            "WSD_NTFS_HISTORY_ROOT",
+            dir.join("Reports").join(".ntfs-history"),
+        );
+    }
     command
         .env_remove("PSModulePath")
         .args([
@@ -1030,7 +1295,12 @@ fn run_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut guard = crate::engine::ProcessGuard::spawn(command).map_err(|e| e.to_string())?;
+    let mut guard = if servicing.is_some() {
+        crate::engine::ProcessGuard::spawn_servicing(command)
+    } else {
+        crate::engine::ProcessGuard::spawn(command)
+    }
+    .map_err(|e| e.to_string())?;
     let child = guard.child_mut();
     let stdout = child.stdout.take().ok_or("Нет канала результата")?;
     let stderr = child.stderr.take().ok_or("Нет канала ошибок")?;
@@ -1095,15 +1365,27 @@ fn run_process(
         .ok_or("Нет входного канала PowerShell")?;
     let sent = input.write_all(script.as_bytes());
     drop(input);
-    let never = AtomicBool::new(false);
-    let end = guard.wait_or_cancel(
-        if mutating { &never } else { cancel },
-        if mutating {
-            None
-        } else {
-            Some(Duration::from_secs(300))
-        },
-    );
+    let end = if let Some(directory) = servicing {
+        let mut signalled = false;
+        loop {
+            if !signalled
+                && (cancel.load(Ordering::SeqCst) || crate::engine::SHUTDOWN.load(Ordering::SeqCst))
+            {
+                signalled = std::fs::write(
+                    directory.join("cancel-requested.txt"),
+                    crate::repair::timestamp(),
+                )
+                .is_ok();
+            }
+            match guard.child_mut().try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(error) => break Err(crate::engine::WaitEnd::Io(error)),
+            }
+        }
+    } else {
+        guard.wait_or_cancel(cancel, Some(Duration::from_secs(300)))
+    };
     drop(guard);
     let bytes = runner
         .join()
@@ -1145,7 +1427,7 @@ mod process_tests {
         });
         let started = Instant::now();
         assert!(
-            run_process("Start-Sleep -Seconds 20", &flag, false, None)
+            run_process("Start-Sleep -Seconds 20", &flag, None, None)
                 .unwrap_err()
                 .contains("отменён")
         );
@@ -1157,7 +1439,7 @@ mod process_tests {
         )
         .replace("\\n", "\n");
         assert!(
-            run_process(&script, &AtomicBool::new(false), false, None)
+            run_process(&script, &AtomicBool::new(false), None, None)
                 .unwrap_err()
                 .contains("превышает")
         );
@@ -1169,6 +1451,12 @@ pub fn plan_target(op: &Operation) -> String {
         Operation::CheckVolume(v) | Operation::RepairVolume(v) | Operation::ScheduleVolume(v) => {
             v.clone()
         }
+        Operation::DismSourceProbe(source) => source.path.clone(),
+        Operation::DismRestore(options) if options.source.kind != DismSourceKind::WindowsUpdate => {
+            options.source.path.clone()
+        }
+        Operation::DismRestore(_) => "Windows Update".into(),
+        Operation::SfcFile { path, .. } => path.clone(),
         Operation::MsiInstall(p) => format!("{} · {} · {}", p.name, p.product, p.path),
         Operation::MsiRepair(id) | Operation::MsiRemove(id) | Operation::AnalyzeProduct(id) => {
             id.clone()
@@ -1177,6 +1465,8 @@ pub fn plan_target(op: &Operation) -> String {
         Operation::UpdateCache => {
             r"Windows\SoftwareDistribution\Download (старый кэш сохраняется)".into()
         }
+        Operation::UpdateDeepCleanup => r"WindowsSoftwareDistributionDownload и DataStore".into(),
+        Operation::UpdateRepair => r"Windows Update · Download, DataStore, catroot2".into(),
         Operation::PreviousWindowsCleanup
         | Operation::VerifyPreviousWindows
         | Operation::PreviousAnalysis => "Windows.old".into(),

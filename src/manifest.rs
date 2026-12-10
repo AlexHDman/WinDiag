@@ -123,6 +123,7 @@ fn module_name(m: EvidenceModule) -> &'static str {
         EvidenceModule::NvmeHealth => "nvme_health",
         EvidenceModule::StorageCorrelation => "storage_correlation",
         EvidenceModule::CrashDump => "crash_dump_analysis",
+        EvidenceModule::IntelliBsod => "intellibsod",
         EvidenceModule::GroupPolicyAdmx => "group_policy_admx_health",
         EvidenceModule::HardwareSensors => "hardware_sensors",
         EvidenceModule::FreezeIncidents => "freeze_hang_incidents",
@@ -421,7 +422,17 @@ fn disk_groups<'a>(files: &[&'a str], entries: &[EvidenceFile]) -> Vec<DiskGroup
 
 /// Builds `manifest.json` for the ZIP holding `entries` (the manifest
 /// itself is never listed).
-pub fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
+#[cfg(test)]
+fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
+    build_revision(ctx, entries, None, 0)
+}
+
+pub(crate) fn build_revision(
+    ctx: &ManifestContext,
+    entries: &[EvidenceFile],
+    operation_id: Option<&str>,
+    diagnostic_revision: u64,
+) -> Vec<u8> {
     let mut names: Vec<&str> = entries
         .iter()
         .map(|e| e.name.as_str())
@@ -438,6 +449,7 @@ pub fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
         EvidenceModule::NvmeHealth,
         EvidenceModule::StorageCorrelation,
         EvidenceModule::CrashDump,
+        EvidenceModule::IntelliBsod,
         EvidenceModule::GroupPolicyAdmx,
         EvidenceModule::HardwareSensors,
         EvidenceModule::FreezeIncidents,
@@ -459,12 +471,29 @@ pub fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
             continue;
         }
         let completed = files.iter().any(|n| !n.contains(USER_CANCELLED));
+        let b6_coverage = if m == EvidenceModule::IntelliBsod {
+            Some(
+                entries
+                    .iter()
+                    .filter(|e| e.name.starts_with("IntelliBSOD") && e.name.ends_with(".json"))
+                    .max_by_key(|e| e.name.as_str())
+                    .and_then(|e| json_field(&e.bytes, &["coverage"]))
+                    .unwrap_or_else(|| "UNKNOWN".into()),
+            )
+        } else {
+            None
+        };
         let mut fields = vec![
             format!("      \"name\": {}", json::string(module_name(m))),
             format!(
                 "      \"status\": {}",
                 json::string(if interrupted {
                     "failed"
+                } else if b6_coverage
+                    .as_deref()
+                    .is_some_and(|value| value != "COMPLETE")
+                {
+                    "partial"
                 } else if completed {
                     "completed"
                 } else {
@@ -473,6 +502,13 @@ pub fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
             ),
             format!("      \"evidence\": {}", str_list(&files, "      ")),
         ];
+        if let Some(coverage) = b6_coverage {
+            fields.push(format!(
+                "      \"coverage_status\": {}",
+                json::string(&coverage)
+            ));
+            fields.push("      \"original_dumps_included\": false".into());
+        }
         let expc_run = (m == EvidenceModule::Expc).then(|| {
             deep_checks::from_evidence_files(
                 entries
@@ -806,6 +842,14 @@ pub fn build(ctx: &ManifestContext, entries: &[EvidenceFile]) -> Vec<u8> {
             json::string(client)
         ));
     }
+    if ctx.session.is_some() {
+        out.push_str(&format!(
+            "  \"diagnostic_revision\": {diagnostic_revision},\n  \"operation_id\": {},\n",
+            operation_id
+                .map(json::string)
+                .unwrap_or_else(|| "null".into()),
+        ));
+    }
     out.push_str(&format!(
         "  \"created_at\": {},\n",
         json::string(&iso(ctx.created_at))
@@ -1000,10 +1044,10 @@ mod tests {
         let lock = include_str!("../Cargo.lock").replace("\r\n", "\n");
         let package = toml.split("[dependencies]").next().unwrap();
         assert!(package.contains("name = \"win_state_diag\""));
-        assert!(package.contains("\nversion = \"1.27.0\"\n"), "{package}");
-        assert!(lock.contains("name = \"win_state_diag\"\nversion = \"1.27.0\"\n"));
-        assert_eq!(PRODUCER_VERSION, "1.27");
-        assert_eq!(crate::APP_VERSION, "1.27");
+        assert!(package.contains("\nversion = \"1.44.0\"\n"), "{package}");
+        assert!(lock.contains("name = \"win_state_diag\"\nversion = \"1.44.0\"\n"));
+        assert_eq!(PRODUCER_VERSION, "1.44");
+        assert_eq!(crate::APP_VERSION, "1.44");
         let main = include_str!("lib.rs").replace("\r\n", "\n");
         assert!(main.contains("pub const APP_VERSION: &str = env!(\"WSD_DISPLAY_VERSION\");"));
         assert!(main.contains("format!(\"EXPC WinDiag — v{APP_VERSION}\")"));

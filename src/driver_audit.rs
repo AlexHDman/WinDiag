@@ -3,7 +3,7 @@
 //! kernel drivers that show up in failure evidence).
 //!
 //! Collection is done by the embedded, read-only `DriverAudit.ps1`
-//! (Get-CimInstance + Get-WinEvent only). Everything else — parsing,
+//! and local Windows inventory APIs. Everything else — parsing,
 //! correlation, severity, summary and the report — is pure Rust in this
 //! module, so it is unit tested without Windows.
 //!
@@ -25,6 +25,16 @@ use std::path::{Path, PathBuf};
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const COLLECTOR_PS1: &[u8] = include_bytes!("../embedded/WinStateDiag/DriverAudit.ps1");
 pub const SCHEMA: &str = "winstatediag.driver_audit/1";
+#[cfg(windows)]
+const OBSERVATIONS_PS1: &[u8] =
+    include_bytes!("../embedded/WinStateDiag/DriverAuditObservations.ps1");
+
+#[path = "driver_audit_conflicts.rs"]
+pub mod conflicts;
+#[path = "driver_audit_inventory.rs"]
+pub mod inventory;
+#[path = "driver_audit_support.rs"]
+pub mod support;
 /// Event look-back window passed to the collector.
 pub const WINDOW_DAYS: u32 = 30;
 
@@ -86,7 +96,7 @@ impl Category {
 }
 
 /// One `DEV` record from the collector.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct RawDevice {
     pub class: String,
     pub name: String,
@@ -103,6 +113,8 @@ pub struct RawDevice {
     pub signed: Option<bool>,
     pub pnp_id: String,
     pub service: String,
+    #[serde(flatten)]
+    pub properties: inventory::DeviceProperties,
 }
 
 /// One `SYS` record (Win32_SystemDriver).
@@ -160,6 +172,7 @@ pub struct RawAudit {
     pub sig_checks: Vec<RawSigCheck>,
     /// v1.0 authoritative driver-package identity (`PKG`).
     pub packages: Vec<DriverPackage>,
+    pub observations: inventory::Observations,
 }
 
 /// v1.0 `SIGCHK`: Authenticode facts of the image and the INF of a device
@@ -303,7 +316,7 @@ impl AuditItem {
                 return "NOT_PRESENT";
             }
             match self.pnp_source.as_str() {
-                "CfgMgr32.NOT_PRESENT" => return "NOT_PRESENT",
+                "CfgMgr32.NOT_PRESENT" | "Win32_PnPEntity.Present=False" => return "NOT_PRESENT",
                 "Win32_Printer.PRINT_QUEUE_NOT_PNP" => return "NOT_APPLICABLE",
                 _ => {}
             }
@@ -322,7 +335,18 @@ impl AuditItem {
 
     /// Adds evidence, merging duplicates (same kind/event/module/version/
     /// exception/process) into one entry with a count and first/last time.
-    pub fn add_evidence(&mut self, ev: Evidence) {
+    pub fn add_evidence(&mut self, mut ev: Evidence) {
+        if ev.event_id.is_some()
+            && (matches!(self.pnp_error_code, Some(22 | 45))
+                || matches!(
+                    self.pnp_source.as_str(),
+                    "CfgMgr32.NOT_PRESENT" | "Win32_PnPEntity.Present=False"
+                ))
+        {
+            ev.severity = Severity::Ok;
+            ev.reason
+                .push_str(" · История: устройство отключено или сейчас отсутствует.");
+        }
         let key = ev.dedup_key();
         if let Some(existing) = self.evidence.iter_mut().find(|e| e.dedup_key() == key) {
             existing.count += ev.count;
@@ -356,6 +380,7 @@ pub struct AuditReport {
     pub window_days: u32,
     pub complete: bool,
     pub devices_scanned: usize,
+    pub device_inventory: Vec<RawDevice>,
     pub overall: Severity,
     /// Audited drivers: the relevant categories plus anything with evidence.
     pub items: Vec<AuditItem>,
@@ -372,12 +397,14 @@ pub struct AuditReport {
     /// Internal INFO: not an item, not counted, not in the text report.
     pub expected_inactive: Vec<Evidence>,
     pub errors: Vec<String>,
+    pub analysis: std::sync::Arc<conflicts::Analysis>,
 }
 
 /// v1.1 RC: the event logs and queries the collector reads (DriverAudit.ps1).
 /// Shown in the text / JSON report so every status names its sources.
 pub const EVENT_SOURCES: &[&str] = &[
-    "System / Service Control Manager 7026, 7000 (7001, 7009 — контекст)",
+    "System / Service Control Manager 7026, 7000, 7001, 7009, 7011, 7023, 7024, 7031, 7034",
+    "System / Schannel",
     "System / Microsoft-Windows-Kernel-PnP 219",
     "System / Display 4101",
     "Application / Application Error 1000",
@@ -494,11 +521,27 @@ impl AuditReport {
         gaps
     }
 
+    pub fn combined_severity(&self) -> Severity {
+        self.analysis
+            .findings
+            .iter()
+            .filter(|f| f.timing == conflicts::Timing::Current)
+            .fold(self.overall, |severity, f| {
+                severity.max(match f.severity {
+                    "PROBLEM" => Severity::Problem,
+                    "WARNING" => Severity::Warning,
+                    _ => Severity::Ok,
+                })
+            })
+    }
+
     /// v1.1 RC: an OK with gaps in the evidence is not an OK. PROBLEM and
     /// WARNING stand on their own evidence and are never weakened.
     pub fn is_incomplete_ok(&self) -> bool {
-        matches!(self.overall, Severity::Ok | Severity::Incomplete)
-            && !self.coverage_gaps().is_empty()
+        matches!(
+            self.combined_severity(),
+            Severity::Ok | Severity::Incomplete
+        ) && !self.coverage_gaps().is_empty()
     }
 
     /// Verdict code for reports: OK / WARNING / PROBLEM / INCOMPLETE.
@@ -506,7 +549,7 @@ impl AuditReport {
         if self.is_incomplete_ok() {
             "INCOMPLETE"
         } else {
-            self.overall.code()
+            self.combined_severity().code()
         }
     }
 
@@ -589,91 +632,187 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 pub fn parse_collector_output(text: &str) -> RawAudit {
     let mut raw = RawAudit {
         window_days: WINDOW_DAYS,
         ..Default::default()
     };
     for line in text.lines() {
-        let line = line.trim_start_matches('\u{feff}').trim_end_matches('\r');
-        let f: Vec<&str> = line.split('\t').collect();
-        let get = |i: usize| f.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
-        match f.first().copied() {
-            Some("META") => match get(1).as_str() {
-                "generated" => raw.generated = get(2),
-                "window_days" => raw.window_days = get(2).parse().unwrap_or(WINDOW_DAYS),
-                "done" => raw.complete = true,
-                _ => {}
-            },
-            Some("DEV") => raw.devices.push(RawDevice {
-                class: get(1),
-                name: get(2),
-                manufacturer: get(3),
-                provider: get(4),
-                version: get(5),
-                date: get(6),
-                inf: get(7),
-                error_code: get(8).parse().ok(),
-                pnp_source: get(12),
-                pnp_query_error: get(13),
-                date_source: if get(14).is_empty() {
-                    "Win32_PnPSignedDriver.DriverDate (legacy)".into()
-                } else {
-                    get(14)
-                },
-                date_raw: if get(15).is_empty() { get(6) } else { get(15) },
-                signed: parse_bool(&get(9)),
-                pnp_id: get(10),
-                service: get(11),
-            }),
-            Some("SYS") => raw.sys_drivers.push(RawSysDriver {
-                name: get(1),
-                display_name: get(2),
-                path: get(3),
-                state: get(4),
-                start_mode: get(5),
-                service_type: get(6),
-                component_enabled: parse_bool(&get(7)),
-            }),
-            Some("DRVFILE") => raw.driver_files.push(RawDriverFile {
-                service: get(1),
-                path: get(2),
-                exists: parse_bool(&get(3)) == Some(true),
-                signature: get(4),
-                signer: get(5),
-                company: get(6),
-                version: get(7),
-            }),
-            Some("EVT") => raw.events.push(RawEvent {
-                tag: get(1),
-                id: get(2).parse().unwrap_or(0),
-                time: get(3),
-                provider: get(4),
-                props: get(5).split(" | ").map(|s| s.trim().to_string()).collect(),
-                message: get(6),
-                level: get(7).parse().ok(),
-            }),
-            Some("SIGCHK") => raw.sig_checks.push(RawSigCheck {
-                pnp_id: get(1),
-                image: get(2),
-                image_status: get(3),
-                image_signer: get(4),
-                inf_status: get(5),
-                inf_signer: get(6),
-            }),
-            Some("PKG") => raw.packages.push(DriverPackage {
-                published: get(1),
-                original: get(2),
-                provider: get(3),
-                class: get(4),
-                version: get(5),
-                date: get(6),
-            }),
-            Some("ERR") => raw.errors.push(format!("{}: {}", get(1), get(2))),
-            _ => {}
-        }
+        parse_collector_line(line, &mut raw);
     }
     raw
+}
+
+fn parse_observation<T: serde::de::DeserializeOwned>(
+    json: &str,
+    source: &str,
+    errors: &mut Vec<String>,
+) -> Option<T> {
+    match serde_json::from_str(json) {
+        Ok(row) => Some(row),
+        Err(err) => {
+            let message = format!("{source}: malformed observation at column {}", err.column());
+            if !errors.contains(&message) {
+                errors.push(message);
+            }
+            None
+        }
+    }
+}
+
+fn extend_observations<T: serde::de::DeserializeOwned>(
+    field: Option<&&str>,
+    source: &str,
+    rows: &mut Vec<T>,
+    errors: &mut Vec<String>,
+) {
+    rows.extend(parse_observation(
+        field.copied().unwrap_or_default(),
+        source,
+        errors,
+    ));
+}
+
+fn parse_collector_line(line: &str, raw: &mut RawAudit) {
+    let line = line.trim_start_matches('\u{feff}').trim_end_matches('\r');
+    let f: Vec<&str> = line.split('\t').collect();
+    let get = |i: usize| f.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+    match f.first().copied() {
+        Some("META") => match get(1).as_str() {
+            "generated" => raw.generated = get(2),
+            "window_days" => raw.window_days = get(2).parse().unwrap_or(WINDOW_DAYS),
+            "done" => raw.complete = true,
+            _ => {}
+        },
+        Some("DEV") => raw.devices.push(RawDevice {
+            class: get(1),
+            name: get(2),
+            manufacturer: get(3),
+            provider: get(4),
+            version: get(5),
+            date: get(6),
+            inf: get(7),
+            error_code: get(8).parse().ok(),
+            pnp_source: get(12),
+            pnp_query_error: get(13),
+            date_source: if get(14).is_empty() {
+                "Win32_PnPSignedDriver.DriverDate (legacy)".into()
+            } else {
+                get(14)
+            },
+            date_raw: if get(15).is_empty() { get(6) } else { get(15) },
+            signed: parse_bool(&get(9)),
+            pnp_id: get(10),
+            service: get(11),
+            properties: if let Some(json) = f.get(16).filter(|s| !s.is_empty()) {
+                parse_observation(json, "DEV properties", &mut raw.errors).unwrap_or_default()
+            } else {
+                inventory::DeviceProperties::default()
+            },
+        }),
+        Some("SYS") => raw.sys_drivers.push(RawSysDriver {
+            name: get(1),
+            display_name: get(2),
+            path: get(3),
+            state: get(4),
+            start_mode: get(5),
+            service_type: get(6),
+            component_enabled: parse_bool(&get(7)),
+        }),
+        Some("DRVFILE") => raw.driver_files.push(RawDriverFile {
+            service: get(1),
+            path: get(2),
+            exists: parse_bool(&get(3)) == Some(true),
+            signature: get(4),
+            signer: get(5),
+            company: get(6),
+            version: get(7),
+        }),
+        Some("EVT") => raw.events.push(RawEvent {
+            tag: get(1),
+            id: get(2).parse().unwrap_or(0),
+            time: get(3),
+            provider: get(4),
+            props: get(5).split(" | ").map(|s| s.trim().to_string()).collect(),
+            message: get(6),
+            level: get(7).parse().ok(),
+        }),
+        Some("SIGCHK") => raw.sig_checks.push(RawSigCheck {
+            pnp_id: get(1),
+            image: get(2),
+            image_status: get(3),
+            image_signer: get(4),
+            inf_status: get(5),
+            inf_signer: get(6),
+        }),
+        Some("PKG") => raw.packages.push(DriverPackage {
+            published: get(1),
+            original: get(2),
+            provider: get(3),
+            class: get(4),
+            version: get(5),
+            date: get(6),
+        }),
+        Some("EVT2") => {
+            if let Some(record) = parse_observation::<inventory::EventRecord>(
+                f.get(1).copied().unwrap_or_default(),
+                "EVT2",
+                &mut raw.errors,
+            ) {
+                if matches!(
+                    record.tag.as_str(),
+                    "APPCRASH" | "SCM7026" | "SCM7000" | "SCMERR" | "KPNP219" | "TDR4101" | "CI"
+                ) {
+                    raw.events.push(record.legacy());
+                }
+                raw.observations.events.push(record);
+            }
+        }
+        Some("SERVICE2") => extend_observations(
+            f.get(1),
+            "SERVICE2",
+            &mut raw.observations.services,
+            &mut raw.errors,
+        ),
+        Some("AV2") => extend_observations(
+            f.get(1),
+            "AV2",
+            &mut raw.observations.protection,
+            &mut raw.errors,
+        ),
+        Some("CRYPTO2") => extend_observations(
+            f.get(1),
+            "CRYPTO2",
+            &mut raw.observations.crypto,
+            &mut raw.errors,
+        ),
+        Some("REF2") => extend_observations(
+            f.get(1),
+            "REF2",
+            &mut raw.observations.references,
+            &mut raw.errors,
+        ),
+        Some("COVER") => {
+            raw.observations.coverage.insert(get(1), get(2));
+        }
+        Some("SYSTEM2") => {
+            if let Some(identity) = parse_observation::<serde_json::Value>(
+                f.get(1).copied().unwrap_or_default(),
+                "SYSTEM2",
+                &mut raw.errors,
+            ) {
+                let field = |key| identity[key].as_str().unwrap_or_default().to_owned();
+                raw.observations.manufacturer = field("manufacturer");
+                raw.observations.system_model = field("system_model");
+                raw.observations.board_vendor = field("board_vendor");
+                raw.observations.board_model = field("board_model");
+                raw.observations.portable = identity["portable"].as_bool();
+            }
+        }
+        Some("ERR") => raw.errors.push(format!("{}: {}", get(1), get(2))),
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1100,26 +1239,22 @@ fn package_conflicts(items: &mut [AuditItem], packages: &[DriverPackage]) {
 }
 
 fn device_facts(item: &mut AuditItem, dev: &RawDevice) {
+    if dev.properties.present == Some(false) && dev.error_code != Some(45) {
+        item.pnp_source = "Win32_PnPEntity.Present=False".into();
+    }
+    if conflicts::absent(dev) {
+        item.add_evidence(Evidence::fact(
+            EvidenceKind::ExpectedInactive,
+            Severity::Ok,
+            &item.pnp_source,
+            "NOT_PRESENT: текущее устройство отсутствует, состояние не проверялось".into(),
+        ));
+        return;
+    }
     match dev.error_code {
         Some(0) => {}
-        Some(45) => {
-            item.add_evidence(Evidence::fact(
-                EvidenceKind::ExpectedInactive,
-                Severity::Ok,
-                "PnP",
-                "NOT_PRESENT: код 45, устройство не подключено; запись сохранена".into(),
-            ));
-            return;
-        }
         Some(24) => {
             item.add_evidence(Evidence::fact(EvidenceKind::PnpError, Severity::Warning, "PnP", "Код 24: устройство отсутствует, не работает или не имеет полного комплекта драйверов; текущая причина не подтверждена".into()));
-        }
-        None if dev.pnp_source == "CfgMgr32.NOT_PRESENT" => {
-            item.add_evidence(Evidence::fact(
-                EvidenceKind::ExpectedInactive, Severity::Ok, &dev.pnp_source,
-                "NOT_PRESENT: driver inventory record without a current devnode; device health NOT TESTED".into(),
-            ));
-            return;
         }
         None if dev.pnp_source == "Win32_Printer.PRINT_QUEUE_NOT_PNP" => {
             item.add_evidence(Evidence::fact(
@@ -1249,6 +1384,7 @@ struct Ctx<'a> {
     items: Vec<AuditItem>,
     generated: &'a str,
     sys: &'a [RawSysDriver],
+    observations: &'a inventory::Observations,
     files: &'a [RawDriverFile],
     events: &'a [RawEvent],
     unattributed: Vec<Evidence>,
@@ -1485,7 +1621,17 @@ fn expected_inactive_check(
         None => failed.push("нет сведений о файле драйвера".into()),
         Some(f) => {
             if !f.exists {
-                failed.push(format!("файл {} отсутствует", f.path));
+                let state = ctx
+                    .observations
+                    .services
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&sd.name))
+                    .map(|s| s.path_state);
+                failed.push(if state == Some(inventory::FileState::Missing) {
+                    format!("файл {} отсутствует", f.path)
+                } else {
+                    format!("наличие файла {} не подтверждено", f.path)
+                });
             } else {
                 if file_name(&f.path).to_lowercase() != image {
                     failed.push("файл не совпадает с ImagePath".into());
@@ -1919,6 +2065,7 @@ pub fn classify(raw: &RawAudit) -> AuditReport {
         items: Vec::new(),
         generated: &raw.generated,
         sys: &raw.sys_drivers,
+        observations: &raw.observations,
         files: &raw.driver_files,
         events: &raw.events,
         unattributed: Vec::new(),
@@ -1944,7 +2091,9 @@ pub fn classify(raw: &RawAudit) -> AuditReport {
                 e.reason.push_str(&format!("; {}", dev.pnp_query_error));
             }
         }
-        if let Some(e) = signature_evidence(dev, &raw.sig_checks) {
+        if !conflicts::absent(dev)
+            && let Some(e) = signature_evidence(dev, &raw.sig_checks)
+        {
             item.add_evidence(e);
         }
         // Every device is kept for event correlation (service / instance id
@@ -1971,13 +2120,91 @@ pub fn classify(raw: &RawAudit) -> AuditReport {
         window_days: raw.window_days,
         complete: raw.complete,
         devices_scanned: scanned,
+        device_inventory: enrich_inventory(raw),
         overall,
+        analysis: conflicts::correlate(raw, &items, &ctx.expected_inactive).into(),
         items,
         unattributed: ctx.unattributed,
         software_findings: ctx.software_findings,
         expected_inactive: ctx.expected_inactive,
         errors: raw.errors.clone(),
     }
+}
+
+fn enrich_inventory(raw: &RawAudit) -> Vec<RawDevice> {
+    use std::collections::BTreeMap;
+    let packages: BTreeMap<_, _> = raw
+        .packages
+        .iter()
+        .map(|p| (p.published.to_ascii_lowercase(), p))
+        .collect();
+    let services: BTreeMap<_, _> = raw
+        .observations
+        .services
+        .iter()
+        .map(|s| (s.name.to_ascii_lowercase(), s))
+        .collect();
+    let files: BTreeMap<_, _> = raw
+        .driver_files
+        .iter()
+        .map(|f| (f.service.to_ascii_lowercase(), f))
+        .collect();
+    let checks: BTreeMap<_, _> = raw
+        .sig_checks
+        .iter()
+        .map(|s| (s.pnp_id.to_ascii_lowercase(), s))
+        .collect();
+    raw.devices
+        .iter()
+        .cloned()
+        .map(|mut dev| {
+            let facts = &mut dev.properties;
+            facts.identify();
+            if facts.present.is_none() {
+                if dev.error_code == Some(45) || dev.pnp_source == "CfgMgr32.NOT_PRESENT" {
+                    facts.present = Some(false);
+                } else if dev.pnp_source == "CfgMgr32.CM_Get_DevNode_Status" {
+                    facts.present = Some(true);
+                }
+            }
+            if let Some(p) = packages.get(&dev.inf.to_ascii_lowercase()) {
+                facts.original_inf.clone_from(&p.original);
+                facts
+                    .sources
+                    .push("Get-WindowsDriver / package identity".into());
+            }
+            if let Some(s) = services.get(&dev.service.to_ascii_lowercase())
+                && !s.path.is_empty()
+            {
+                facts.image_path.clone_from(&s.path);
+                facts.sources.push(s.source.clone());
+            }
+            if let Some(file) = files.get(&dev.service.to_ascii_lowercase())
+                && file.exists
+                && !file.path.is_empty()
+                && (facts.image_path.is_empty()
+                    || facts.image_path.eq_ignore_ascii_case(&file.path))
+            {
+                facts.image_path.clone_from(&file.path);
+                facts.image_signature.clone_from(&file.signature);
+                if !file.signer.is_empty() {
+                    facts.signer.clone_from(&file.signer);
+                }
+                facts.sources.push("Authenticode / driver image".into());
+            }
+            if let Some(s) = checks.get(&dev.pnp_id.to_ascii_lowercase()) {
+                facts.image_signature.clone_from(&s.image_status);
+                if !s.image_signer.is_empty() {
+                    facts.signer.clone_from(&s.image_signer);
+                }
+                if !s.image.is_empty() {
+                    facts.image_path.clone_from(&s.image);
+                }
+                facts.sources.push("Authenticode".into());
+            }
+            dev
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -2198,6 +2425,8 @@ pub fn to_json(r: &AuditReport) -> String {
             "PROBLEM requires concrete fault evidence (current PnP error, kernel Code Integrity failure, boot driver not loaded); WARNING includes application crashes in driver modules and recovered display timeouts, not proof of a current device fault. Unknown PnP is INCOMPLETE; driver age alone is never a finding."
         )
     );
+    let inventory = serde_json::to_string(&r.device_inventory).unwrap_or_else(|_| "null".into());
+    let _ = writeln!(o, "  \"device_inventory\": {inventory},");
     o.push_str("  \"items\": [");
     for (n, it) in r.items.iter().enumerate() {
         o.push_str(if n == 0 { "\n" } else { ",\n" });
@@ -2319,6 +2548,9 @@ pub fn to_json(r: &AuditReport) -> String {
     } else {
         "\n  ],\n"
     });
+    let _ = writeln!(o, "  \"driver_audit_revision\": 2,");
+    let analysis = serde_json::to_string(&*r.analysis).expect("A5 evidence is serializable");
+    let _ = writeln!(o, "  \"analysis\": {analysis},");
     let errs: Vec<String> = r.errors.iter().map(|e| json_str(e)).collect();
     let _ = writeln!(o, "  \"collection_errors\": [{}]", errs.join(", "));
     o.push_str("}\n");
@@ -2463,6 +2695,69 @@ pub fn to_text(r: &AuditReport) -> String {
             let _ = writeln!(o, "    • {e}");
         }
     }
+    if !r.analysis.devices.is_empty() || !r.analysis.findings.is_empty() {
+        let _ = writeln!(
+            o,
+            "\nDriverAudit 2.0 · программные конфликты: {}",
+            r.analysis.software_count()
+        );
+        for (source, status) in &r.analysis.observations.coverage {
+            let _ = writeln!(o, "  {source}: {status}");
+        }
+        for finding in &r.analysis.findings {
+            let _ = writeln!(
+                o,
+                "  [{}] {} · {} · {} · {} ×{} | {} — {} | {} | {} | {:?} | {} | {}",
+                finding.rule_id,
+                finding.component,
+                finding.category.label(true),
+                finding.confidence.label(true),
+                finding.timing.label(true),
+                finding.count,
+                finding.first_seen,
+                finding.last_seen,
+                finding.path,
+                finding.source,
+                finding.event_ids,
+                finding.codes.join(", "),
+                finding.explanation
+            );
+            let _ = writeln!(o, "    {}", finding.recommendation);
+        }
+        for device in &r.analysis.devices {
+            if let Some(dev) = r.device_inventory.get(device.inventory_index)
+                && !conflicts::absent(dev)
+            {
+                let states: Vec<_> = device.states.iter().map(|s| s.label(true)).collect();
+                let _ = writeln!(o, "  {} | {} | {}", dev.name, dev.pnp_id, states.join(", "));
+                let _ = writeln!(
+                    o,
+                    "    Class {} {} | Hardware IDs: {} | Compatible IDs: {} | {}",
+                    dev.class,
+                    dev.properties.class_guid,
+                    dev.properties.hardware_ids.join(", "),
+                    dev.properties.compatible_ids.join(", "),
+                    dev.properties.sources.join(", ")
+                );
+                let _ = writeln!(
+                    o,
+                    "    {} / {} / {} / {} | {} | {} | {}",
+                    dev.inf,
+                    dev.properties.original_inf,
+                    dev.provider,
+                    dev.version,
+                    dev.date,
+                    dev.service,
+                    dev.properties.image_path
+                );
+            }
+        }
+        let _ = writeln!(
+            o,
+            "  Исходные события с RecordID: {} (DriverAudit JSON).",
+            r.analysis.observations.events.len()
+        );
+    }
     o
 }
 
@@ -2492,6 +2787,15 @@ pub fn write_report(report: &AuditReport, dir: &Path, tag: &str) -> Result<PathB
 /// process early. Classification is unchanged.
 pub type ProgressSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 
+pub fn progress_fraction(text: &str) -> Option<f32> {
+    let (phase, _) = text.split_once(';')?;
+    let (_, numbers) = phase.split_once(": ")?;
+    let (done, total) = numbers.split_once('/')?;
+    let done = done.parse::<u32>().ok()?;
+    let total = total.parse::<u32>().ok()?;
+    (total > 0 && done <= total).then(|| done as f32 / total as f32)
+}
+
 pub fn progress_text(line: &str) -> Option<String> {
     let fields: Vec<_> = line.trim().split('\t').collect();
     if fields.first().copied() != Some("PROGRESS") || fields.len() != 5 {
@@ -2520,15 +2824,40 @@ pub fn run_audit_with_progress(
     cancel: &std::sync::atomic::AtomicBool,
     progress: Option<ProgressSink>,
 ) -> Result<AuditReport, String> {
-    let text = run_collector(work_dir, cancel, progress)?;
-    let raw = parse_collector_output(&text);
-    if raw.devices.is_empty() && !raw.errors.is_empty() {
+    run_audit_in_session(work_dir, cancel, progress, None)
+}
+
+pub fn run_audit_in_session(
+    work_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: Option<ProgressSink>,
+    defender_snapshot: Option<&str>,
+) -> Result<AuditReport, String> {
+    let mut raw = run_collector(work_dir, cancel, progress.clone(), defender_snapshot)?;
+    if raw.devices.is_empty()
+        && raw.observations.events.is_empty()
+        && raw.observations.services.is_empty()
+        && raw.observations.protection.is_empty()
+        && raw.observations.references.is_empty()
+        && raw.observations.crypto.is_empty()
+    {
         return Err(format!(
             "Проверка драйверов: не удалось получить список устройств ({})",
             raw.errors.join("; ")
         ));
     }
-    Ok(classify(&raw))
+    #[cfg(windows)]
+    if raw.complete && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        inventory::collect_native(&mut raw.observations, &mut raw.errors);
+    }
+    if let Some(sink) = &progress {
+        sink("Evidence correlation".into());
+    }
+    let result = classify(&raw);
+    if let Some(sink) = progress {
+        sink("Preparing findings".into());
+    }
+    Ok(result)
 }
 
 #[cfg(windows)]
@@ -2536,7 +2865,8 @@ fn run_collector(
     work_dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     progress: Option<ProgressSink>,
-) -> Result<String, String> {
+    defender_snapshot: Option<&str>,
+) -> Result<RawAudit, String> {
     use crate::engine::{ProcessGuard, WaitEnd};
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -2545,7 +2875,16 @@ fn run_collector(
     std::fs::create_dir_all(work_dir).map_err(|e| format!("Driver Audit: {e}"))?;
     let script = work_dir.join("DriverAudit.ps1");
     std::fs::write(&script, COLLECTOR_PS1).map_err(|e| format!("Driver Audit: {e}"))?;
+    std::fs::write(
+        work_dir.join("DriverAuditObservations.ps1"),
+        OBSERVATIONS_PS1,
+    )
+    .map_err(|e| format!("Driver Audit: {e}"))?;
     let mut cmd = Command::new("powershell.exe");
+    cmd.env_remove("WSD_A5_DEFENDER_SNAPSHOT");
+    if let Some(snapshot) = defender_snapshot {
+        cmd.env("WSD_A5_DEFENDER_SNAPSHOT", snapshot);
+    }
     let logs = crate::app_paths::data_root(work_dir)
         .join("Logs")
         .join("DriverAudit");
@@ -2577,43 +2916,51 @@ fn run_collector(
         .take()
         .ok_or("Driver Audit: нет stdout")?;
     let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
+        let mut raw = RawAudit {
+            window_days: WINDOW_DAYS,
+            ..Default::default()
+        };
         let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(_) => {
-                    buf.extend_from_slice(b"ERR\tstdout\tRead failed\n");
+                Err(err) => {
+                    raw.errors.push(format!("A5 stdout: {err}"));
                     break;
                 }
             }
+            let line = String::from_utf8_lossy(&line);
             if let (Some(sink), Some(text)) = (&progress, progress_text(&line)) {
                 sink(text);
-            }
-            if buf.len() + line.len() <= 64 * 1024 * 1024 {
-                buf.extend_from_slice(line.as_bytes());
-            } else if !buf.ends_with(b"ERR\tstdout\tOutput limit exceeded\n") {
-                buf.extend_from_slice(b"ERR\tstdout\tOutput limit exceeded\n");
+            } else {
+                parse_collector_line(line.trim_end_matches(['\r', '\n']), &mut raw);
             }
         }
-        buf
+        raw
     });
-    match guard.wait_or_cancel(cancel, Some(Duration::from_secs(180))) {
-        Ok(_) => {}
+    let outcome = guard.wait_or_cancel(cancel, Some(Duration::from_secs(180)));
+    drop(guard);
+    let mut raw = reader
+        .join()
+        .map_err(|_| "Driver Audit stdout worker failed".to_string())?;
+    let failure = match outcome {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("A5 collector exit {status}")),
         Err(WaitEnd::Cancelled) => {
-            let _ = reader.join();
-            return Err("Проверка драйверов остановлена пользователем.".into());
+            raw.observations.interrupted = true;
+            Some("Проверка драйверов остановлена пользователем.".into())
         }
-        Err(WaitEnd::TimedOut) => {
-            let _ = reader.join();
-            return Err("Проверка драйверов прервана по таймауту (180 с).".into());
-        }
-        Err(WaitEnd::Io(e)) => return Err(format!("Driver Audit: {e}")),
+        Err(WaitEnd::TimedOut) => Some("Проверка драйверов прервана по таймауту (180 с).".into()),
+        Err(WaitEnd::Io(e)) => Some(format!("Driver Audit: {e}")),
+    };
+    if let Some(failure) = failure {
+        raw.complete = false;
+        raw.errors.push(failure);
     }
-    let bytes = reader.join().unwrap_or_default();
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(raw)
 }
 
 #[cfg(not(windows))]
@@ -2621,7 +2968,8 @@ fn run_collector(
     _work_dir: &Path,
     _cancel: &std::sync::atomic::AtomicBool,
     _progress: Option<ProgressSink>,
-) -> Result<String, String> {
+    _defender_snapshot: Option<&str>,
+) -> Result<RawAudit, String> {
     Err("Проверка драйверов доступна только в Windows.".into())
 }
 
@@ -2953,6 +3301,7 @@ mod tests {
             errors: vec![],
             sig_checks: Vec::new(),
             packages: Vec::new(),
+            observations: Default::default(),
         })
     }
 
@@ -3837,6 +4186,7 @@ mod tests {
             errors: vec![],
             sig_checks: Vec::new(),
             packages: Vec::new(),
+            observations: Default::default(),
         })
     }
 
@@ -4247,3 +4597,7 @@ mod tests {
         assert_eq!(window_start("garbage", 30), None);
     }
 }
+
+#[cfg(test)]
+#[path = "driver_audit_v2_tests.rs"]
+mod driver_audit_v2_tests;

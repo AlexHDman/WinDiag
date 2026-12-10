@@ -15,9 +15,37 @@ pub enum Vendor {
     Amd,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFactor {
+    Desktop,
+    Mobile,
+    Both,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FormFilter {
+    #[default]
+    All,
+    Desktop,
+    Mobile,
+}
+
+impl FormFactor {
+    pub fn matches(self, filter: FormFilter) -> bool {
+        match filter {
+            FormFilter::All => true,
+            FormFilter::Desktop => matches!(self, Self::Desktop | Self::Both),
+            FormFilter::Mobile => matches!(self, Self::Mobile | Self::Both),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Score {
     pub mean: f64,
+    pub min: f64,
+    pub max: f64,
     pub accepted: u32,
     pub excluded: u32,
     pub duplicates: u32,
@@ -69,6 +97,7 @@ pub struct Specs {
 pub struct Cpu {
     pub name: String,
     pub vendor: Vendor,
+    pub form: FormFactor,
     pub specs: Specs,
     pub product_url: Option<String>,
     pub score: Option<Score>,
@@ -183,12 +212,22 @@ fn parse_spec(node: &Json, sources: &Json) -> Option<Spec> {
 fn parse_score(run: &Json, version: &str) -> Option<Score> {
     let count = |name| u32::try_from(run.get(name)?.as_int()?).ok();
     let mean = run.get("mean")?.as_f64()?;
+    let min = run.get("min")?.as_f64()?;
+    let max = run.get("max")?.as_f64()?;
     let accepted = count("accepted")?;
-    if !mean.is_finite() || mean <= 0. || accepted == 0 || string(run, "version")? != version {
+    if ![min, mean, max]
+        .into_iter()
+        .all(|v| v.is_finite() && v > 0.)
+        || !(min..=max).contains(&mean)
+        || accepted == 0
+        || string(run, "version")? != version
+    {
         return None;
     }
     Some(Score {
         mean,
+        min,
+        max,
         accepted,
         excluded: count("excluded")?,
         duplicates: count("duplicates")?,
@@ -198,7 +237,7 @@ fn parse_score(run: &Json, version: &str) -> Option<Score> {
 impl Catalog {
     fn parse(data: &str) -> Option<Self> {
         let root = Json::parse(data).ok()?;
-        if root.get("schema")?.as_int()? != 2 {
+        if root.get("schema")?.as_int()? != 3 {
             return None;
         }
         let benchmark = root.get("benchmark")?;
@@ -221,6 +260,13 @@ impl Catalog {
                 "amd" => Vendor::Amd,
                 _ => return None,
             };
+            let form = match string(item, "form")? {
+                "desktop" => FormFactor::Desktop,
+                "mobile" => FormFactor::Mobile,
+                "both" => FormFactor::Both,
+                "unknown" => FormFactor::Unknown,
+                _ => return None,
+            };
             let fields = item.get("specs")?;
             let field = |key| parse_spec(fields.get(key)?, sources);
             let score = if let Some(run) = item.get("blender") {
@@ -234,6 +280,7 @@ impl Catalog {
             models.push(Cpu {
                 name: name.to_owned(),
                 vendor,
+                form,
                 product_url: string(item, "product_url").map(str::to_owned),
                 specs: Specs {
                     generation: field("generation")?,
@@ -298,16 +345,9 @@ impl Catalog {
         }
         let mut ranks = vec![u8::MAX; self.models.len()];
         for (key, &index) in &self.by_key {
-            let rank = if key == &query {
-                0
-            } else if key.ends_with(&query) {
-                1
-            } else if key.contains(&query) {
-                2
-            } else {
-                continue;
-            };
-            ranks[index] = ranks[index].min(rank);
+            if let Some(rank) = search_rank(key, &query) {
+                ranks[index] = ranks[index].min(rank);
+            }
         }
         let mut matches: Vec<_> = ranks
             .into_iter()
@@ -319,13 +359,67 @@ impl Catalog {
     }
 }
 
-pub fn embedded() -> Option<&'static Catalog> {
-    static DATA: OnceLock<Option<Catalog>> = OnceLock::new();
-    DATA.get_or_init(|| Catalog::parse(CATALOG_BYTES)).as_ref()
+fn search_rank(key: &str, query: &str) -> Option<u8> {
+    if key == query {
+        Some(0)
+    } else if key.ends_with(query) {
+        Some(1)
+    } else if key.contains(query) {
+        Some(2)
+    } else if query.len() >= 4 && query.len() <= key.len() + 1 {
+        let (key, query) = (key.as_bytes(), query.as_bytes());
+        let lengths = (query.len() - 1)..=(query.len() + 1).min(key.len());
+        lengths
+            .clone()
+            .filter_map(|len| one_edit_penalty(&key[key.len() - len..], query))
+            .min()
+            .map(|penalty| 3 + penalty)
+            .or_else(|| {
+                lengths
+                    .flat_map(|len| key.windows(len))
+                    .filter_map(|window| one_edit_penalty(window, query))
+                    .min()
+                    .map(|penalty| 5 + penalty)
+            })
+    } else {
+        None
+    }
 }
 
-pub fn difference(cpu: Option<Score>, baseline: Option<Score>) -> Option<f64> {
-    Some((cpu?.mean / baseline?.mean - 1.) * 100.)
+// Keys and queries contain only ASCII letters and digits after model_key.
+fn one_edit_penalty(a: &[u8], b: &[u8]) -> Option<u8> {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let prefix = short.iter().zip(long).take_while(|(x, y)| x == y).count();
+    let (short, long) = (&short[prefix..], &long[prefix..]);
+    match long.len() - short.len() {
+        // Prefer a swap of adjacent model characters over a changed character.
+        0 if short.len() >= 2
+            && short[0] == long[1]
+            && short[1] == long[0]
+            && short[2..] == long[2..] =>
+        {
+            Some(0)
+        }
+        0 if !short.is_empty() && short[1..] == long[1..] => Some(1),
+        1 if short == &long[1..] => Some(1),
+        _ => None,
+    }
+}
+
+pub fn embedded() -> Option<&'static Catalog> {
+    static DATA: OnceLock<Option<Catalog>> = OnceLock::new();
+    DATA.get_or_init(|| {
+        crate::lifecycle::measure(
+            crate::lifecycle::Log::Startup,
+            "offline-cpu-catalog",
+            || Catalog::parse(CATALOG_BYTES),
+        )
+    })
+    .as_ref()
+}
+
+pub fn relative(cpu: Option<Score>, baseline: Option<Score>) -> Option<f64> {
+    Some(cpu?.mean / baseline?.mean * 100.)
 }
 
 #[cfg(test)]
@@ -333,11 +427,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v130_offline_catalog_keeps_required_search_queries() {
+        let catalog = embedded().expect("embedded CPU catalog");
+        for (query, expected) in [
+            ("144", "i5-14490F"),
+            ("1449", "i5-14490F"),
+            ("14490F", "i5-14490F"),
+            ("i5 14490", "i5-14490F"),
+            ("14700K", "i7-14700K"),
+            ("270K", "270K Plus"),
+            ("270K Plus", "270K Plus"),
+            ("6600H", "6600H"),
+        ] {
+            assert!(
+                catalog
+                    .search(query)
+                    .iter()
+                    .any(|&i| catalog.models[i].name.contains(expected)),
+                "{query}: {expected} not found"
+            );
+        }
+    }
+
+    #[test]
+    fn i5_14490f_is_an_exact_unscored_desktop_sku_and_search_ranks_literals_first() {
+        let catalog = embedded().unwrap();
+        let index = catalog.find("Intel(R) Core(TM) i5-14490F").unwrap();
+        let cpu = &catalog.models()[index];
+        assert_eq!(cpu.name, "Intel Core i5-14490F");
+        assert_eq!(cpu.vendor, Vendor::Intel);
+        assert!(cpu.form.matches(FormFilter::Desktop));
+        assert!(!cpu.form.matches(FormFilter::Mobile));
+        assert_eq!(cpu.specs.cores.value, "10");
+        assert_eq!(cpu.specs.threads.value, "16");
+        assert_eq!(cpu.specs.l2.value, "9.5");
+        assert_eq!(cpu.specs.mtp.value, "148");
+        assert!(cpu.score.is_none());
+        for query in ["1449", "14490f", "i5 14490", "I5--14490 F", "14409f"] {
+            assert_eq!(
+                catalog.search(query).first().copied(),
+                Some(index),
+                "{query}"
+            );
+        }
+        let matches = catalog.search("14700K");
+        assert_eq!(matches[0], catalog.find("Intel Core i7-14700K").unwrap());
+        assert!(matches.contains(&catalog.find("Intel Core i7-14700KF").unwrap()));
+        for (key, query, rank) in [
+            ("intelcorei514490f", "intelcorei514490f", 0),
+            ("intelcorei514490f", "14490f", 1),
+            ("intelcorei514490f", "1449", 2),
+            ("intelcorei514490f", "14409f", 3),
+            ("intelcorei514490f", "14489", 6),
+        ] {
+            assert_eq!(search_rank(key, query), Some(rank));
+        }
+        assert!(search_rank("intelcorei514490f", "zz00000").is_none());
+    }
+
+    #[test]
     fn exact_desktop_skus_and_windows_cpu_names_resolve() {
         let catalog = embedded().unwrap();
-        assert_eq!(catalog.models().len(), 240);
+        assert!(catalog.models().len() >= 1000);
         assert_eq!(catalog.benchmark.version, "4.5.0");
-        assert!(catalog.find("Intel Core i9 13900HK").is_none());
+        assert_eq!(
+            catalog.models()[catalog.find("Intel Core i9 13900HK").unwrap()].form,
+            FormFactor::Mobile
+        );
+        for name in [
+            "Intel Core i7-7700",
+            "Intel Core i7-8700K",
+            "Intel Core i5-9400F",
+            "AMD Ryzen 5 1600",
+            "AMD Ryzen 7 2700X",
+            "AMD Ryzen 5 3600",
+        ] {
+            assert_eq!(
+                catalog.models()[catalog.find(name).unwrap_or_else(|| panic!("{name}"))].form,
+                FormFactor::Desktop
+            );
+        }
+        for cpu in catalog.models() {
+            if let Some(score) = cpu.score {
+                assert!(
+                    (score.min..=score.max).contains(&score.mean),
+                    "{}",
+                    cpu.name
+                );
+            }
+        }
         let exact = catalog
             .find("11th Gen Intel(R) Core(TM) i7-11700K @ 3.60GHz")
             .unwrap();
@@ -435,8 +613,8 @@ mod tests {
             .unwrap();
         assert!(!catalog.ranked.contains(&missing));
         let score = catalog.models()[catalog.ranked[0]].score;
-        assert_eq!(difference(None, score), None);
-        assert_eq!(difference(score, None), None);
-        assert_eq!(difference(score, score), Some(0.));
+        assert_eq!(relative(None, score), None);
+        assert_eq!(relative(score, None), None);
+        assert_eq!(relative(score, score), Some(100.));
     }
 }

@@ -1,4 +1,6 @@
-use crate::cpu_catalog::{self, Catalog, Cpu, DetectedCpu, Score, Spec, SpecStatus, Vendor};
+use crate::cpu_catalog::{
+    self, Catalog, Cpu, DetectedCpu, FormFilter, Score, Spec, SpecStatus, Vendor,
+};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 const PANEL: Color32 = Color32::from_rgb(13, 26, 42);
@@ -19,18 +21,25 @@ enum RankingRow {
     UnscoredHeading,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ComparisonCpu {
+    Local,
+    Model(usize),
+}
+
 #[derive(Default)]
 pub struct State {
     identity: Option<String>,
     installed: Option<usize>,
+    include_local: bool,
     compared: Vec<usize>,
+    baseline: Option<ComparisonCpu>,
     chart_share: Option<f32>,
     jump: Option<RankingRow>,
     vendor: Vendor,
-    query: String,
-    search_open: bool,
-    search_choice: usize,
-    focus_search: bool,
+    form: FormFilter,
+    add_search: CpuPicker,
+    baseline_search: CpuPicker,
 }
 
 fn label(ru: bool, a: &'static str, b: &'static str) -> &'static str {
@@ -39,10 +48,7 @@ fn label(ru: bool, a: &'static str, b: &'static str) -> &'static str {
 
 impl State {
     pub fn open(&mut self) {
-        *self = Self {
-            focus_search: true,
-            ..Default::default()
-        };
+        self.add_search.focus = true;
     }
 
     fn attach(&mut self, c: &Catalog, cpu: &str) {
@@ -50,10 +56,29 @@ impl State {
         if self.identity.as_deref() == Some(&key) {
             return;
         }
+        // A new passport can arrive after opening the dialog. When a model was
+        // already selected by search, adopt that column as the local one.
+        let first_cpu = self.identity.as_ref().is_none_or(String::is_empty);
         self.identity = Some(key);
         self.installed = c.find(cpu);
-        self.compared.retain(|i| Some(*i) != self.installed);
+        if cpu.is_empty() {
+            self.remove(ComparisonCpu::Local);
+        } else if first_cpu && self.compared.len() < COMPARISON_LIMIT + 1 {
+            self.include_local = true;
+        }
+        if self.include_local {
+            self.adopt_selected_local();
+        }
         self.jump = self.installed_row(cpu);
+    }
+
+    fn adopt_selected_local(&mut self) {
+        if let Some(index) = self.installed {
+            self.compared.retain(|&i| i != index);
+            if self.baseline == Some(ComparisonCpu::Model(index)) {
+                self.baseline = Some(ComparisonCpu::Local);
+            }
+        }
     }
 
     fn installed_row(&self, name: &str) -> Option<RankingRow> {
@@ -62,24 +87,76 @@ impl State {
             .or_else(|| (!name.is_empty()).then_some(RankingRow::Detected))
     }
 
+    fn additional_limit(&self) -> usize {
+        COMPARISON_LIMIT + usize::from(!self.include_local)
+    }
+
+    fn can_restore(&self) -> bool {
+        !self.include_local
+            && (self.compared.len() <= COMPARISON_LIMIT
+                || self.installed.is_some_and(|i| self.compared.contains(&i)))
+    }
+
+    fn restore_local(&mut self) {
+        if self.can_restore() {
+            self.baseline = self.base();
+            self.include_local = true;
+            self.adopt_selected_local();
+        }
+    }
+
     fn can_add(&self, cpu: usize) -> bool {
-        self.compared.len() < COMPARISON_LIMIT
-            && self.installed != Some(cpu)
-            && !self.compared.contains(&cpu)
+        if self.installed == Some(cpu) {
+            return self.can_restore();
+        }
+        self.compared.len() < self.additional_limit() && !self.compared.contains(&cpu)
     }
 
     fn add(&mut self, cpu: usize) {
-        if self.can_add(cpu) {
+        if !self.can_add(cpu) {
+            return;
+        }
+        if self.installed == Some(cpu) {
+            self.restore_local();
+        } else {
             self.compared.push(cpu);
         }
     }
 
-    fn remove(&mut self, cpu: usize) {
-        self.compared.retain(|i| *i != cpu);
+    fn remove(&mut self, cpu: ComparisonCpu) {
+        match cpu {
+            ComparisonCpu::Local => self.include_local = false,
+            ComparisonCpu::Model(index) => self.compared.retain(|i| *i != index),
+        }
+        if self.baseline == Some(cpu) {
+            self.baseline = None;
+        }
     }
 
-    fn filter(&self, cpu: &Cpu) -> bool {
-        self.vendor == Vendor::All || self.vendor == cpu.vendor
+    fn base(&self) -> Option<ComparisonCpu> {
+        self.baseline.or_else(|| {
+            if self.include_local {
+                Some(ComparisonCpu::Local)
+            } else {
+                self.compared.first().copied().map(ComparisonCpu::Model)
+            }
+        })
+    }
+
+    fn model<'a>(&self, catalog: &'a Catalog, column: ComparisonCpu) -> Option<&'a Cpu> {
+        let index = match column {
+            ComparisonCpu::Local => self.installed?,
+            ComparisonCpu::Model(index) => index,
+        };
+        Some(&catalog.models()[index])
+    }
+
+    fn baseline_score(&self, catalog: &Catalog) -> Option<Score> {
+        self.model(catalog, self.base()?)?.score
+    }
+
+    fn matches_ranking(&self, cpu: &Cpu) -> bool {
+        (self.vendor == Vendor::All || self.vendor == cpu.vendor) && cpu.form.matches(self.form)
     }
 }
 
@@ -163,7 +240,9 @@ pub fn draw(
             ui.add_space(5.);
             controls(ui, catalog, state, installed_row, ru);
             ui.add_space(5.);
-            let min_chart = 158.;
+            // Keep one full ranking row when more space is given to the
+            // specifications pane on a compact screen.
+            let min_chart = 112.;
             let min_table = 182.;
             // Keep both panes reachable in small windows through the outer scrollbar.
             let available =
@@ -217,15 +296,27 @@ fn controls(
     ru: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        let prior = state.vendor;
+        let prior = (state.vendor, state.form);
         ui.selectable_value(
             &mut state.vendor,
             Vendor::All,
-            label(ru, "Все модели", "All models"),
+            label(ru, "Все марки", "All brands"),
         );
         ui.selectable_value(&mut state.vendor, Vendor::Intel, "Intel");
         ui.selectable_value(&mut state.vendor, Vendor::Amd, "AMD");
-        if prior != state.vendor {
+        ui.separator();
+        ui.selectable_value(&mut state.form, FormFilter::All, label(ru, "Все", "All"));
+        ui.selectable_value(
+            &mut state.form,
+            FormFilter::Desktop,
+            label(ru, "Настольные", "Desktop"),
+        );
+        ui.selectable_value(
+            &mut state.form,
+            FormFilter::Mobile,
+            label(ru, "Мобильные", "Mobile"),
+        );
+        if prior != (state.vendor, state.form) {
             state.jump = installed;
         }
         ui.add_enabled(
@@ -245,140 +336,254 @@ fn controls(
             .clicked()
         {
             state.vendor = Vendor::All;
+            state.form = FormFilter::All;
             state.jump = installed;
         }
-        comparison_search(ui, catalog, state, ru);
+        if !state.include_local
+            && installed.is_some()
+            && ui
+                .add_enabled(
+                    state.can_restore(),
+                    egui::Button::new(label(ru, "Мой процессор", "Restore my CPU")),
+                )
+                .on_disabled_hover_text(label(
+                    ru,
+                    "Уберите один процессор из сравнения",
+                    "Remove a processor from the comparison",
+                ))
+                .clicked()
+        {
+            state.restore_local();
+        }
+        select_cpu(ui, catalog, state, PickerKind::Add, ru);
+        if !state.include_local {
+            select_cpu(ui, catalog, state, PickerKind::Baseline, ru);
+        }
         let count = state.compared.len();
+        let limit = state.additional_limit();
         ui.label(
             RichText::new(if ru {
-                format!("Выбрано {count} из {COMPARISON_LIMIT}")
+                format!("Выбрано {count} из {limit}")
             } else {
-                format!("{count} of {COMPARISON_LIMIT} selected")
+                format!("{count} of {limit} selected")
             })
             .color(MUTED),
         );
     });
 }
 
-fn comparison_search(ui: &mut Ui, catalog: &Catalog, state: &mut State, ru: bool) {
-    let id = ui.make_persistent_id("cpu_comparison_add");
-    if std::mem::take(&mut state.focus_search) {
-        ui.memory_mut(|memory| memory.request_focus(id));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerKind {
+    Add,
+    Baseline,
+}
+
+impl PickerKind {
+    fn input(self, state: &mut State) -> &mut CpuPicker {
+        match self {
+            Self::Add => &mut state.add_search,
+            Self::Baseline => &mut state.baseline_search,
+        }
     }
-    let hint = label(
-        ru,
-        "Найти процессор для сравнения…",
-        "Find a processor to compare…",
-    );
-    let hint_width = ui
-        .painter()
-        .layout_no_wrap(
-            hint.into(),
-            egui::TextStyle::Body.resolve(ui.style()),
-            MUTED,
-        )
-        .size()
-        .x;
-    let width = (hint_width + 16.0).max(236.0);
-    let field = ui.add_sized(
-        [width, ui.spacing().interact_size.y],
-        egui::TextEdit::singleline(&mut state.query)
-            .id(id)
-            .desired_width(width)
-            .hint_text(hint)
-            .return_key(None)
-            .event_filter(egui::EventFilter {
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                escape: true,
-                ..Default::default()
-            }),
-    );
-    if field.changed() || field.clicked() || field.gained_focus() {
-        state.search_choice = 0;
-        state.search_open = !state.query.trim().is_empty();
-    }
-    if !state.search_open {
-        return;
-    }
-    let (up, down, enter, escape) = if field.has_focus() {
-        ui.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        })
+}
+
+#[derive(Default)]
+struct CpuPicker {
+    query: String,
+    results: Vec<usize>,
+    open: bool,
+    choice: usize,
+    focus: bool,
+}
+
+fn select_cpu(ui: &mut Ui, catalog: &Catalog, state: &mut State, kind: PickerKind, ru: bool) {
+    let mut picker = std::mem::take(kind.input(state));
+    let at_limit = state.compared.len() == state.additional_limit();
+    let empty = if at_limit {
+        label(ru, "Достигнут лимит сравнения", "Comparison limit reached")
     } else {
-        (false, false, false, false)
+        label(ru, "Модели не найдены", "No matching models")
     };
-    if escape {
-        state.search_open = false;
-        return;
+    let eligible = |index| {
+        state.can_add(index) || (kind == PickerKind::Baseline && state.compared.contains(&index))
+    };
+    let selected = picker.show(ui, catalog, kind, ru, empty, eligible);
+    *kind.input(state) = picker;
+    if let Some(index) = selected {
+        state.add(index);
+        if kind == PickerKind::Baseline {
+            state.baseline = Some(if state.installed == Some(index) {
+                ComparisonCpu::Local
+            } else {
+                ComparisonCpu::Model(index)
+            });
+        }
     }
-    let matches: Vec<_> = catalog
-        .search(&state.query)
-        .into_iter()
-        .filter(|&index| state.can_add(index))
-        .collect();
-    let last = matches.len().saturating_sub(1);
-    if up {
-        state.search_choice = state.search_choice.saturating_sub(1);
-    }
-    if down {
-        state.search_choice += 1;
-    }
-    state.search_choice = state.search_choice.min(last);
-    let mut chosen = enter
-        .then(|| matches.get(state.search_choice).copied())
-        .flatten();
-    if chosen.is_none() {
-        let popup = egui::Popup::from_response(&field)
-            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-            .show(|ui| {
-                ui.set_min_width(field.rect.width());
-                if matches.is_empty() {
-                    let message = if state.compared.len() == COMPARISON_LIMIT {
-                        label(ru, "Достигнут лимит сравнения", "Comparison limit reached")
-                    } else {
-                        label(ru, "Модели не найдены", "No matching models")
-                    };
-                    ui.label(message);
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("cpu_search_results")
-                    .max_height(258.0)
-                    .show(ui, |ui| {
-                        for (row, &index) in matches.iter().enumerate() {
+}
+
+impl CpuPicker {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        catalog: &Catalog,
+        kind: PickerKind,
+        ru: bool,
+        empty: &str,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let (id_salt, hint) = match kind {
+            PickerKind::Add => (
+                "cpu_comparison_add",
+                label(
+                    ru,
+                    "Найти процессор для сравнения…",
+                    "Find a processor to compare…",
+                ),
+            ),
+            PickerKind::Baseline => (
+                "cpu_comparison_baseline",
+                label(ru, "Найти базовый процессор…", "Find a baseline processor…"),
+            ),
+        };
+        let id = ui.make_persistent_id(id_salt);
+        if std::mem::take(&mut self.focus) {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        let hint_width = ui
+            .painter()
+            .layout_no_wrap(
+                hint.into(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                MUTED,
+            )
+            .size()
+            .x;
+        let width = (hint_width + 16.).max(236.);
+        let field = ui.add_sized(
+            [width, ui.spacing().interact_size.y],
+            egui::TextEdit::singleline(&mut self.query)
+                .id(id)
+                .desired_width(width)
+                .hint_text(hint)
+                .return_key(None)
+                .event_filter(egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                }),
+        );
+        if field.changed() {
+            self.results = catalog.search(&self.query);
+            ui.ctx().request_repaint();
+        }
+        let reset = field.changed() || field.clicked() || field.gained_focus();
+        if reset {
+            self.choice = 0;
+            self.open = !self.query.trim().is_empty();
+        }
+        if !self.open {
+            return None;
+        }
+        let (up, down, enter, escape) = if field.has_focus() {
+            ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        } else {
+            (false, false, false, false)
+        };
+        if escape || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Tab))) {
+            self.open = false;
+            return None;
+        }
+        let matches: Vec<_> = self
+            .results
+            .iter()
+            .copied()
+            .filter(|&i| eligible(i))
+            .collect();
+        self.choice = (self.choice + usize::from(down))
+            .saturating_sub(usize::from(up))
+            .min(matches.len().saturating_sub(1));
+        let mut chosen = enter.then(|| matches.get(self.choice).copied()).flatten();
+        if chosen.is_none() {
+            let popup = egui::Popup::from_response(&field)
+                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                .show(|ui| {
+                    ui.set_min_width(field.rect.width());
+                    if matches.is_empty() {
+                        ui.label(empty);
+                        return;
+                    }
+
+                    const MAX_HEIGHT: f32 = 258.;
+                    let row_height = ui.spacing().interact_size.y;
+                    let scroll_id = egui::IdSalt::new("cpu_search_results");
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt(scroll_id)
+                        .max_height(MAX_HEIGHT);
+                    if reset {
+                        scroll = scroll.vertical_scroll_offset(0.);
+                    } else if up || down {
+                        let offset = egui::scroll_area::State::load(
+                            ui.ctx(),
+                            ui.make_persistent_id(scroll_id),
+                        )
+                        .map_or(0., |state| state.offset.y);
+                        let top = self.choice as f32 * (row_height + ui.spacing().item_spacing.y);
+                        let offset = offset.clamp((top + row_height - MAX_HEIGHT).max(0.), top);
+                        scroll = scroll.vertical_scroll_offset(offset);
+                    }
+                    scroll.show_rows(ui, row_height, matches.len(), |ui, rows| {
+                        for row in rows {
+                            let index = matches[row];
                             let model = &catalog.models()[index];
                             let caption = if model.score.is_some() {
                                 model.name.clone()
                             } else {
-                                format!("{} · {}", model.name, label(ru, "Без оценки", "Unscored"))
+                                format!("{} · {}", model.name, unscored(ru))
                             };
-                            let selected = row == state.search_choice;
-                            let item = ui.selectable_label(selected, caption);
-                            if selected && (up || down || field.changed()) {
-                                item.scroll_to_me(None);
-                            }
+                            let row_width = field.rect.width();
+                            let item = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(row_width, row_height),
+                                    egui::Layout::top_down_justified(egui::Align::Min),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Button::selectable(
+                                                self.choice == row,
+                                                caption.as_str(),
+                                            )
+                                            .truncate(),
+                                        )
+                                    },
+                                )
+                                .inner;
                             if item.clicked() {
                                 chosen = Some(index);
                             }
+                            item.on_hover_text(caption);
                         }
                     });
-            });
-        if popup.is_some_and(|p| p.response.clicked_elsewhere()) && field.clicked_elsewhere() {
-            state.search_open = false;
+                });
+            if popup.is_some_and(|p| p.response.clicked_elsewhere()) && field.clicked_elsewhere() {
+                self.open = false;
+            }
         }
-    }
-    if let Some(index) = chosen {
-        state.add(index);
-        state.query.clear();
-        state.search_open = false;
-        state.search_choice = 0;
-        field.request_focus();
-        ui.ctx().request_repaint();
+        if chosen.is_some() {
+            self.query.clear();
+            self.results.clear();
+            self.open = false;
+            self.choice = 0;
+            field.request_focus();
+            ui.ctx().request_repaint();
+        }
+        chosen
     }
 }
 
@@ -437,21 +642,24 @@ fn ranking_rows(c: &Catalog, state: &State, installed: Option<RankingRow>) -> Ve
         .ranked
         .iter()
         .copied()
-        .filter(|i| state.filter(&c.models()[*i]))
+        .filter(|i| state.matches_ranking(&c.models()[*i]))
         .map(RankingRow::Model)
         .collect();
     let first_unscored = rows.len();
     // A result-less installed CPU starts its group, so the group heading is
     // visible when opening or returning to it.
     let unscored_installed = installed.filter(|row| match *row {
-        RankingRow::Model(i) => c.models()[i].score.is_none() && state.filter(&c.models()[i]),
-        RankingRow::Detected => state.vendor == Vendor::All,
+        RankingRow::Model(i) => {
+            c.models()[i].score.is_none() && state.matches_ranking(&c.models()[i])
+        }
+        RankingRow::Detected => state.vendor == Vendor::All && state.form == FormFilter::All,
         RankingRow::UnscoredHeading => false,
     });
     rows.extend(unscored_installed);
     rows.extend(c.models().iter().enumerate().filter_map(|(i, cpu)| {
         let row = RankingRow::Model(i);
-        (cpu.score.is_none() && state.filter(cpu) && Some(row) != unscored_installed).then_some(row)
+        (cpu.score.is_none() && state.matches_ranking(cpu) && Some(row) != unscored_installed)
+            .then_some(row)
     }));
     if rows.len() > first_unscored {
         rows.insert(first_unscored, RankingRow::UnscoredHeading);
@@ -472,7 +680,7 @@ fn chart(
         let width = ui.available_width();
         let start_y = ui.cursor().top();
         ui.set_min_width(width);
-        let baseline = state.installed.and_then(|i| c.models()[i].score);
+        let baseline = state.baseline_score(c);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(label(
@@ -485,11 +693,18 @@ fn chart(
                 .color(CYAN),
             );
             ui.label(RichText::new(label(ru, "выборок/мин", "samples/min")).color(MUTED));
-            if let Some(i) = state.installed.filter(|_| baseline.is_some()) {
+            if let Some(base) = state.base() {
+                let name = state
+                    .model(c, base)
+                    .map_or(detected.name, |model| model.name.as_str());
+                let status = if baseline.is_some() {
+                    "100 %"
+                } else {
+                    unscored(ru)
+                };
                 ui.label(format!(
-                    "{} {}",
-                    label(ru, "База сравнения", "Baseline"),
-                    c.models()[i].name.as_str()
+                    "{} {name} · {status}",
+                    label(ru, "База сравнения", "Baseline")
                 ));
             }
         });
@@ -541,7 +756,9 @@ fn chart(
                     RankingRow::Model(i) => {
                         let cpu = &c.models()[i];
                         let result = chart_row(ui, &cpu.name, Some(cpu), style);
-                        if !current && add_to_comparison(ui, result.rect, i, state, ru) {
+                        if (!current || !state.include_local)
+                            && add_to_comparison(ui, result.rect, i, state, ru)
+                        {
                             state.add(i);
                         }
                     }
@@ -638,12 +855,17 @@ fn decimal(value: f64, ru: bool) -> String {
     if ru { value.replace('.', ",") } else { value }
 }
 
-fn delta_text(value: f64, ru: bool) -> String {
-    if value.abs() < 0.05 {
-        return "0 %".into();
-    }
-    let sign = if value < 0. { '−' } else { '+' };
-    format!("{sign}{} %", decimal(value.abs(), ru))
+fn percent_text(value: f64, ru: bool) -> String {
+    let number = if (value - 100.).abs() < 0.05 {
+        "100".into()
+    } else {
+        decimal(value, ru)
+    };
+    format!("{number} %")
+}
+
+fn unscored(ru: bool) -> &'static str {
+    label(ru, "Без оценки", "Unscored")
 }
 
 fn no_score(ru: bool) -> &'static str {
@@ -652,6 +874,10 @@ fn no_score(ru: bool) -> &'static str {
         "Нет сопоставимого замера Blender",
         "No comparable Blender measurement",
     )
+}
+
+fn measurement_range(score: Score, ru: bool) -> String {
+    format!("{}–{}", decimal(score.min, ru), decimal(score.max, ru))
 }
 
 fn chart_row(ui: &mut Ui, name: &str, cpu: Option<&Cpu>, style: RowStyle) -> egui::Response {
@@ -730,19 +956,32 @@ fn chart_row(ui: &mut Ui, name: &str, cpu: Option<&Cpu>, style: RowStyle) -> egu
     );
     p.rect_filled(bar, 2., BAR);
     let score = decimal(value.mean, style.ru);
-    let score_text = cpu_catalog::difference(Some(value), style.baseline).map_or_else(
+    let score_text = cpu_catalog::relative(Some(value), style.baseline).map_or_else(
         || score.clone(),
-        |d| format!("{score} · {}", delta_text(d, style.ru)),
+        |r| format!("{score} · {}", percent_text(r, style.ru)),
     );
     p.text(
-        Pos2::new(score_right(row), row.center().y),
+        Pos2::new(score_right(row), row.center().y - 7.),
         Align2::RIGHT_CENTER,
         score_text,
         FontId::proportional(if row.width() >= 750. { 17. } else { 13. }),
         INK,
     );
+    p.text(
+        Pos2::new(score_right(row), row.center().y + 10.),
+        Align2::RIGHT_CENTER,
+        format!(
+            "{} · n={}",
+            measurement_range(value, style.ru),
+            value.accepted
+        ),
+        FontId::proportional(10.),
+        MUTED,
+    );
     response.on_hover_text(format!(
-        "{name}\n{} · {}: {} · {}: {}",
+        "{name}\n{}: {} · {} · {}: {} · {}: {}",
+        label(style.ru, "Диапазон", "Range"),
+        measurement_range(value, style.ru),
         measurement_count(value, style.ru),
         label(style.ru, "Выбросы", "Outliers"),
         value.excluded,
@@ -751,10 +990,11 @@ fn chart_row(ui: &mut Ui, name: &str, cpu: Option<&Cpu>, style: RowStyle) -> egu
     ))
 }
 
-const FIELDS: [(&str, &str); 18] = [
+const FIELDS: [(&str, &str); 19] = [
     ("Blender, выборки/мин", "Blender, samples/min"),
-    ("Разница к вашему CPU", "Relative to your CPU"),
+    ("Относительно базы", "Relative to baseline"),
     ("Число замеров", "Measurements"),
+    ("Диапазон замеров", "Measurement range"),
     ("Поколение", "Generation"),
     ("Сокет", "Socket"),
     ("Ядра / потоки", "Cores / threads"),
@@ -851,9 +1091,10 @@ fn comparison_values(
 
     [
         score.map_or_else(|| missing.into(), |s| decimal(s.mean, ru)),
-        cpu_catalog::difference(score, baseline)
-            .map_or_else(|| missing.into(), |d| delta_text(d, ru)),
+        cpu_catalog::relative(score, baseline)
+            .map_or_else(|| missing.into(), |r| percent_text(r, ru)),
         score.map_or_else(|| missing.into(), |s| measurement_count(s, ru)),
+        score.map_or_else(|| missing.into(), |s| measurement_range(s, ru)),
         plain(|s| &s.generation),
         plain(|s| &s.socket),
         pair(cores, threads),
@@ -958,7 +1199,7 @@ fn model_heading(
 }
 
 fn memory_hover(ui: &mut Ui, paint: &egui::Painter, header: Rect, y: f32, cpu: &Cpu, ru: bool) {
-    const MEMORY_SPEED_ROW: usize = 13;
+    const MEMORY_SPEED_ROW: usize = 14;
     let speed = &cpu.specs.memory_speed;
     if speed.note.is_empty() || speed.status != SpecStatus::Confirmed {
         return;
@@ -999,15 +1240,27 @@ fn comparison_table(
     height: f32,
 ) {
     panel().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        if !state.include_local && state.compared.is_empty() {
+            ui.label(label(
+                ru,
+                "Добавьте процессоры для сравнения",
+                "Add processors to compare",
+            ));
+            return;
+        }
         let width = ui.available_width();
         let feature_width = (width * 0.23).clamp(91., 190.);
-        let own_width = (width * 0.27).clamp(112., 196.);
-        let pinned_width = feature_width + own_width;
-        let content_width = pinned_width + EXTRA_WIDTH * state.compared.len() as f32;
-        let current = state.installed.map(|i| &c.models()[i]);
-        let baseline = current.and_then(|c| c.score);
+        let local_width = if state.include_local {
+            (width * 0.27).clamp(142., 196.)
+        } else {
+            0.
+        };
+        let frozen_width = feature_width + local_width;
+        let content_width = frozen_width + EXTRA_WIDTH * state.compared.len() as f32;
+        let base = state.base();
+        let baseline = state.baseline_score(c);
 
-        let remove = egui::ScrollArea::both()
+        let (remove, promote) = egui::ScrollArea::both()
             .id_salt("cpu_comparison_table")
             .auto_shrink([false, false])
             .max_height((height - 18.).max(HEAD_HEIGHT + CELL_HEIGHT))
@@ -1017,10 +1270,9 @@ fn comparison_table(
                     content_width,
                     HEAD_HEIGHT + FIELDS.len() as f32 * CELL_HEIGHT,
                 ));
-                // One scrollbar state gives every column the same vertical offset.
-                // The two frozen columns and the header paint at the viewport origin.
+                // Pin specification labels and the local column, when present.
                 let anchor = origin + viewport.min.to_vec2();
-                let frozen_right = anchor.x + pinned_width;
+                let frozen_right = anchor.x + frozen_width;
                 let clip = ui.clip_rect();
                 let frozen = ui.painter().with_clip_rect(Rect::from_min_max(
                     clip.min,
@@ -1046,81 +1298,95 @@ fn comparison_table(
                     15.,
                 );
 
-                let own = Rect::from_min_size(
-                    Pos2::new(features.right(), anchor.y),
-                    egui::vec2(own_width, HEAD_HEIGHT),
-                );
-                let values = comparison_values(current, detected, baseline, ru);
-                table_column(
-                    &frozen,
-                    own,
-                    origin.y,
-                    values.iter().map(String::as_str),
-                    false,
-                );
-                if let Some(cpu) = current {
-                    memory_hover(ui, &frozen, own, origin.y, cpu, ru);
-                }
-                let ribbon = Rect::from_min_max(own.min, Pos2::new(own.right(), own.top() + 22.));
-                table_text(&frozen, ribbon, label(ru, "Ваш CPU", "Your CPU"), CYAN, 13.);
-                let name = current.map_or(detected.name, |cpu| cpu.name.as_str());
-                let (title, color) = if name.is_empty() {
-                    (label(ru, "Нет данных", "No data"), MUTED)
-                } else {
-                    (name, GOLD)
-                };
-                let title_rect = Rect::from_min_max(ribbon.left_bottom(), own.max);
-                model_heading(ui, &frozen, title_rect, (title, color), current, ru);
-
                 let mut remove = None;
-                for (column, &index) in state.compared.iter().enumerate() {
-                    let model = &c.models()[index];
+                let mut promote = None;
+                let local = state.include_local.then_some(ComparisonCpu::Local);
+                let columns = local
+                    .into_iter()
+                    .chain(state.compared.iter().copied().map(ComparisonCpu::Model));
+                for (position, column) in columns.enumerate() {
+                    let own = column == ComparisonCpu::Local;
+                    let (paint, left, width) = if own {
+                        (&frozen, features.right(), local_width)
+                    } else {
+                        let index = position - usize::from(state.include_local);
+                        (
+                            &extras,
+                            origin.x + frozen_width + index as f32 * EXTRA_WIDTH,
+                            EXTRA_WIDTH,
+                        )
+                    };
                     let rect = Rect::from_min_size(
-                        Pos2::new(
-                            origin.x + pinned_width + column as f32 * EXTRA_WIDTH,
-                            anchor.y,
-                        ),
-                        egui::vec2(EXTRA_WIDTH, HEAD_HEIGHT),
+                        Pos2::new(left, anchor.y),
+                        egui::vec2(width, HEAD_HEIGHT),
                     );
-                    if !rect.intersects(extras.clip_rect()) {
+                    if !rect.intersects(paint.clip_rect()) {
                         continue;
                     }
-                    let values =
-                        comparison_values(Some(model), DetectedCpu::default(), baseline, ru);
+                    let model = state.model(c, column);
+                    let live = if own {
+                        detected
+                    } else {
+                        DetectedCpu::default()
+                    };
+                    let values = comparison_values(model, live, baseline, ru);
                     table_column(
-                        &extras,
+                        paint,
                         rect,
                         origin.y,
                         values.iter().map(String::as_str),
                         false,
                     );
-                    memory_hover(ui, &extras, rect, origin.y, model, ru);
-                    let close_rect = Rect::from_min_size(
-                        Pos2::new(rect.right() - 25., rect.top() + 6.),
-                        egui::vec2(21., 21.),
-                    );
-                    let title_rect =
-                        Rect::from_min_max(rect.min, Pos2::new(close_rect.left(), rect.bottom()));
-                    model_heading(
-                        ui,
-                        &extras,
-                        title_rect,
-                        (&model.name, family(model)),
-                        Some(model),
-                        ru,
-                    );
+                    if let Some(cpu) = model {
+                        memory_hover(ui, paint, rect, origin.y, cpu, ru);
+                    }
+                    let name = model.map_or(live.name, |cpu| cpu.name.as_str());
+                    let color = if own { GOLD } else { model.map_or(INK, family) };
+                    let title_rect = Rect::from_min_max(rect.min + egui::vec2(0., 25.), rect.max);
+                    model_heading(ui, paint, title_rect, (name, color), model, ru);
+
+                    let actions =
+                        Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 25.));
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
-                            .id_salt(("remove-cpu", index))
-                            .max_rect(close_rect),
+                            .id_salt(("cpu-header", column))
+                            .max_rect(actions),
                     );
-                    child.set_clip_rect(extras.clip_rect().intersect(rect));
+                    child.set_clip_rect(paint.clip_rect().intersect(actions));
+                    let base_rect =
+                        Rect::from_min_size(actions.min + egui::vec2(5., 3.), egui::vec2(58., 20.));
+                    let is_base = base == Some(column);
                     if child
-                        .put(close_rect, egui::Button::new("×").frame(false))
-                        .on_hover_text(format!("{} {}", label(ru, "Убрать", "Remove"), model.name))
+                        .put(
+                            base_rect,
+                            egui::Button::selectable(is_base, label(ru, "База", "Base")).small(),
+                        )
+                        .on_hover_text(label(
+                            ru,
+                            "Назначить базой сравнения",
+                            "Set as comparison baseline",
+                        ))
                         .clicked()
                     {
-                        remove = Some(index);
+                        promote = Some(column);
+                    }
+                    if own {
+                        let badge = Rect::from_min_max(
+                            Pos2::new(base_rect.right() - 2., actions.top()),
+                            Pos2::new(actions.right() - 22., actions.bottom()),
+                        );
+                        table_text(paint, badge, label(ru, "Ваш CPU", "Your CPU"), CYAN, 11.);
+                    }
+                    let close_rect = Rect::from_min_size(
+                        Pos2::new(actions.right() - 24., actions.top() + 3.),
+                        egui::vec2(21., 21.),
+                    );
+                    if child
+                        .put(close_rect, egui::Button::new("×").frame(false))
+                        .on_hover_text(format!("{} {name}", label(ru, "Убрать", "Remove")))
+                        .clicked()
+                    {
+                        remove = Some(column);
                     }
                 }
                 ui.painter().vline(
@@ -1128,30 +1394,44 @@ fn comparison_table(
                     clip.y_range(),
                     Stroke::new(1., EDGE.gamma_multiply(0.65)),
                 );
-                remove
+                (remove, promote)
             })
             .inner;
-        if let Some(index) = remove {
-            state.remove(index);
+        if let Some(column) = promote {
+            state.baseline = Some(column);
+            ui.ctx().request_repaint();
+        }
+        if let Some(column) = remove {
+            state.remove(column);
             ui.ctx().request_repaint();
         }
     });
 }
 
 #[cfg(test)]
-pub(crate) fn catalog_capture_state() -> State {
+pub(crate) fn catalog_capture_state(mobile: bool) -> State {
     let catalog = cpu_catalog::embedded().unwrap();
     let mut state = State {
         chart_share: Some(0.18),
         ..Default::default()
     };
     state.attach(catalog, "Intel Core Ultra 7 270K Plus");
-    for model in [
-        "Intel Core i7-12700",
-        "Intel Core i7-14700K",
-        "AMD Ryzen 9 9950X3D",
-    ] {
+    let models: &[&str] = if mobile {
+        state.remove(ComparisonCpu::Local);
+        state.form = FormFilter::Mobile;
+        &["Intel Core i5-1235U", "AMD Ryzen 5 7530U"]
+    } else {
+        &[
+            "Intel Core i7-12700",
+            "Intel Core i7-14700K",
+            "AMD Ryzen 9 9950X3D",
+        ]
+    };
+    for model in models {
         state.add(catalog.find(model).unwrap());
+    }
+    if mobile {
+        state.baseline = state.compared.get(1).copied().map(ComparisonCpu::Model);
     }
     state
 }
@@ -1184,7 +1464,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = State::default();
         state.open();
-        state.vendor = Vendor::Intel;
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 860.0));
         let event = |key| egui::Event::Key {
             key,
@@ -1215,19 +1494,19 @@ mod tests {
         };
         let _ = render(&mut state, vec![]);
         let _ = render(&mut state, vec![egui::Event::Text("9950x3d".into())]);
-        assert!(state.search_open);
+        assert!(state.add_search.open);
         let _ = render(&mut state, vec![event(egui::Key::Escape)]);
-        assert!(!state.search_open);
+        assert!(!state.add_search.open);
         assert!(state.compared.is_empty());
 
         let _ = render(&mut state, vec![egui::Event::Text(" ".into())]);
         let _ = render(&mut state, vec![event(egui::Key::Enter)]);
-        assert!(state.query.is_empty());
+        assert!(state.add_search.query.is_empty());
         let _ = render(&mut state, vec![egui::Event::Text("285k".into())]);
         let _ = render(&mut state, vec![event(egui::Key::ArrowDown)]);
-        assert_eq!(state.search_choice, 1);
+        assert_eq!(state.add_search.choice, 1);
         let _ = render(&mut state, vec![event(egui::Key::ArrowUp)]);
-        assert_eq!(state.search_choice, 0);
+        assert_eq!(state.add_search.choice, 0);
         let result = render(&mut state, vec![event(egui::Key::Enter)]);
         let catalog = cpu_catalog::embedded().unwrap();
         assert_eq!(
@@ -1241,7 +1520,7 @@ mod tests {
             state.installed,
             catalog.find("Intel Core Ultra 7 270K Plus")
         );
-        assert!(state.query.is_empty());
+        assert!(state.add_search.query.is_empty());
         assert!(result.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Выбрано 2 из 5")
         }));
@@ -1267,7 +1546,7 @@ mod tests {
             state.add(choice);
         }
         assert_eq!(state.compared, choices[..5]);
-        state.remove(choices[2]);
+        state.remove(ComparisonCpu::Model(choices[2]));
         assert_eq!(
             state.compared,
             [choices[0], choices[1], choices[3], choices[4]]
@@ -1277,43 +1556,30 @@ mod tests {
     }
 
     #[test]
-    fn comparison_rows_use_the_detected_cpu_as_the_only_baseline() {
+    fn comparison_uses_the_selected_baseline_and_displays_accepted_range() {
         let c = cpu_catalog::embedded().unwrap();
-        let cpu = |name| &c.models()[c.find(name).unwrap()];
-        let installed = cpu("Intel Core Ultra 7 270K Plus");
-        for (model, score, delta, count) in [
-            (installed, "614,3", "0 %", "16"),
-            (cpu("AMD Ryzen 9 9950X3D"), "642,8", "+4,6 %", "757"),
-            (cpu("Intel Core Ultra 9 285K"), "558,4", "−9,1 %", "227"),
-        ] {
-            let fields =
-                comparison_values(Some(model), DetectedCpu::default(), installed.score, true);
-            assert_eq!(fields[..3], [score, delta, count]);
-        }
-        let unscored = cpu("AMD Ryzen 3 4100");
-        let values = comparison_values(
-            Some(unscored),
-            DetectedCpu::default(),
-            installed.score,
-            true,
+        let model = |name| &c.models()[c.find(name).unwrap()];
+        let intel = model("Intel Core i5-1235U");
+        let amd = model("AMD Ryzen 5 7530U");
+        let compare = |model, baseline| {
+            comparison_values(Some(model), DetectedCpu::default(), baseline, true)
+        };
+        let intel_values = compare(intel, intel.score);
+        let amd_values = compare(amd, intel.score);
+        assert_eq!(intel_values[..4], ["63,8", "100 %", "14", "26,2–103,2"]);
+        assert_eq!(amd_values[..4], ["80,3", "125,8 %", "6", "55,9–103,8"]);
+        assert_eq!(compare(intel, amd.score)[1], "79,5 %");
+        assert_eq!(
+            intel_values[15..],
+            ["15 Вт · Intel", "55 Вт · Intel", "—", "—"]
         );
-        assert_eq!(values[..3], ["Нет данных"; 3]);
-        assert_eq!(values[12], "DDR4");
-        assert!(values[13].contains("4×2R: 2667"));
-        let no_baseline = comparison_values(
-            Some(installed),
-            DetectedCpu::default(),
-            unscored.score,
-            true,
+        let desktop = model("AMD Ryzen 3 4100");
+        assert_eq!(
+            compare(desktop, intel.score)[..3],
+            ["Нет данных", "Нет данных", "Нет данных"]
         );
-        assert_eq!(no_baseline[1], "Нет данных");
-        let amd = comparison_values(
-            Some(cpu("AMD Ryzen 9 9950X3D")),
-            DetectedCpu::default(),
-            installed.score,
-            false,
-        );
-        assert_eq!(amd[14..], ["—", "—", "170 W · AMD", "200 W · AMD"]);
+        assert_eq!(compare(intel, desktop.score)[1], "Нет данных");
+        assert_eq!(compare(desktop, None)[13], "DDR4");
         let few = c
             .models()
             .iter()
@@ -1323,10 +1589,43 @@ mod tests {
             measurement_count(few, true),
             format!("{} · Мало замеров", few.accepted)
         );
+    }
 
-        assert_eq!(
-            no_baseline[14..],
-            ["125 Вт · Intel", "250 Вт · Intel", "—", "—"]
-        );
+    #[test]
+    fn local_cpu_removal_changes_capacity_and_baseline_without_affecting_selection() {
+        let c = cpu_catalog::embedded().unwrap();
+        let index = |name| c.find(name).unwrap();
+        let mut state = State::default();
+        state.attach(c, "Intel Core Ultra 7 270K Plus");
+        let intel = index("Intel Core i5-1235U");
+        let amd = index("AMD Ryzen 5 7530U");
+        state.remove(ComparisonCpu::Local);
+        assert_eq!(state.base(), None);
+        assert_eq!(state.additional_limit(), 6);
+        state.add(intel);
+        state.add(amd);
+        state.add(intel);
+        assert_eq!(state.compared, [intel, amd]);
+        assert_eq!(state.base(), Some(ComparisonCpu::Model(intel)));
+        state.baseline = Some(ComparisonCpu::Model(amd));
+        state.form = FormFilter::Mobile;
+        state.vendor = Vendor::Intel;
+        assert!(state.matches_ranking(&c.models()[intel]));
+        assert!(!state.matches_ranking(&c.models()[amd]));
+        assert!(!state.matches_ranking(&c.models()[state.installed.unwrap()]));
+        state.open();
+        state.attach(c, "Intel(R) Core(TM) Ultra 7 270K Plus");
+        assert_eq!(state.compared, [intel, amd]);
+        assert_eq!(state.base(), Some(ComparisonCpu::Model(amd)));
+        state.remove(ComparisonCpu::Model(amd));
+        assert_eq!(state.base(), Some(ComparisonCpu::Model(intel)));
+        state.remove(ComparisonCpu::Model(intel));
+        assert_eq!(state.base(), None);
+        state.restore_local();
+        state.restore_local();
+        assert!(state.include_local);
+        assert_eq!(state.base(), Some(ComparisonCpu::Local));
+        assert_eq!(state.additional_limit(), 5);
+        assert!(state.compared.is_empty());
     }
 }

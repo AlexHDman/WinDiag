@@ -35,6 +35,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const COMPATIBILITY_PSM1: &[u8] = include_bytes!("../embedded/WinStateDiag/Compatibility.psm1");
 const REPORT_STORAGE_PSM1: &[u8] = include_bytes!("../embedded/WinStateDiag/ReportStorage.psm1");
+const NTFS_DIAGNOSTICS_PS1: &[u8] = include_bytes!("../embedded/WinStateDiag/NtfsDiagnostics.ps1");
 const EXPC_DIAGNOSTIC_PS1: &[u8] =
     include_bytes!("../embedded/EXPC-Diagnostic/EXPC-Diagnostic.ps1");
 const HARDWARE_DIAGNOSTIC_PS1: &[u8] =
@@ -63,7 +64,7 @@ pub const EXPC_STEP_LABELS: [&str; 14] = [
     "Антивирус и состояние Microsoft Defender",
     "SFC — проверка целостности системных файлов (/verifyonly)",
     "DISM — диагностика хранилища компонентов (/ScanHealth)",
-    "CHKDSK — онлайн-проверка",
+    "CHKDSK — онлайн-проверка NTFS",
     "BIOS, основные драйверы и firmware — контроль версий",
 ];
 
@@ -75,6 +76,7 @@ pub const EXPC_DEEP_FLAGS: [bool; 14] = [
 
 /// Relative weight of each step for aggregate progress calculation.
 /// Fast steps get ~1.0; long deep-check steps are heavier.
+#[cfg(test)]
 pub const EXPC_WEIGHTS: [f32; 14] = [
     1.0, 1.0, 0.5, 0.8, 0.5, 0.5, 0.8, 0.8, 0.3, 0.5, 8.0, 10.0, 5.0, 1.0,
 ];
@@ -721,6 +723,39 @@ impl SessionBackend for PsBackend {
 // here is logged and never fails the diagnostic session.
 // ---------------------------------------------------------------------
 
+/// This Reports directory is owned by the current engine runtime. Never
+/// source a Defender sample from saved archives or a previous run.
+fn current_defender_snapshot(day: &Path) -> Option<String> {
+    let matches: Vec<_> = fs::read_dir(day)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("EXPC_") && name.ends_with(".json")
+        })
+        .collect();
+    let [source] = matches.as_slice() else {
+        return None;
+    };
+    let bytes = fs::read(source.path()).ok()?;
+    let text = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let result = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let status = result.get("A5DefenderStatus")?;
+    let mode = status.get("mode")?.as_str()?;
+    let realtime = status.get("realtime")?.as_bool()?;
+    (!mode.is_empty() && mode.len() <= 64).then(|| {
+        serde_json::json!({
+            "mode":mode,
+            "realtime":realtime,
+            "state":status.get("state").and_then(serde_json::Value::as_str).unwrap_or("UNKNOWN")
+        })
+        .to_string()
+    })
+}
+
 fn run_driver_audit(
     runtime: &Runtime,
     session_id: &str,
@@ -740,17 +775,19 @@ fn run_driver_audit(
     let sink = Arc::new(move |text: String| {
         let _ = progress_tx.send(EngineEvent::Log(format!("A5_PROGRESS|{text}")));
     });
-    match driver_audit::run_audit_with_progress(
+    let defender_snapshot = current_defender_snapshot(&day_dir);
+    match driver_audit::run_audit_in_session(
         &runtime.root.join("DriverAudit"),
         &req.cancel,
         Some(sink),
+        defender_snapshot.as_deref(),
     ) {
         Ok(report) => {
             send(
                 tx,
                 EngineEvent::Log(format!(
                     "Проверка драйверов: {} (проблем устройств: {}, предупреждений устройств: {}); {}",
-                    report.overall.label_ru(),
+                    report.combined_severity().label_ru(),
                     report.count(Severity::Problem),
                     report.count(Severity::Warning),
                     report.scope_summary()
@@ -805,6 +842,34 @@ pub(crate) enum WaitEnd {
 /// all their process trees (the Job objects end them too if the process is
 /// killed outright).
 pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn active_background_children() -> usize {
+    BACKGROUND_CHILDREN.load(Ordering::Acquire)
+}
+
+struct BackgroundChild;
+
+impl BackgroundChild {
+    fn reserve() -> std::io::Result<Self> {
+        BACKGROUND_CHILDREN.fetch_add(1, Ordering::AcqRel);
+        let reservation = Self;
+        if SHUTDOWN.load(Ordering::Acquire) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "WinDiag is closing",
+            ))
+        } else {
+            Ok(reservation)
+        }
+    }
+}
+
+impl Drop for BackgroundChild {
+    fn drop(&mut self) {
+        BACKGROUND_CHILDREN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Requests the cancellation of every background process (app close).
 pub(crate) fn request_shutdown(flag: &AtomicBool) {
@@ -816,6 +881,8 @@ pub(crate) struct ProcessGuard {
     kill_on_drop: bool,
     #[cfg(windows)]
     job: Option<job::Job>,
+    // Dropped after the job handle; a zero count includes descendant cleanup.
+    _background: Option<BackgroundChild>,
 }
 
 impl ProcessGuard {
@@ -827,7 +894,22 @@ impl ProcessGuard {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd.spawn()?;
+        let background = BackgroundChild::reserve()?;
+        let phase = match std::path::Path::new(cmd.get_program())
+            .file_stem()
+            .and_then(|name| name.to_str())
+        {
+            Some(name)
+                if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh") =>
+            {
+                "spawn-powershell"
+            }
+            Some(name) if name.eq_ignore_ascii_case("cdb") => "spawn-cdb",
+            Some(name) if name.eq_ignore_ascii_case("curl") => "spawn-network-client",
+            _ => "spawn-diagnostic-child",
+        };
+        let child =
+            crate::lifecycle::measure(crate::lifecycle::Log::Startup, phase, || cmd.spawn())?;
         #[cfg(windows)]
         let job = job::Job::for_child(&child);
         Ok(Self {
@@ -835,6 +917,7 @@ impl ProcessGuard {
             kill_on_drop: true,
             #[cfg(windows)]
             job,
+            _background: Some(background),
         })
     }
 
@@ -848,6 +931,7 @@ impl ProcessGuard {
             kill_on_drop: false,
             #[cfg(windows)]
             job: None,
+            _background: None,
         })
     }
 
@@ -867,19 +951,32 @@ impl ProcessGuard {
 
     /// Terminates this child and every process it started — nothing else.
     pub(crate) fn kill_tree(&mut self) {
+        if !self.kill_on_drop {
+            return;
+        }
         #[cfg(windows)]
         {
+            let running = self.is_running();
             match &self.job {
                 Some(job) => job.terminate(),
-                None => {
-                    let mut kill = Command::new("taskkill.exe");
+                None if running => {
+                    let system =
+                        std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:Windows".into());
+                    let mut kill = Command::new(
+                        std::path::PathBuf::from(system).join("System32/taskkill.exe"),
+                    );
                     kill.args(["/F", "/T", "/PID", &self.child.id().to_string()])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW);
-                    let _ = kill.status();
+                    if let Ok(mut helper) = kill.spawn()
+                        && !wait_for_child_exit(&mut helper, std::time::Duration::from_millis(300))
+                    {
+                        let _ = helper.kill();
+                    }
                 }
+                None => {}
             }
         }
         #[cfg(unix)]
@@ -893,8 +990,15 @@ impl ProcessGuard {
                 kill(-(self.child.id() as i32), SIGKILL);
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.is_running() {
+            let _ = self.child.kill();
+        }
+        if !wait_for_child_exit(&mut self.child, std::time::Duration::from_millis(500)) {
+            crate::lifecycle::mark(
+                crate::lifecycle::Log::Shutdown,
+                "diagnostic-child-exit-unconfirmed",
+            );
+        }
     }
 
     /// Waits for the child to exit; a cancellation, the application's
@@ -921,17 +1025,45 @@ impl ProcessGuard {
                 Ok(None) => {}
                 Err(e) => return Err(WaitEnd::Io(e)),
             }
-            if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            if self.kill_on_drop
+                && (cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst))
+            {
                 self.kill_tree();
                 return Err(WaitEnd::Cancelled);
             }
-            if timeout.is_some_and(|t| started.elapsed() > t) {
+            if self.kill_on_drop && timeout.is_some_and(|t| started.elapsed() > t) {
                 self.kill_tree();
                 return Err(WaitEnd::TimedOut);
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
+}
+
+fn wait_for_child_exit(child: &mut Child, budget: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if started.elapsed() < budget => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn drain_reader(reader: std::thread::JoinHandle<()>) -> Result<(), StepError> {
+    let started = std::time::Instant::now();
+    while !reader.is_finished() && started.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !reader.is_finished() || reader.join().is_err() {
+        return Err(StepError::Failed(
+            "Не удалось дочитать вывод диагностического процесса.".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for ProcessGuard {
@@ -940,6 +1072,53 @@ impl Drop for ProcessGuard {
         if self.kill_on_drop && self.is_running() {
             self.kill_tree();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod lifecycle_process_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_reaps_a_diagnostic_job_without_waiting_for_its_pipe() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 15",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+        let mut guard = ProcessGuard::spawn(cmd).unwrap();
+        let cancel = AtomicBool::new(true);
+        let shutdown = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            guard.wait_or_cancel_with(&cancel, &shutdown, None),
+            Err(WaitEnd::Cancelled)
+        ));
+        assert!(!guard.is_running());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn servicing_guard_leaves_a_live_operation_running_when_cancelled() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Milliseconds 250",
+        ]);
+        let mut guard = ProcessGuard::spawn_servicing(cmd).unwrap();
+        guard.kill_tree();
+        let result = guard.wait_or_cancel_with(
+            &AtomicBool::new(true),
+            &AtomicBool::new(true),
+            Some(std::time::Duration::ZERO),
+        );
+        assert!(matches!(result, Ok(status) if status.success()));
     }
 }
 
@@ -1071,6 +1250,7 @@ fn extract_runtime(session_id: &str) -> Result<Runtime, String> {
 
     write_embedded(&root.join("Compatibility.psm1"), COMPATIBILITY_PSM1)?;
     write_embedded(&root.join("ReportStorage.psm1"), REPORT_STORAGE_PSM1)?;
+    write_embedded(&root.join("NtfsDiagnostics.ps1"), NTFS_DIAGNOSTICS_PS1)?;
     write_embedded(&expc_dir.join("EXPC-Diagnostic.ps1"), EXPC_DIAGNOSTIC_PS1)?;
     write_embedded(
         &hw_dir.join("Hardware-Diagnostic.ps1"),
@@ -1101,7 +1281,13 @@ fn powershell_command() -> Command {
     let mut cmd = Command::new("powershell.exe");
     cmd.env("WSD_APP_VERSION", crate::APP_VERSION);
     if let Ok(exe) = std::env::current_exe() {
-        cmd.env("WSD_APP_EXE", exe);
+        cmd.env("WSD_APP_EXE", &exe);
+        if let Some(dir) = exe.parent() {
+            cmd.env(
+                "WSD_NTFS_HISTORY_ROOT",
+                dir.join("Reports").join(".ntfs-history"),
+            );
+        }
     }
     cmd.arg("-NoLogo")
         .arg("-NoProfile")
@@ -1262,8 +1448,11 @@ fn run_expc_diagnostic(
         EngineEvent::Log("[timing] EXPC process wait finished; draining output".into()),
     );
     let drain_started = std::time::Instant::now();
-    for thread in [stdout_thread, stderr_thread].into_iter().flatten() {
-        let _ = thread.join();
+    drop(guard); // Closes inherited pipe writers in the owned diagnostic job.
+    if waited.is_ok() {
+        for thread in [stdout_thread, stderr_thread].into_iter().flatten() {
+            drain_reader(thread)?;
+        }
     }
     send(
         tx,
@@ -1408,8 +1597,11 @@ fn run_hardware_diagnostic(
             started.elapsed().as_millis()
         )),
     );
-    if let Some(thread) = stdout_thread {
-        let _ = thread.join();
+    drop(guard);
+    if waited.is_ok()
+        && let Some(thread) = stdout_thread
+    {
+        drain_reader(thread)?;
     }
     let status = match waited {
         Ok(status) => status,
@@ -1535,6 +1727,9 @@ fn hardware_view_inner(
     let mut shown = false;
     let mut last_error = String::new();
     loop {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return Err("Сбор данных об оборудовании отменён при закрытии WinDiag.".into());
+        }
         match line_rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(line) => {
                 let line = line.trim().to_string();
@@ -1565,8 +1760,6 @@ fn hardware_view_inner(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if !shown && started.elapsed() > HARDWARE_COLLECT_TIMEOUT {
-                    guard.kill_tree();
-                    let _ = reader.join();
                     return Err("Сбор данных об оборудовании не завершился за 10 минут.".into());
                 }
             }
@@ -1576,9 +1769,8 @@ fn hardware_view_inner(
     let _ = reader.join();
     drop(stdin);
     let status = guard
-        .child_mut()
-        .wait()
-        .map_err(|e| format!("Hardware Report: ошибка ожидания процесса: {e}"))?;
+        .wait_or_cancel(&AtomicBool::new(false), Some(HARDWARE_COLLECT_TIMEOUT))
+        .map_err(|_| "Hardware Report: процесс не завершился или был отменён".to_owned())?;
     if !shown {
         return Err(if last_error.is_empty() {
             format!(
@@ -3752,7 +3944,7 @@ mod read_only_contract_tests {
     use super::EXPC_DIAGNOSTIC_PS1;
 
     #[test]
-    fn deep_checks_run_only_read_only_commands() {
+    fn deep_checks_use_only_diagnostic_commands() {
         let ps = String::from_utf8_lossy(EXPC_DIAGNOSTIC_PS1).replace("\r\n", "\n");
         let args: Vec<&str> = ps
             .lines()
@@ -3764,7 +3956,7 @@ mod read_only_contract_tests {
             [
                 "-Arguments '/verifyonly' `",
                 "-Arguments '/Online /Cleanup-Image /ScanHealth /NoRestart /English' `",
-                "-Arguments (\"{0}\" -f $env:SystemDrive) `",
+                "-Arguments ($plan.Arguments -join ' ') -Label $label `",
             ]
         );
         for repair in [
@@ -3780,6 +3972,32 @@ mod read_only_contract_tests {
                 "{repair} would be a repair"
             );
         }
+        let policy = String::from_utf8_lossy(super::NTFS_DIAGNOSTICS_PS1);
+        let plan = policy
+            .split_once("function Get-WinDiagChkdskPlan")
+            .unwrap()
+            .1
+            .split_once("function Get-WinDiagVolumeEvidence")
+            .unwrap()
+            .0;
+        assert!(plan.contains("$arguments=@($Drive,'/scan')"));
+        assert!(plan.contains("$arguments=@($Drive)"));
+        for repair in [
+            "/f",
+            "/r",
+            "/x",
+            "/b",
+            "/spotfix",
+            "/offlinescanandfix",
+            "/forceofflinefix",
+            "/perf",
+        ] {
+            assert!(
+                !plan.contains(&format!("'{repair}'")),
+                "diagnostic plan contains {repair}"
+            );
+        }
+        assert!(ps.contains("RedirectStandardInput"));
         // Rust never starts sfc / DISM / chkdsk itself.
         for src in [
             include_str!("engine.rs"),

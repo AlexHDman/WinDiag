@@ -33,13 +33,17 @@ pub fn save_as(dir: &Path, file_name: &str, title: &str) -> SavePick {
 
 /// Native selection only; no export confirmation or filesystem mutation.
 pub fn open_zip(dir: &Path) -> SavePick {
+    open_zip_named(dir, "Выбери диагностический ZIP")
+}
+
+pub(crate) fn open_zip_named(dir: &Path, title: &str) -> SavePick {
     #[cfg(all(windows, not(test)))]
     {
-        imp::pick(dir, "", "Выбери диагностический ZIP", imp::Kind::Zip)
+        imp::pick(dir, "", title, imp::Kind::Zip)
     }
     #[cfg(any(not(windows), test))]
     {
-        let _ = dir;
+        let _ = (dir, title);
         SavePick::Unavailable
     }
 }
@@ -52,6 +56,27 @@ pub(crate) fn open_wim(dir: &Path, title: &str) -> SavePick {
     #[cfg(any(not(windows), test))]
     {
         let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn open_repair_file(dir: &Path, title: &str, iso: bool, system_file: bool) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(
+        dir,
+        "",
+        title,
+        if system_file {
+            imp::Kind::SystemFile
+        } else if iso {
+            imp::Kind::Iso
+        } else {
+            imp::Kind::RepairImage
+        },
+    );
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title, iso, system_file);
         SavePick::Unavailable
     }
 }
@@ -73,6 +98,79 @@ pub(crate) fn open_tool(dir: &Path, title: &str, exe_only: bool) -> SavePick {
     }
 }
 
+#[allow(dead_code)] // Legacy MSI picker, exercised by the MSI backend fixtures.
+pub(crate) fn open_msi(dir: &Path, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(dir, "", title, imp::Kind::Msi);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn save_markdown(dir: &Path, name: &str, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(dir, name, title, imp::Kind::SaveMarkdown);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, name, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn open_diagcab(dir: &Path, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(dir, "", title, imp::Kind::Diagcab);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn open_debugger_package(dir: &Path, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    {
+        imp::pick(dir, "", title, imp::Kind::DebuggerPackage)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn open_dumps(dir: &Path, title: &str) -> Result<Vec<PathBuf>, SavePick> {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick_paths(dir, "", title, imp::Kind::Dump, true);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        Err(SavePick::Unavailable)
+    }
+}
+
+pub(crate) fn open_cleanup_update(dir: &Path, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(dir, "", title, imp::Kind::CleanupRules);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
+pub(crate) fn open_owner_profile(title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    return imp::pick(Path::new(""), "", title, imp::Kind::Owner);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = title;
+        SavePick::Unavailable
+    }
+}
+
 pub(crate) fn open_folder(title: &str) -> SavePick {
     #[cfg(all(windows, not(test)))]
     {
@@ -88,8 +186,11 @@ pub(crate) fn open_folder(title: &str) -> SavePick {
 #[cfg(all(windows, not(test)))]
 mod imp {
     use super::SavePick;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -219,26 +320,79 @@ mod imp {
     #[derive(Clone, Copy)]
     pub(super) enum Kind {
         SaveText,
+        SaveMarkdown,
+        #[allow(dead_code)]
+        Msi,
         Zip,
         Tool,
         Exe,
+        Diagcab,
         Wim,
+        Iso,
+        RepairImage,
+        SystemFile,
+        Dump,
+        DebuggerPackage,
+        Owner,
+        CleanupRules,
     }
 
     pub(super) fn pick(dir: &Path, file_name: &str, title: &str, kind: Kind) -> SavePick {
-        let open = !matches!(kind, Kind::SaveText);
+        match pick_paths(dir, file_name, title, kind, false) {
+            Ok(paths) => paths
+                .into_iter()
+                .next()
+                .map_or(SavePick::Unavailable, SavePick::Path),
+            Err(error) => error,
+        }
+    }
+
+    pub(super) fn pick_paths(
+        dir: &Path,
+        file_name: &str,
+        title: &str,
+        kind: Kind,
+        many: bool,
+    ) -> Result<Vec<PathBuf>, SavePick> {
+        let open = !matches!(kind, Kind::SaveText | Kind::SaveMarkdown);
         if !open {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut buf = vec![0u16; 1024];
+        let buffer_len = if many {
+            262_144
+        } else if matches!(kind, Kind::Iso | Kind::RepairImage | Kind::SystemFile) {
+            8192
+        } else {
+            1024
+        };
+        let mut buf = vec![0u16; buffer_len];
         for (i, c) in file_name.encode_utf16().take(1000).enumerate() {
             buf[i] = c;
         }
         let (filter, extension) = match kind {
+            Kind::Msi => ("Windows Installer package (*.msi)\0*.msi\0\0", "msi"),
+            Kind::SaveMarkdown => ("Markdown (*.md)\0*.md\0\0", "md"),
             Kind::Zip => ("Diagnostic ZIP (*.zip)\0*.zip\0\0", "zip"),
             Kind::Tool => ("EXE, BAT, CMD\0*.exe;*.bat;*.cmd\0\0", "exe"),
             Kind::Wim => ("Windows image (*.wim)\0*.wim\0\0", "wim"),
+            Kind::Iso => ("ISO (*.iso)\0*.iso\0\0", "iso"),
+            Kind::RepairImage => (
+                "Windows image (*.wim;*.esd;*.swm)\0*.wim;*.esd;*.swm\0\0",
+                "wim",
+            ),
+            Kind::SystemFile => ("System file (*.*)\0*.*\0\0", ""),
+            Kind::DebuggerPackage => (
+                "Microsoft MSIX/AppX\0*.msix;*.msixbundle;*.appx;*.appxbundle\0\0",
+                "msix",
+            ),
+            Kind::Dump => ("Windows dumps (*.dmp;*.mdmp)\0*.dmp;*.mdmp\0\0", "dmp"),
+            Kind::Owner => ("WinDiag owner profile (*.txt)\0*.txt\0\0", "txt"),
+            Kind::CleanupRules => ("Signed Cleanup Database (*.json)\0*.json\0\0", "json"),
             Kind::Exe => ("EXE (*.exe)\0*.exe\0\0", "exe"),
+            Kind::Diagcab => (
+                "Microsoft troubleshooter (*.diagcab)\0*.diagcab\0\0",
+                "diagcab",
+            ),
             Kind::SaveText => ("Text (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0", "txt"),
         };
         let filter: Vec<u16> = filter.encode_utf16().collect();
@@ -270,7 +424,8 @@ mod imp {
             }) | OFN_HIDEREADONLY
                 | OFN_NOCHANGEDIR
                 | OFN_PATHMUSTEXIST
-                | OFN_EXPLORER,
+                | OFN_EXPLORER
+                | if many { 0x200 } else { 0 }, // OFN_ALLOWMULTISELECT
             nFileOffset: 0,
             nFileExtension: 0,
             lpstrDefExt: ext.as_ptr(),
@@ -291,13 +446,24 @@ mod imp {
             }
         };
         if ok != 0 {
-            let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-            return SavePick::Path(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            let mut parts = buf.split(|c| *c == 0).take_while(|part| !part.is_empty());
+            let first = parts
+                .next()
+                .map(|p| PathBuf::from(OsString::from_wide(p)))
+                .ok_or(SavePick::Unavailable)?;
+            let selected: Vec<_> = parts
+                .map(|name| first.join(OsString::from_wide(name)))
+                .collect();
+            return Ok(if selected.is_empty() {
+                vec![first]
+            } else {
+                selected
+            });
         }
         if unsafe { CommDlgExtendedError() } == 0 {
-            SavePick::Cancelled
+            Err(SavePick::Cancelled)
         } else {
-            SavePick::Unavailable
+            Err(SavePick::Unavailable)
         }
     }
 }

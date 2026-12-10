@@ -50,6 +50,8 @@ pub enum BugcheckSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BugcheckEvent {
     pub time: String,
+    /// Verified Kernel-General boot associated with the event record.
+    pub boot: String,
     pub source: BugcheckSource,
     pub code: u32,
     pub params: Vec<u64>,
@@ -182,15 +184,7 @@ impl Inventory {
 
 /// Minutes since an epoch for `YYYY-MM-DDTHH:MM[:SS]` (ordering only).
 fn minutes(iso: &str) -> Option<i64> {
-    let n = |r: std::ops::Range<usize>| iso.get(r).and_then(|x| x.parse::<i64>().ok());
-    let (y, mo, d, h, mi) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?);
-    let (yy, mm) = if mo <= 2 {
-        (y - 1, mo + 9)
-    } else {
-        (y, mo - 3)
-    };
-    let days = 365 * yy + yy / 4 - yy / 100 + yy / 400 + (153 * mm + 2) / 5 + d;
-    Some((days * 24 + h) * 60 + mi)
+    crate::dump_manager::epoch_of_evidence(iso).map(|t| t.div_euclid(60))
 }
 
 /// `0x0000009f (0x3, 0xffff..., ...)` → (code, params).
@@ -220,6 +214,19 @@ pub const INVENTORY_PS1: &str = r#"$ErrorActionPreference = 'Continue'
 # v1.0.1: the same 30-day window as EXPC stage 07 (incidents::WINDOW_DAYS).
 $since = (Get-Date).AddDays(-30)
 $notes = @()
+$bootEvents=@()
+try {
+    $bootEvents=@(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-General'; Id=12; StartTime=$since.AddHours(-1) } -ErrorAction Stop)
+} catch {
+    if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $notes += 'Kernel-General boot sessions unavailable' }
+}
+function Boot-At([datetime]$time) {
+    foreach ($boot in $bootEvents) {
+        $delta=($time-$boot.TimeCreated).TotalSeconds
+        if ($delta -ge -5 -and $delta -le 1800) { return $boot.TimeCreated.ToString('o') }
+    }
+    return ''
+}
 # v1.1 RC: "no matching events" is an empty result; any other read failure
 # is a collection gap and is kept as a note (never a silent "no crashes").
 function Note-LogError($what, $err) {
@@ -230,22 +237,22 @@ function Note-LogError($what, $err) {
 $bc = @()
 try {
     $bc += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; Id=1001; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-        [PSCustomObject]@{ t = $_.TimeCreated.ToString('s'); src = 'WER1001'; p = @($_.Properties | ForEach-Object { [string]$_.Value }) } })
+        [PSCustomObject]@{ t = $_.TimeCreated.ToString('o'); boot = (Boot-At $_.TimeCreated); src = 'WER1001'; p = @($_.Properties | ForEach-Object { [string]$_.Value }) } })
 } catch { Note-LogError 'WER 1001' $_ }
 try {
     $bc += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-        [PSCustomObject]@{ t = $_.TimeCreated.ToString('s'); src = 'KP41'; p = @($_.Properties | Select-Object -First 5 | ForEach-Object { [string]$_.Value }) } })
+        [PSCustomObject]@{ t = $_.TimeCreated.ToString('o'); boot = (Boot-At $_.TimeCreated); src = 'KP41'; p = @($_.Properties | Select-Object -First 5 | ForEach-Object { [string]$_.Value }) } })
 } catch { Note-LogError 'Kernel-Power 41' $_ }
 $dirs = @()
-$fullPath = ''
+$fullPaths = @()
 try {
     $cc = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction Stop
     if ($cc.MinidumpDir) { $dirs += [Environment]::ExpandEnvironmentVariables([string]$cc.MinidumpDir) }
-    if ($cc.DumpFile) { $fullPath = [Environment]::ExpandEnvironmentVariables([string]$cc.DumpFile) }
+    if ($cc.DumpFile) { $fullPaths += [Environment]::ExpandEnvironmentVariables([string]$cc.DumpFile) }
 } catch { $notes += 'CrashControl not readable' }
 if ($env:SystemRoot) {
     $dirs += (Join-Path $env:SystemRoot 'Minidump')
-    if (-not $fullPath) { $fullPath = Join-Path $env:SystemRoot 'MEMORY.DMP' }
+    $fullPaths += (Join-Path $env:SystemRoot 'MEMORY.DMP')
 }
 $dumps = @()
 # v1.0: one folder once — case-insensitive, without a trailing "\"
@@ -254,75 +261,50 @@ $dumps = @()
 $dirs = @($dirs | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') } | Sort-Object -Unique)
 foreach ($d in $dirs) {
     try {
-        if (Test-Path -LiteralPath $d) {
+        if ($d -notmatch '^[A-Za-z]:\\' -or ([IO.DriveInfo]::new($d.Substring(0,3))).DriveType -eq 'Network') {
+            $notes += 'CrashControl dump directory is not a local path'
+        } elseif (Test-Path -LiteralPath $d) {
             $dumps += @(Get-ChildItem -LiteralPath $d -Filter *.dmp -File -ErrorAction Stop | ForEach-Object {
-                [PSCustomObject]@{ path = $_.FullName; name = $_.Name; size = [int64]$_.Length; t = $_.LastWriteTime.ToString('s'); kind = 'mini' } })
+                [PSCustomObject]@{ path = $_.FullName; name = $_.Name; size = [int64]$_.Length; t = $_.LastWriteTimeUtc.ToString('o'); kind = 'mini' } })
         }
     } catch { $notes += ('Dump folder not readable: ' + $d) }
 }
+foreach ($fullPath in @($fullPaths | Sort-Object -Unique)) {
 try {
-    if ($fullPath -and (Test-Path -LiteralPath $fullPath)) {
+    if ($fullPath -and ($fullPath -notmatch '^[A-Za-z]:\\' -or ([IO.DriveInfo]::new($fullPath.Substring(0,3))).DriveType -eq 'Network')) {
+        $notes += 'CrashControl memory dump is not a local path'
+    } elseif ($fullPath -and (Test-Path -LiteralPath $fullPath)) {
         $f = Get-Item -LiteralPath $fullPath -ErrorAction Stop
-        $dumps += [PSCustomObject]@{ path = $f.FullName; name = $f.Name; size = [int64]$f.Length; t = $f.LastWriteTime.ToString('s'); kind = 'full' }
+        $dumps += [PSCustomObject]@{ path = $f.FullName; name = $f.Name; size = [int64]$f.Length; t = $f.LastWriteTimeUtc.ToString('o'); kind = 'full' }
     }
 } catch { $notes += 'MEMORY.DMP not readable' }
+}
 $cdb = ''
-foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
-    if ($root -and -not $cdb) {
-        $c = Join-Path $root 'Windows Kits\10\Debuggers\x64\cdb.exe'
-        if (Test-Path -LiteralPath $c) { $cdb = $c }
-    }
-}
-if (-not $cdb) {
-    foreach ($n in @('cdbX64.exe', 'cdb.exe')) {
-        if (-not $cdb) {
-            $cmd = Get-Command $n -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($cmd) { $cdb = $cmd.Source }
-        }
-    }
-}
-# v1.0 item 41: the WinDbg app package (official Microsoft.WinDbg) is a
-# separate fact from its console backend: package found + no cdb = the
-# analysis is NOT available (never reported as installed).
 $pkg = ''
-try {
-    $p = Get-AppxPackage -Name 'Microsoft.WinDbg' -ErrorAction Stop | Sort-Object Version -Descending | Select-Object -First 1
-    if ($p) {
-        $pkg = ('Microsoft.WinDbg ' + [string]$p.Version)
-        if (-not $cdb -and $p.InstallLocation) {
-            foreach ($rel in @('amd64\cdb.exe', 'x64\cdb.exe')) {
-                $c = Join-Path $p.InstallLocation $rel
-                if (-not $cdb -and (Test-Path -LiteralPath $c)) { $cdb = $c }
-            }
-        }
-    }
-} catch { }
-if (-not $cdb -and $env:LOCALAPPDATA) {
-    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\cdbX64.exe'
-    if (Test-Path -LiteralPath $alias) { $cdb = $alias }
-}
 # v0.4.5 freeze / hang incidents: Kernel-Power 41 + EventLog 6008 (one
 # boot = one incident), the last System event before that boot and the
 # System / Application events of the 10 minutes before it. Read-only.
 $raw = @()
 try { $raw += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-    [PSCustomObject]@{ t = $_.TimeCreated; src = 'KP41'; code = [string](@($_.Properties)[0].Value) } }) } catch { Note-LogError 'Kernel-Power 41 (incidents)' $_ }
+    [PSCustomObject]@{ t = $_.TimeCreated; boot = (Boot-At $_.TimeCreated); src = 'KP41'; code = [string](@($_.Properties)[0].Value) } }) } catch { Note-LogError 'Kernel-Power 41 (incidents)' $_ }
 try { $raw += @(Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='EventLog'; Id=6008; StartTime=$since } -ErrorAction Stop | ForEach-Object {
-    [PSCustomObject]@{ t = $_.TimeCreated; src = 'EL6008'; code = '0' } }) } catch { Note-LogError 'EventLog 6008' $_ }
+    [PSCustomObject]@{ t = $_.TimeCreated; boot = (Boot-At $_.TimeCreated); src = 'EL6008'; code = '0' } }) } catch { Note-LogError 'EventLog 6008' $_ }
 $groups = New-Object System.Collections.Generic.List[object]
 foreach ($e in @($raw | Sort-Object t -Descending)) {
     $g = $null
-    foreach ($x in $groups) { if ([math]::Abs(($x.t - $e.t).TotalMinutes) -le 15) { $g = $x; break } }
-    if ($g) { $g.src += @($e.src); if ($e.src -eq 'KP41') { $g.code = $e.code } }
-    else { $groups.Add([PSCustomObject]@{ t = $e.t; src = @($e.src); code = $e.code }) }
+    foreach ($x in $groups) {
+        if ($e.boot -and $x.boot -eq $e.boot) { $g = $x; break }
+    }
+    if ($g) {
+        $g.src += @($e.src)
+        if ($e.src -eq 'KP41') { $g.code = $e.code; $g.t = $e.t }
+    } else { $groups.Add([PSCustomObject]@{ t = $e.t; boot = $e.boot; src = @($e.src); code = $e.code }) }
 }
 $want = 'Application Hang|Application Error|Windows Error Reporting|^Display$|nvlddmkm|amdkmdag|amdwddmg|igfx|dxgkrnl|storport|stornvme|storahci|iaStor|^disk$|Ntfs|volmgr|WHEA-Logger|Service Control Manager|\.NET Runtime'
 $inc = New-Object System.Collections.Generic.List[object]
-foreach ($g in @($groups | Select-Object -First 5)) {
+foreach ($g in $groups) {
     $T = $g.t
-    $boot = $null
-    try { $boot = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-General'; Id=12; StartTime=$T.AddMinutes(-30); EndTime=$T.AddSeconds(5) } -MaxEvents 1 -ErrorAction Stop } catch { }
-    $B = if ($boot) { $boot.TimeCreated } else { $T.AddMinutes(-2) }
+    $B = if ($g.boot) { [datetimeoffset]::Parse($g.boot).LocalDateTime } else { $T.AddMinutes(-2) }
     $last = $null
     try { $last = Get-WinEvent -FilterHashtable @{ LogName='System'; StartTime=$B.AddDays(-14); EndTime=$B.AddSeconds(-2) } -MaxEvents 1 -ErrorAction Stop } catch { }
     $L = if ($last) { $last.TimeCreated } else { $B }
@@ -339,15 +321,15 @@ foreach ($g in @($groups | Select-Object -First 5)) {
                     [PSCustomObject]@{ t = $_.TimeCreated.ToString('s'); log = $log; prov = [string]$_.ProviderName; id = [int]$_.Id; lvl = [int]$_.Level; msg = $m } })
         } catch { }
     }
-    $inc.Add([PSCustomObject]@{ t = $T.ToString('s'); boot = $B.ToString('s'); last = $L.ToString('s'); src = @($g.src | Select-Object -Unique); code = [string]$g.code; ev = @($ev) })
+    $inc.Add([PSCustomObject]@{ t = $T.ToString('o'); boot = $g.boot; last = $L.ToString('o'); src = @($g.src | Select-Object -Unique); code = [string]$g.code; ev = @($ev) })
 }
 $lkr = @()
 if ($env:SystemRoot) {
     $lkrRoot = Join-Path $env:SystemRoot 'LiveKernelReports'
     try {
         if (Test-Path -LiteralPath $lkrRoot) {
-            $lkr = @(Get-ChildItem -LiteralPath $lkrRoot -Recurse -File -Filter *.dmp -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 50 | ForEach-Object {
-                [PSCustomObject]@{ name = $_.Name; dir = $_.Directory.Name; path = $_.FullName; size = [int64]$_.Length; t = $_.LastWriteTime.ToString('s') } })
+            $lkr = @(Get-ChildItem -LiteralPath $lkrRoot -Recurse -File -Filter *.dmp -ErrorAction Stop | Sort-Object LastWriteTime -Descending | ForEach-Object {
+                [PSCustomObject]@{ name = $_.Name; dir = $_.Directory.Name; path = $_.FullName; size = [int64]$_.Length; t = $_.LastWriteTimeUtc.ToString('o') } })
         }
     } catch { $notes += 'LiveKernelReports not readable' }
 }
@@ -456,12 +438,14 @@ pub fn parse_inventory(stdout: &str) -> Option<Inventory> {
             .unwrap_or("")
             .to_string();
         let p = strs(b.get("p"));
+        let boot = b.get("boot").and_then(|x| x.as_str()).unwrap_or("");
         let ev = match b.get("src").and_then(|x| x.as_str()) {
             Some("WER1001") => {
                 p.first()
                     .and_then(|t| parse_wer_bugcheck(t))
                     .map(|(code, params)| BugcheckEvent {
                         time: time.clone(),
+                        boot: boot.into(),
                         source: BugcheckSource::Wer1001,
                         code,
                         params,
@@ -476,6 +460,7 @@ pub fn parse_inventory(stdout: &str) -> Option<Inventory> {
                 match num(0) {
                     Some(code) if code != 0 => Some(BugcheckEvent {
                         time: time.clone(),
+                        boot: boot.into(),
                         source: BugcheckSource::KernelPower41,
                         code: code as u32,
                         params: (1..5).map_while(num).collect(),
@@ -487,14 +472,25 @@ pub fn parse_inventory(stdout: &str) -> Option<Inventory> {
             _ => None,
         };
         let Some(ev) = ev else { continue };
-        // One crash is usually logged by both providers: keep one entry
-        // (WER first, it names the dump).
+        // WER names the dump. A matching stop code is only merged across
+        // providers when the collector proved a common boot or the exact
+        // four arguments match on legacy records in the same short window.
         let dup = bugchecks.iter().any(|e| {
-            e.code == ev.code
-                && match (minutes(&e.time), minutes(&ev.time)) {
-                    (Some(a), Some(b)) => (a - b).abs() <= 15,
-                    _ => false,
-                }
+            if e.source == ev.source {
+                return e.time == ev.time
+                    && e.code == ev.code
+                    && e.params == ev.params
+                    && e.dump_path == ev.dump_path;
+            }
+            let nearby = minutes(&ev.time)
+                .zip(minutes(&e.time))
+                .is_some_and(|(a, b)| (a - b).abs() <= 2);
+            let same_boot = !boot.is_empty() && boot == e.boot;
+            let legacy_match = boot.is_empty()
+                && e.boot.is_empty()
+                && e.params.len() == 4
+                && e.params == ev.params;
+            e.code == ev.code && (same_boot || (nearby && legacy_match))
         });
         if !dup {
             bugchecks.push(ev);
@@ -578,37 +574,75 @@ pub fn parse_inventory(stdout: &str) -> Option<Inventory> {
 
 /// Runs the inventory collector (Windows: `powershell.exe`).
 pub fn collect_inventory(host: &str) -> Result<Inventory, String> {
-    let out =
-        crate::ps_exec::run_powershell(host, INVENTORY_PS1, std::time::Duration::from_secs(90))
-            .map_err(|e| e.to_string())?;
-    parse_inventory(&out).ok_or_else(|| "crash inventory produced no result".to_string())
+    collect_inventory_since(host, None)
+}
+
+pub fn collect_inventory_since(host: &str, since: Option<i64>) -> Result<Inventory, String> {
+    let script = since.map(|start| {
+        INVENTORY_PS1.replacen(
+            "(Get-Date).AddDays(-30)",
+            &format!("([DateTimeOffset]::FromUnixTimeSeconds({start})).LocalDateTime"),
+            1,
+        )
+    });
+    let out = crate::ps_exec::run_powershell(
+        host,
+        script.as_deref().unwrap_or(INVENTORY_PS1),
+        std::time::Duration::from_secs(90),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut inventory =
+        parse_inventory(&out).ok_or_else(|| "crash inventory produced no result".to_string())?;
+    inventory.debugger = crate::dump_manager::analyzer::probe().debugger_status();
+    Ok(inventory)
 }
 
 // ---------------------------------------------------------------------
 // Headless analysis
 // ---------------------------------------------------------------------
 
-/// `srv*<cache>*<Microsoft symbol server>`.
-pub fn symbol_path(cache: &std::path::Path) -> String {
-    format!("srv*{}*{MS_SYMBOL_SERVER}", cache.display())
+/// Search the existing local symbol cache. The exact Microsoft server is
+/// included only for a user-selected network analysis.
+pub fn symbol_path(cache: &std::path::Path, online: bool) -> String {
+    if online {
+        format!("srv*{}*{MS_SYMBOL_SERVER}", cache.display())
+    } else {
+        format!("srv*{}", cache.display())
+    }
 }
 
-/// The cdb command line (read-only: `-z` opens the dump file only).
-pub fn cdb_args(dump: &str, symbols: &str) -> Vec<String> {
+fn debugger_args(dump: &str, symbols: &str, command: String) -> Vec<String> {
+    let networks = if symbols.ends_with(MS_SYMBOL_SERVER) {
+        "-netsyms:yes"
+    } else {
+        "-netsyms:no"
+    };
     vec![
         "-z".into(),
         dump.into(),
         "-y".into(),
         symbols.into(),
+        "-i".into(),
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
+        "-sins".into(),
+        "-noshell".into(),
+        "-nosqm".into(),
+        networks.into(),
         "-c".into(),
-        "!analyze -v; q".into(),
+        command,
     ]
+}
+
+/// Only fixed built-in commands are dispatched to the debugger.
+pub fn cdb_args(dump: &str, symbols: &str) -> Vec<String> {
+    debugger_args(dump, symbols, ".time; !analyze -v; q".into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnalysisStatus {
     Completed,
     TimedOut,
+    Cancelled,
     Failed(String),
     /// Debugger not installed — inventory only (evidence vocabulary;
     /// the app never queues an analysis without a debugger).
@@ -621,6 +655,7 @@ impl AnalysisStatus {
         match self {
             AnalysisStatus::Completed => "COMPLETED",
             AnalysisStatus::TimedOut => "TIMED_OUT",
+            AnalysisStatus::Cancelled => "CANCELLED",
             AnalysisStatus::Failed(_) => "FAILED",
             AnalysisStatus::NotRun => "NOT_RUN",
         }
@@ -637,20 +672,51 @@ pub fn run_analysis_observed(
     timeout: std::time::Duration,
     on_line: impl FnMut(&str) + Send + 'static,
 ) -> (AnalysisStatus, String) {
-    let _ = std::fs::create_dir_all(symbol_cache);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    run_analysis_controlled(cdb, dump, symbol_cache, timeout, &cancel, false, on_line)
+}
+
+pub fn run_analysis_controlled(
+    cdb: &str,
+    dump: &str,
+    symbol_cache: &std::path::Path,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    online: bool,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> (AnalysisStatus, String) {
+    use crate::ps_exec::CaptureExit;
+    if let Err(error) = crate::dump_manager::validate_dump_path(std::path::Path::new(dump)) {
+        return (AnalysisStatus::Failed(error.to_string()), String::new());
+    }
+    if let Err(error) = std::fs::create_dir_all(symbol_cache) {
+        return (
+            AnalysisStatus::Failed(format!("Symbol cache: {error}")),
+            String::new(),
+        );
+    }
     let mut cmd = std::process::Command::new(cdb);
-    cmd.args(cdb_args(dump, &symbol_path(symbol_cache)));
-    match crate::ps_exec::run_capture_observed(cmd, timeout, on_line) {
-        Ok((text, true)) => (AnalysisStatus::TimedOut, text),
-        Ok((text, false)) => {
-            if text.contains("BUGCHECK_CODE")
+    cmd.current_dir(symbol_cache)
+        .args(cdb_args(dump, &symbol_path(symbol_cache, online)));
+    let read = crate::lifecycle::measure(crate::lifecycle::Log::Startup, "intellibsod-cdb", || {
+        crate::ps_exec::run_capture_observed_controlled(cmd, timeout, cancel, on_line)
+    });
+    match read {
+        Ok((text, CaptureExit::TimedOut)) => (AnalysisStatus::TimedOut, text),
+        Ok((text, CaptureExit::Cancelled)) => (AnalysisStatus::Cancelled, text),
+        Ok((text, CaptureExit::Exited(exit))) => {
+            let status = if !exit.success() {
+                AnalysisStatus::Failed(format!("CDB exit: {exit}"))
+            } else if text.contains("BUGCHECK_CODE")
                 || text.contains("Bugcheck Analysis")
                 || text.contains("Exception Analysis")
+                || text.contains("EXCEPTION_CODE")
             {
-                (AnalysisStatus::Completed, text)
+                AnalysisStatus::Completed
             } else {
-                (AnalysisStatus::Failed("no !analyze output".into()), text)
-            }
+                AnalysisStatus::Failed("no !analyze output".into())
+            };
+            (status, text)
         }
         Err(e) => (AnalysisStatus::Failed(e.to_string()), String::new()),
     }
@@ -1039,14 +1105,25 @@ fn is_bugcheck_banner(t: &str) -> bool {
 
 impl ParsedAnalysis {
     pub fn symbol_status(&self) -> SymbolStatus {
-        let kernel = self.symbol_errors.iter().any(|e| {
-            let l = e.to_ascii_lowercase();
-            l.contains("kernel symbols are wrong")
-                || l.contains("symbols can not be loaded because symbol path is not initialized")
-                || l.contains("ntoskrnl")
-                || l.contains("ntkrnlmp")
-                || l.contains("nt!")
-        });
+        let wrong_kernel_symbols = [
+            self.module_name.as_deref(),
+            self.image_name.as_deref(),
+            self.failure_bucket_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.to_ascii_lowercase().contains("nt_wrong_symbols"));
+        let kernel = wrong_kernel_symbols
+            || self.symbol_errors.iter().any(|e| {
+                let l = e.to_ascii_lowercase();
+                l.contains("kernel symbols are wrong")
+                    || l.contains(
+                        "symbols can not be loaded because symbol path is not initialized",
+                    )
+                    || l.contains("ntoskrnl")
+                    || l.contains("ntkrnlmp")
+                    || l.contains("nt!")
+            });
         // v1.0.1: a third-party driver without public symbols is the
         // normal case ("symbols could not be loaded for RvNetMP60.sys"); it
         // does not make the kernel analysis unreliable.
@@ -1113,6 +1190,7 @@ pub fn is_generic_module(stem: &str) -> bool {
             | "ntkrnlmp"
             | "ntkrnlpa"
             | "ntkrpamp"
+            | "nt_wrong_symbols"
             | "hal"
             | "memory_corruption"
             | "pool_corruption"
@@ -1731,7 +1809,7 @@ impl AnalysisStage {
         match (self, ru) {
             (AnalysisStage::PrepareDump, true) => "Подготовка dump",
             (AnalysisStage::PrepareDump, false) => "Preparing dump",
-            (AnalysisStage::LoadSymbols, true) => "Загрузка symbols",
+            (AnalysisStage::LoadSymbols, true) => "Загрузка отладочных символов",
             (AnalysisStage::LoadSymbols, false) => "Loading symbols",
             (AnalysisStage::RunAnalyze, true) => "Запуск !analyze -v",
             (AnalysisStage::RunAnalyze, false) => "Running !analyze -v",
@@ -1807,14 +1885,20 @@ pub fn analysis_outcome(analyses: &[DumpAnalysis]) -> Option<AnalysisOutcome> {
 
 /// The cdb command line for module metadata (read-only, dump file only).
 pub fn lmvm_args(dump: &str, symbols: &str, module: &str) -> Vec<String> {
-    vec![
-        "-z".into(),
-        dump.into(),
-        "-y".into(),
-        symbols.into(),
-        "-c".into(),
-        format!("lmvm {module}; q"),
-    ]
+    let command = if valid_module_argument(module) {
+        format!("lmvm {module}; q")
+    } else {
+        "q".into()
+    };
+    debugger_args(dump, symbols, command)
+}
+
+fn valid_module_argument(module: &str) -> bool {
+    !module.is_empty()
+        && module.len() <= 128
+        && module
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// `lmvm` facts of the implicated module (minidumps often lack the version
@@ -1887,10 +1971,35 @@ pub fn run_lmvm(
     module: &str,
     timeout: std::time::Duration,
 ) -> Option<ModuleInfo> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    run_lmvm_controlled(cdb, dump, symbol_cache, module, timeout, &cancel, false)
+}
+
+pub fn run_lmvm_controlled(
+    cdb: &str,
+    dump: &str,
+    symbol_cache: &std::path::Path,
+    module: &str,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    online: bool,
+) -> Option<ModuleInfo> {
+    if !valid_module_argument(module) {
+        return None;
+    }
     let mut cmd = std::process::Command::new(cdb);
-    cmd.args(lmvm_args(dump, &symbol_path(symbol_cache), module));
-    let out = crate::ps_exec::run_capture(cmd, timeout).ok()?;
-    parse_lmvm(module, &String::from_utf8_lossy(&out))
+    cmd.current_dir(symbol_cache)
+        .args(lmvm_args(dump, &symbol_path(symbol_cache, online), module));
+    let (out, exit) =
+        crate::ps_exec::run_capture_observed_controlled(cmd, timeout, cancel, |_| {}).ok()?;
+    match exit {
+        crate::ps_exec::CaptureExit::Exited(status) if status.success() => parse_lmvm(module, &out)
+            .map(|mut info| {
+                info.raw = out;
+                info
+            }),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -2273,9 +2382,9 @@ impl InstallStage {
 /// winget arguments: the official Microsoft package, exact id, the winget
 /// source only, no interactive prompts inside the hidden console. Package
 /// agreements are accepted because the user explicitly clicked "Install".
-pub fn winget_install_args() -> Vec<String> {
+pub fn winget_install_args(repair: bool) -> Vec<String> {
     [
-        "install",
+        if repair { "repair" } else { "install" },
         "--id",
         WINDBG_WINGET_ID,
         "-e",
@@ -2293,23 +2402,8 @@ pub fn winget_install_args() -> Vec<String> {
 /// Stage + real percentage (only when winget printed one) of an installer
 /// output line.
 pub fn install_progress_of_line(line: &str) -> (Option<InstallStage>, Option<u8>) {
-    let l = line.trim().to_ascii_lowercase();
-    let stage = if l.contains("successfully installed") || l.contains("already installed") {
-        Some(InstallStage::Verifying)
-    } else if l.contains("starting package install") || l.contains("installing") {
-        Some(InstallStage::Installing)
-    } else if l.contains("downloading")
-        || l.contains("successfully verified installer hash")
-        || l.contains(" mb /")
-        || l.contains(" kb /")
-    {
-        Some(InstallStage::Downloading)
-    } else if l.contains("found ") {
-        Some(InstallStage::Preparing)
-    } else {
-        None
-    };
-    // "12.3 MB / 50.0 MB" → real percentage.
+    let l = line.trim().to_lowercase();
+    // A reported volume ratio is the download progress for that stage.
     let pct = (|| {
         let (a, b) = l.split_once(" / ")?;
         let num = |s: &str, take_last: bool| -> Option<f64> {
@@ -2319,19 +2413,42 @@ pub fn install_progress_of_line(line: &str) -> (Option<InstallStage>, Option<u8>
             } else {
                 (parts.first()?, parts.get(1)?)
             };
-            let v: f64 = n.parse().ok()?;
+            let v: f64 = n.replace(',', ".").parse().ok()?;
             let mul = match *unit {
-                "kb" => 1.0,
-                "mb" => 1024.0,
-                "gb" => 1024.0 * 1024.0,
+                "b" | "б" => 1.0,
+                "kb" | "кб" => 1024.0,
+                "mb" | "мб" => 1024.0 * 1024.0,
+                "gb" | "гб" => 1024.0 * 1024.0 * 1024.0,
                 _ => return None,
             };
-            Some(v * mul)
+            (v.is_finite() && v >= 0.0).then_some(v * mul)
         };
         let done = num(a, true)?;
         let total = num(b, false)?;
         (total > 0.0).then(|| ((done / total) * 100.0).clamp(0.0, 100.0) as u8)
     })();
+    let stage = if l.contains("successfully installed")
+        || l.contains("already installed")
+        || l.contains("успешно установ")
+    {
+        Some(InstallStage::Verifying)
+    } else if l.contains("starting package install")
+        || l.contains("installing")
+        || l.contains("repairing")
+        || l.contains("начало установки")
+    {
+        Some(InstallStage::Installing)
+    } else if pct.is_some()
+        || l.contains("downloading")
+        || l.contains("скачивание")
+        || l.contains("successfully verified installer hash")
+    {
+        Some(InstallStage::Downloading)
+    } else if l.contains("found ") || l.contains("найдено ") {
+        Some(InstallStage::Preparing)
+    } else {
+        None
+    };
     (stage, pct)
 }
 
@@ -2348,28 +2465,42 @@ pub struct InstallResult {
 /// explicit click. UAC, if Windows requires it, is the normal system UAC.
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-pub fn run_debugger_install(on_line: impl FnMut(&str) + Send + 'static) -> InstallResult {
+pub fn run_debugger_install(
+    repair: bool,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> InstallResult {
+    use crate::ps_exec::CaptureExit;
+    if crate::ps_exec::run_powershell(
+        "powershell.exe",
+        "[Diagnostics.Process]::GetCurrentProcess().SessionId",
+        std::time::Duration::from_secs(5),
+    )
+    .is_ok_and(|session| session.trim() == "0")
+    {
+        return InstallResult {
+            success: false,
+            exit_text: "WINGET_USER_SESSION_REQUIRED".into(),
+            log: "Microsoft.WinDbg requires a user session for MSIX registration.".into(),
+        };
+    }
     let mut cmd = std::process::Command::new("winget");
-    cmd.args(winget_install_args());
-    match crate::ps_exec::run_capture_observed(cmd, std::time::Duration::from_secs(900), on_line) {
-        Ok((log, timed_out)) => {
-            let low = log.to_ascii_lowercase();
-            let success = !timed_out
-                && (low.contains("successfully installed") || low.contains("already installed"));
+    cmd.args(winget_install_args(repair));
+    match crate::ps_exec::run_capture_observed_controlled(
+        cmd,
+        std::time::Duration::from_secs(900),
+        &std::sync::atomic::AtomicBool::new(false),
+        on_line,
+    ) {
+        Ok((log, exit)) => {
+            let success = matches!(&exit, CaptureExit::Exited(code) if code.success());
+            let exit_text = match exit {
+                CaptureExit::Exited(code) => code.to_string(),
+                CaptureExit::TimedOut => "timed out".into(),
+                CaptureExit::Cancelled => "cancelled".into(),
+            };
             InstallResult {
                 success,
-                exit_text: if timed_out {
-                    "timed out".into()
-                } else if success {
-                    "OK".into()
-                } else {
-                    low.lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string()
-                },
+                exit_text,
                 log,
             }
         }
@@ -2517,7 +2648,7 @@ Followup:     MachineOwner
     #[test]
     fn inventory_parses_bugchecks_dumps_and_debugger() {
         let out = r#"noise
-WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000116 (0xffffe20fb1a8c010, 0xfffff8066a2fd2c0, 0xffffffffc000009a, 0x0000000000000004)","C:\\Windows\\Minidump\\100326-10421-01.dmp","1f2e"]},{"t":"2026-10-03T09:11:58","src":"KP41","p":["278","18446708906380136464","1","2","4"]},{"t":"2026-09-20T08:00:00","src":"KP41","p":["0","0","0","0","0"]}],"dumps":[{"path":"C:\\Windows\\Minidump\\100326-10421-01.dmp","name":"100326-10421-01.dmp","size":2621440,"t":"2026-10-03T09:10:02","kind":"mini"},{"path":"C:\\Windows\\MEMORY.DMP","name":"MEMORY.DMP","size":1073741824,"t":"2026-10-03T09:10:05","kind":"full"}],"cdb":"C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\cdbX64.exe","notes":[]}
+WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","boot":"2026-10-03T09:11:41","src":"WER1001","p":["0x00000116 (0xffffe20fb1a8c010, 0xfffff8066a2fd2c0, 0xffffffffc000009a, 0x0000000000000004)","C:\\Windows\\Minidump\\100326-10421-01.dmp","1f2e"]},{"t":"2026-10-03T09:11:58","boot":"2026-10-03T09:11:41","src":"KP41","p":["278","18446708906380136464","1","2","4"]},{"t":"2026-09-20T08:00:00","src":"KP41","p":["0","0","0","0","0"]}],"dumps":[{"path":"C:\\Windows\\Minidump\\100326-10421-01.dmp","name":"100326-10421-01.dmp","size":2621440,"t":"2026-10-03T09:10:02","kind":"mini"},{"path":"C:\\Windows\\MEMORY.DMP","name":"MEMORY.DMP","size":1073741824,"t":"2026-10-03T09:10:05","kind":"full"}],"cdb":"C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\cdbX64.exe","notes":[]}
 "#;
         let inv = parse_inventory(out).unwrap();
         assert_eq!(
@@ -2548,6 +2679,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
         assert_eq!(inv.state(), CrashState::NoCrashes);
         inv.bugchecks.push(BugcheckEvent {
             time: "2026-10-03T09:12:40".into(),
+            boot: String::new(),
             source: BugcheckSource::KernelPower41,
             code: 0x139,
             params: vec![],
@@ -2745,11 +2877,21 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
     fn analyzer_is_read_only_and_headless() {
         let args = cdb_args(
             r"C:\Windows\Minidump\a.dmp",
-            &symbol_path(std::path::Path::new(r"C:\sym")),
+            &symbol_path(std::path::Path::new(r"C:\sym"), false),
         );
         assert_eq!(args[0], "-z", "dump opened read-only");
-        assert!(args.iter().any(|a| a == "!analyze -v; q"));
-        assert!(args[3].starts_with("srv*") && args[3].ends_with(MS_SYMBOL_SERVER));
+        assert!(args.iter().any(|a| a == ".time; !analyze -v; q"));
+        assert!(args.iter().any(|a| a == "-netsyms:no"));
+        assert!(args.iter().any(|a| a == "-noshell"));
+        assert!(args.iter().any(|a| a == "-nosqm"));
+        assert_eq!(args[3], r"srv*C:\sym");
+        assert!(symbol_path(std::path::Path::new(r"C:\sym"), true).ends_with(MS_SYMBOL_SERVER));
+        assert_eq!(
+            lmvm_args("dump.dmp", &args[3], "driver; !bad")
+                .last()
+                .unwrap(),
+            "q"
+        );
         // CRLF checkouts (core.autocrlf): match on LF.
         let src = include_str!("crash_dump.rs").replace("\r\n", "\n");
         let code = &src[..src.find("#[cfg(test)]\npub(crate) mod tests").unwrap()];
@@ -2805,10 +2947,12 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
 
     fn empty_audit() -> AuditReport {
         AuditReport {
+            analysis: Default::default(),
             generated: String::new(),
             window_days: 30,
             complete: true,
             devices_scanned: 169,
+            device_inventory: Vec::new(),
             overall: Severity::Ok,
             items: Vec::new(),
             unattributed: Vec::new(),
@@ -3047,7 +3191,7 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
 
     #[test]
     fn embedded_installer_is_official_hidden_explicit_and_never_bypasses_uac() {
-        let args = winget_install_args();
+        let args = winget_install_args(false);
         assert_eq!(
             &args[..5],
             ["install", "--id", "Microsoft.WinDbg", "-e", "--source"]
@@ -3060,10 +3204,18 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
         for forbidden in ["cmd.exe", "runas", "-Verb", "ShellExecute", "--silent"] {
             assert!(!code.contains(forbidden), "{forbidden}");
         }
-        assert!(
-            code.contains(
-                "run_capture_observed(cmd, std::time::Duration::from_secs(900), on_line)"
-            )
+        assert!(code.contains("run_capture_observed_controlled("));
+        let repair_args = winget_install_args(true);
+        assert_eq!(
+            &repair_args[..6],
+            [
+                "repair",
+                "--id",
+                "Microsoft.WinDbg",
+                "-e",
+                "--source",
+                "winget"
+            ]
         );
         // Captured output → real stages; a percentage only when printed.
         assert_eq!(
@@ -3082,6 +3234,10 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
             install_progress_of_line("Successfully installed"),
             (Some(InstallStage::Verifying), None)
         );
+        assert_eq!(
+            install_progress_of_line("████  512 КБ / 2,0 МБ"),
+            (Some(InstallStage::Downloading), Some(25))
+        );
         assert_eq!(install_progress_of_line("something else"), (None, None));
     }
 
@@ -3089,8 +3245,10 @@ WSD_CRASH {"bugchecks":[{"t":"2026-10-03T09:12:40","src":"WER1001","p":["0x00000
     fn lmvm_without_the_module_is_none_never_invented() {
         assert_eq!(parse_lmvm("x", "start end module name\n\nquit:"), None);
         assert_eq!(
-            lmvm_args("a.dmp", "srv*c", "rvnetmp60")[5],
-            "lmvm rvnetmp60; q"
+            lmvm_args("a.dmp", "srv*c", "rvnetmp60")
+                .last()
+                .map(String::as_str),
+            Some("lmvm rvnetmp60; q")
         );
     }
 
@@ -3253,6 +3411,7 @@ IMAGE_NAME:  ntkrnlmp.exe\n";
             case_dump(),
             Some(BugcheckEvent {
                 time: "2026-10-03T00:36:10".into(),
+                boot: String::new(),
                 source: BugcheckSource::Wer1001,
                 code: 0x139,
                 params: vec![3],

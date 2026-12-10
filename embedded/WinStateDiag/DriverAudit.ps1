@@ -11,8 +11,9 @@
 #   DEV  <class> <name> <manufacturer> <provider> <version> <date yyyy-MM-dd>
 #        <inf> <pnp error code> <is signed> <pnp device id> <service>
 #   SYS  <name> <display name> <path> <state> <start mode> <service type>
-#   EVT  <tag> <event id> <time yyyy-MM-ddTHH:mm:ss> <provider>
-#        <properties joined by ' | '> <message, first 400 chars> <level>
+#   EVT2 <JSON event with original properties, log, record ID, time and message>
+#   SERVICE2/AV2/CRYPTO2/REF2/SYSTEM2 <JSON observations>
+#   COVER <source> <coverage status>
 #   DRVFILE <service name> <resolved image path> <exists True/False>
 #        <Authenticode status> <signer subject> <company> <file version>
 #        (only for drivers named in SCM 7026 events)
@@ -44,20 +45,54 @@ function IsoTime($t) {
 
 # Independent Configuration Manager query. Get-PnpDeviceProperty uses the
 # same Win32_PnPEntity provider and cannot resolve its coverage gaps.
-function Get-CmPnpFacts([string]$id) {
-    try {
-        if (-not ('WsdPnp' -as [type])) {
-            Add-Type -ErrorAction Stop -TypeDefinition @"
+function Initialize-A5CfgMgr {
+    if ('WsdPnp' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class WsdPnp {
+ [StructLayout(LayoutKind.Sequential)]
+ private struct PropertyKey { public Guid Format; public uint Id; }
  [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
  public static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
  [DllImport("cfgmgr32.dll", ExactSpelling=true)]
  public static extern uint CM_Get_DevNode_Status(out uint status, out uint problem, uint node, uint flags);
+ [DllImport("cfgmgr32.dll", ExactSpelling=true)]
+ private static extern uint CM_Get_DevNode_PropertyW(uint node, ref PropertyKey key, out uint type, out long data, ref uint bytes, uint flags);
+
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+ private static extern uint QueryDosDeviceW(string drive, StringBuilder target, int chars);
+ public static string DosDevice(string drive) {
+   StringBuilder target = new StringBuilder(2048);
+   if (QueryDosDeviceW(drive, target, target.Capacity) == 0) return "";
+   return target.ToString().Split('\0')[0];
+ }
+
+ // DEVPKEY_Device_DriverDate is a date-only INF value represented as FILETIME.
+ public static uint DriverDate(string id, out DateTime date) {
+   date = DateTime.MinValue;
+   uint node;
+   uint result = CM_Locate_DevNodeW(out node, id, 0);
+   if (result == 13) result = CM_Locate_DevNodeW(out node, id, 1);
+   if (result != 0) return result;
+   PropertyKey key = new PropertyKey { Format = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), Id = 2 };
+   uint type, bytes = 8;
+   long value;
+   result = CM_Get_DevNode_PropertyW(node, ref key, out type, out value, ref bytes, 0);
+   if (result != 0) return result;
+   if (type != 0x10 || bytes != 8 || value <= 0) return 31;
+   try { date = DateTime.FromFileTimeUtc(value); }
+   catch (ArgumentOutOfRangeException) { return 31; }
+   return 0;
+ }
 }
 "@
-        }
+}
+
+function Get-CmPnpFacts([string]$id) {
+    try {
+        Initialize-A5CfgMgr
         $node=[uint32]0; $status=[uint32]0; $problem=[uint32]0
         $located=[WsdPnp]::CM_Locate_DevNodeW([ref]$node,$id,0)
         if ($located -eq 13) {
@@ -118,8 +153,16 @@ function Audit-Progress([string]$phase,[int]$done=0,[int]$total=0) {
     [Console]::Out.Flush()
 }
 $since = (Get-Date).AddDays(-$Days)
+$observationsScript = Join-Path $PSScriptRoot 'DriverAuditObservations.ps1'
+if (-not [IO.File]::Exists($observationsScript)) {
+    Emit @('ERR','DriverAuditObservations','Embedded reader not found')
+    exit 1
+}
+. $observationsScript
+$script:Names7026 = @{}
+$script:EventXmlFailures = 0
 Audit-Progress 'PnP inventory'
-Emit @('META', 'version', '1')
+Emit @('META', 'version', '2')
 Emit @('META', 'generated', (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'))
 Emit @('META', 'window_days', $Days)
 
@@ -142,37 +185,56 @@ $unsignedDev = @()
 try {
     Audit-Progress 'Signed driver inventory'
     $signed=@(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop)
-    $dates=@{};$dateErrors=@()
+    $dates=@{};$dateErrors=@();$nativeUnavailable=@{};$nativeReads=@{}
     Audit-Progress 'Native driver dates (batch)'
     try {
-        $ids=@($signed|Where-Object DeviceID|ForEach-Object {[string]$_.DeviceID})
-        if($ids.Count){
-            # Bounded batches avoid the provider query quota for hundreds of IDs.
-            for($offset=0;$offset -lt $ids.Count;$offset+=16){
+        Initialize-A5CfgMgr
+        foreach ($d in $signed) {
+            if (-not $d.DeviceID) { continue }
+            $id = [string]$d.DeviceID
+            $stamp = [datetime]::MinValue
+            $status = [WsdPnp]::DriverDate($id, [ref]$stamp)
+            if ($status -eq 0) {
+                $dates[$id] = $stamp
+                $nativeReads[$id] = $true
+            } elseif ($status -in @(13,37)) {
+                # CM confirmed that the node/property is absent. Both routes
+                # read the same property; WMI DriverDate remains visible.
+                $nativeUnavailable[$id] = [string]$status
+            }
+        }
+    } catch { $dateErrors += $_ }
+    $fallbackIds=@($signed|Where-Object {$_.DeviceID -and !$dates.ContainsKey([string]$_.DeviceID) -and !$nativeUnavailable.ContainsKey([string]$_.DeviceID)})
+    if ($fallbackIds.Count) {
+
+        try {
+            $ids=@($fallbackIds | ForEach-Object { [string]$_.DeviceID })
+            for ($offset=0; $offset -lt $ids.Count; $offset+=16) {
                 $last=[math]::Min($offset+15,$ids.Count-1)
                 $batchErrors=@()
                 Get-PnpDeviceProperty -InstanceId $ids[$offset..$last] -KeyName 'DEVPKEY_Device_DriverDate' -ErrorAction SilentlyContinue -ErrorVariable batchErrors | ForEach-Object {
-                    if($_.InstanceId -and $null -ne $_.Data){$dates[[string]$_.InstanceId]=$_.Data}
+                    if ($_.InstanceId -and $null -ne $_.Data) { $dates[[string]$_.InstanceId]=$_.Data }
                 }
-                $dateErrors+= $batchErrors
+                $dateErrors += $batchErrors
                 Audit-Progress 'Native driver dates (batch)' ($last+1) $ids.Count
             }
+        } catch { $dateErrors += $_ }
+        $missingDates=@($fallbackIds|Where-Object {!$dates.ContainsKey([string]$_.DeviceID)})
+        $recovered=0
+        foreach ($device in $missingDates) {
+            try {
+                $prop=Get-PnpDeviceProperty -InstanceId ([string]$device.DeviceID) -KeyName 'DEVPKEY_Device_DriverDate' -ErrorAction Stop
+                if ($null -ne $prop.Data) { $dates[[string]$device.DeviceID]=$prop.Data }
+            } catch { $dateErrors += $_ }
+            $recovered++
+            Audit-Progress 'Native date fallback' $recovered $missingDates.Count
         }
-    } catch {$dateErrors+= $_}
-    # A missing/problematic ID can suppress neighbours in a batch; recover every
-    # absent result independently. No reduction in date coverage is accepted.
-    $missingDates=@($signed|Where-Object {$_.DeviceID -and !$dates.ContainsKey([string]$_.DeviceID)})
-    $recovered=0
-    foreach($device in $missingDates){
-        try {$prop=Get-PnpDeviceProperty -InstanceId ([string]$device.DeviceID) -KeyName 'DEVPKEY_Device_DriverDate' -ErrorAction Stop
-            if($null -ne $prop.Data){$dates[[string]$device.DeviceID]=$prop.Data}
-        }catch{$dateErrors+=$_}
-        $recovered++;Audit-Progress 'Native date fallback' $recovered $missingDates.Count
     }
     $processed=0
     foreach ($d in $signed) {
         if (-not $d.DeviceID) { continue }
         $id = ([string]$d.DeviceID).Trim()
+        if ($seen.ContainsKey($id)) { continue }
         $e = $entities[$id]
         $code = ''; $svc = ''
         $pnp = Resolve-PnpCode $e $id
@@ -187,7 +249,9 @@ try {
         try {
             if($dates.ContainsKey($id)) {
                 $date=([datetime]$dates[$id]).ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
-                $dateSource='DEVPKEY_Device_DriverDate'
+                $dateSource=if ($nativeReads.ContainsKey($id)) {'DEVPKEY_Device_DriverDate (CfgMgr32)'} else {'DEVPKEY_Device_DriverDate'}
+            } elseif ($nativeUnavailable.ContainsKey($id)) {
+                $dateSource+='; CfgMgr32 status='+$nativeUnavailable[$id]
             } else {$dateSource+='; batch result absent; query errors='+$dateErrors.Count}
         } catch {$dateSource+='; '+$_.Exception.Message}
         $processed++
@@ -196,7 +260,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($friendlyName)) { $friendlyName = [string]$d.DeviceName }
         if ([string]::IsNullOrWhiteSpace($friendlyName)) { $friendlyName = $id }
         Emit @('DEV', $cls, $friendlyName, $d.Manufacturer, $d.DriverProviderName, $d.DriverVersion,
-               $date, $d.InfName, $code, $d.IsSigned, $id, $svc, $pnp.Source, $pnp.Error, $dateSource, $dateRaw)
+               $date, $d.InfName, $code, $d.IsSigned, $id, $svc, $pnp.Source, $pnp.Error, $dateSource, $dateRaw, (Get-A5DeviceProperties $e $d $id $pnp))
         $seen[$id] = $true
         if ($e) { foreach ($key in @($e.PNPDeviceID,$e.DeviceID)) { if ($key) { $seen[([string]$key).Trim()]=$true } } }
         if ($d.IsSigned -eq $false) { $unsignedDev += [PSCustomObject]@{ Id = $id; Svc = [string]$svc; Inf = [string]$d.InfName } }
@@ -211,7 +275,7 @@ foreach ($id in @($entities.Keys)) {
     if ($e.PNPDeviceID -and $id -ne ([string]$e.PNPDeviceID).Trim()) { continue }
     $pnp = Resolve-PnpCode $e $id
     Emit @('DEV', $e.PNPClass, $e.Name, $e.Manufacturer, '', '', '', '',
-           $pnp.Code, '', $id, $e.Service, $pnp.Source, $pnp.Error)
+           $pnp.Code, '', $id, $e.Service, $pnp.Source, $pnp.Error, '', '', (Get-A5DeviceProperties $e $null $id $pnp))
 }
 
 # ---------------------------------------------------- kernel/system drivers
@@ -233,7 +297,8 @@ try {
 
 # ------------------------------------- v1.0 independent signature check
 function Get-SigFacts([string]$path) {
-    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return @('NotFound', '') }
+    $state = Test-A5LocalPath $path
+    if ($state -ne 'PRESENT') { return @($state, '') }
     try {
         $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop
         $signer = ''
@@ -241,17 +306,9 @@ function Get-SigFacts([string]$path) {
         return @([string]$sig.Status, $signer)
     } catch { return @('Error', '') }
 }
-function Resolve-ImagePath([string]$raw) {
-    if (-not $raw) { return '' }
-    $p = $raw.Trim().Trim('"')
-    if ($p.StartsWith('\??\')) { $p = $p.Substring(4) }
-    if ($p -match '^\\SystemRoot\\(.*)$') { $p = Join-Path $env:SystemRoot $Matches[1] }
-    elseif ($p -match '^(?i)system32\\') { $p = Join-Path $env:SystemRoot $p }
-    return $p
-}
 foreach ($u in $unsignedDev) {
     $img = ''
-    if ($u.Svc -and $sysDrivers[$u.Svc]) { $img = Resolve-ImagePath ([string]$sysDrivers[$u.Svc].PathName) }
+    if ($u.Svc -and $sysDrivers[$u.Svc]) { $img = (Resolve-A5Image ([string]$sysDrivers[$u.Svc].PathName)).path }
     $is = Get-SigFacts $img
     $infPath = ''
     if ($u.Inf) { $infPath = Join-Path (Join-Path $env:SystemRoot 'INF') $u.Inf }
@@ -284,30 +341,40 @@ try {
     Emit @('ERR', 'Get-WindowsDriver', ((Get-DriverPackageFailure $_ $packageLog) + '; PS=' + $PSVersionTable.PSVersion + '; 64bit=' + [Environment]::Is64BitProcess))
 }
 
+Audit-Progress 'Service inventory'
+foreach ($service in $sysDrivers.Values) { Add-A5Service $service 'driver' 'Win32_SystemDriver / ImagePath' }
+try {
+    Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | ForEach-Object {
+        Add-A5Service $_ 'service' 'Win32_Service / ImagePath / ServiceDll'
+    }
+    Emit-A5Coverage 'Win32_Service' 'COMPLETE'
+} catch { Emit-A5Coverage 'Win32_Service' 'UNAVAILABLE' $_.Exception.Message }
+
+Audit-Progress 'Security and cryptography'
+Read-A5Protection
+Read-A5Csp
+Read-A5SystemIdentity
+
+Audit-Progress 'Network and system filters'
+Read-A5Bindings
+Read-A5Filters $entities
+
 Audit-Progress 'Event evidence'
 # ------------------------------------------------------------------ events
 function Emit-Events([hashtable]$filter, [string]$tag) {
-    $events = @()
+    $script:EventXmlFailures = 0
     try {
-        $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 400 -ErrorAction Stop)
+        Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
+            try { Emit-A5Event $_ $tag }
+            finally { if ($_ -is [IDisposable]) { $_.Dispose() } }
+        }
+        if ($script:EventXmlFailures) {
+            Emit-A5Coverage $tag 'PARTIAL' "Event XML unavailable for $script:EventXmlFailures records"
+        } else { Emit-A5Coverage $tag 'COMPLETE' }
     } catch {
         if ([string]$_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') {
-            Emit @('ERR', $tag, $_.Exception.Message)
-        }
-        return
-    }
-    foreach ($ev in $events) {
-        $props = @()
-        foreach ($p in @($ev.Properties)) {
-            $v = $p.Value
-            if ($v -is [int] -or $v -is [uint32] -or $v -is [long]) {
-                $v = '0x' + ('{0:x8}' -f $v)
-            }
-            $props += (S $v)
-        }
-        $msg = S $ev.Message
-        if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
-        Emit @('EVT', $tag, $ev.Id, (IsoTime $ev.TimeCreated), $ev.ProviderName, ($props -join ' | '), $msg, $ev.Level)
+            Emit-A5Coverage $tag 'PARTIAL' $_.Exception.Message
+        } else { Emit-A5Coverage $tag 'COMPLETE' }
     }
 }
 
@@ -316,8 +383,11 @@ Emit-Events @{ LogName = 'Application'; ProviderName = 'Application Error'; Id =
 # Boot/system-start drivers that failed to load; services that failed to start.
 Emit-Events @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7026; StartTime = $since } 'SCM7026'
 Emit-Events @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000; StartTime = $since } 'SCM7000'
-# Other service start failures (dependency failed, start timeout): context only.
-Emit-Events @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7001, 7009; StartTime = $since } 'SCMERR'
+# Failures of normal services remain software evidence, separate from PnP.
+Emit-Events @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7001, 7009, 7011, 7023, 7024, 7031, 7034; StartTime = $since } 'SCMERR'
+Emit-Events @{ LogName = 'System'; ProviderName = 'Schannel'; Level = 1, 2, 3; StartTime = $since } 'SCHANNEL'
+# NDIS operational warnings do not by themselves identify a failing product.
+Emit-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-NDIS'; Level = 1, 2, 3; StartTime = $since } 'NDIS'
 # Driver failed to load for a device.
 Emit-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 219; StartTime = $since } 'KPNP219'
 # Display driver stopped responding and was recovered (TDR).
@@ -329,30 +399,16 @@ Emit-Events @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 300
 # Read-only facts (existence, Authenticode signature, version info) for the
 # drivers named in SCM 7026, so an inactive but intact Microsoft driver can
 # be told apart from a damaged one.
-function Resolve-DriverImage([string]$raw) {
-    if (-not $raw) { return '' }
-    $p = $raw.Trim().Trim('"')
-    if ($p.StartsWith('\??\')) { $p = $p.Substring(4) }
-    if ($p -match '^\\SystemRoot\\(.*)$') { $p = Join-Path $env:SystemRoot $Matches[1] }
-    elseif ($p -match '^(?i)system32\\') { $p = Join-Path $env:SystemRoot $p }
-    return $p
+foreach ($name in @('luafv','wesp')) {
+    if ($sysDrivers.ContainsKey($name)) { $script:Names7026[$name] = $true }
 }
-$names7026 = @{}
-try {
-    foreach ($ev in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7026; StartTime = $since } -MaxEvents 400 -ErrorAction Stop)) {
-        foreach ($p in @($ev.Properties)) {
-            foreach ($n in ([string]$p.Value -split '[\s,]+')) { if ($n) { $names7026[$n.ToLowerInvariant()] = $n } }
-        }
-    }
-} catch {}
-foreach($name in @('luafv','wesp')) { if($sysDrivers.ContainsKey($name)){$names7026[$name]=$name} }
-foreach ($key in @($names7026.Keys)) {
-    $svc = $sysDrivers[$names7026[$key]]
-    if (-not $svc) { foreach ($k in $sysDrivers.Keys) { if ($k.ToLowerInvariant() -eq $key) { $svc = $sysDrivers[$k] } } }
+foreach ($name in $script:Names7026.Keys) {
+    $svc = $sysDrivers[$name]
     if (-not $svc) { continue }
-    $path = Resolve-DriverImage $svc.PathName
+    $probe = Resolve-A5Image ([string]$svc.PathName)
+    $path = $probe.path
     $exists = $false; $status = ''; $signer = ''; $company = ''; $version = ''
-    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+    if ($probe.state -eq 'PRESENT') {
         $exists = $true
         try {
             $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop
@@ -364,7 +420,7 @@ foreach ($key in @($names7026.Keys)) {
             $company = $vi.CompanyName; $version = $vi.FileVersion
         } catch {}
     }
-    Emit @('DRVFILE', $svc.Name, $path, $exists, $status, $signer, $company, $version)
+    Emit @('DRVFILE', $svc.Name, $path, $exists, $status, $signer, $company, $version, $probe.state)
 }
 
 Audit-Progress 'Completed'

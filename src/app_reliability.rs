@@ -26,7 +26,7 @@ impl WinStateDiagApp {
             })
     }
 
-    pub(super) fn reliability_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_reliability(&mut self) {
         if let Some(rx) = &self.reliability_ui.rx {
             match rx.try_recv() {
                 Ok(result) => {
@@ -63,6 +63,9 @@ impl WinStateDiagApp {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn reliability_window(&mut self, ctx: &egui::Context) {
         if !self.reliability_ui.open {
             return;
         }

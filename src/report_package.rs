@@ -147,6 +147,17 @@ pub fn lock(package: &SharedPackage) -> std::sync::MutexGuard<'_, SessionPackage
     package.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// UI polling must be able to skip a package currently being written.
+pub(crate) fn try_lock(
+    package: &SharedPackage,
+) -> Option<std::sync::MutexGuard<'_, SessionPackage>> {
+    match package.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum EvidenceModule {
     Expc,
@@ -160,6 +171,8 @@ pub enum EvidenceModule {
     /// v0.4.4: Crash Dump / BSOD analysis (original dumps, raw debugger
     /// output, structured summaries).
     CrashDump,
+    /// Incident registry, structured analysis and comparisons.
+    IntelliBsod,
     /// v0.4.4: Group Policy / ADMX health.
     GroupPolicyAdmx,
     /// v0.4.5: hardware sensors (temperatures, rails, power, fans; replaces
@@ -200,6 +213,11 @@ impl EvidenceModule {
             Some(Self::StorageCorrelation)
         } else if name.starts_with(crate::crash_dump::EVIDENCE_PREFIX) {
             Some(Self::CrashDump)
+        } else if name.starts_with("IntelliBSOD")
+            || name.starts_with("BSOD_")
+            || name.starts_with("Application_Hangs")
+        {
+            Some(Self::IntelliBsod)
         } else if name.starts_with(crate::gpo_admx::EVIDENCE_PREFIX) {
             Some(Self::GroupPolicyAdmx)
         } else if name.starts_with(crate::incidents::EVIDENCE_PREFIX) {
@@ -372,6 +390,15 @@ impl SessionIdentity {
 // while leaving the normal Service Report (`update_zip`/`build_zip`) exactly
 // as it is today. Not wired into the UI or CLI; no behavior change here.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FinalizationTicket {
+    revision: u64,
+    operation: usize,
+    attempt: u8,
+}
+
+const FINALIZATION_ATTEMPTS: u8 = 2;
+
 pub struct SessionPackage {
     reports_root: PathBuf,
     archive_time: String,
@@ -380,6 +407,14 @@ pub struct SessionPackage {
     computer: String,
     /// A verified rebuild happened since the last `finalize`.
     needs_finalize: bool,
+    evidence_revision: u64,
+    diagnostic_revision: u64,
+    revision_at: crate::ui::sysinfo::LocalTime,
+    staged_revision: Option<u64>,
+    zip_revision: Option<u64>,
+    last_finalization: Option<FinalizationTicket>,
+    active_finalization: Option<FinalizationTicket>,
+    verified_revision: Option<u64>,
     completed: BTreeSet<EvidenceModule>,
     /// Driver Audit evidence offered to a package that is neither resolved
     /// nor bound to a session: joins it when the first module creates it.
@@ -399,8 +434,23 @@ pub struct SessionPackage {
     /// bound, its Client / Computer name the report; the values callers
     /// pass are ignored, so a later edit of the input fields never leaks in.
     session: Option<SessionIdentity>,
+    markdown: Option<crate::diagnostic_markdown::writer::Writer>,
+    markdown_error: Option<String>,
+    markdown_passport_recorded: bool,
+    markdown_runs: usize,
+    markdown_only: bool,
     #[cfg(test)]
     pub fail_next_replace: bool,
+}
+
+impl Drop for SessionPackage {
+    fn drop(&mut self) {
+        if let Some(markdown) = &self.markdown {
+            // The last reference can be released on the renderer. Only the
+            // shutdown save job waits for the writer's durable acknowledgement.
+            let _ = markdown.queue_finish(!self.pending.is_empty() || self.needs_finalize);
+        }
+    }
 }
 
 impl SessionPackage {
@@ -414,6 +464,14 @@ impl SessionPackage {
             identity: None,
             computer: String::new(),
             needs_finalize: false,
+            evidence_revision: 0,
+            diagnostic_revision: 0,
+            revision_at: crate::ui::sysinfo::local_time(),
+            staged_revision: None,
+            zip_revision: None,
+            last_finalization: None,
+            active_finalization: None,
+            verified_revision: None,
             completed: BTreeSet::new(),
             pending: Vec::new(),
             zip_ready: false,
@@ -426,6 +484,11 @@ impl SessionPackage {
             execution_override: None,
             state_reasons_dirty: false,
             session: None,
+            markdown: None,
+            markdown_error: None,
+            markdown_passport_recorded: false,
+            markdown_runs: 0,
+            markdown_only: false,
             #[cfg(test)]
             fail_next_replace: false,
         }
@@ -440,6 +503,133 @@ impl SessionPackage {
         self.archive_time = format!("{:02}-{:02}-{:02}", t.hour, t.minute, t.second);
         self.computer = session.computer.clone();
         self.session = Some(session);
+    }
+
+    pub fn start_markdown(&mut self, date: &str) -> Result<(), String> {
+        if self.markdown.is_some() {
+            return Ok(());
+        }
+        let session = self.session.clone().ok_or("Diagnostic session required")?;
+        let name = self.resolve(&session.client, &session.computer, date)?.base;
+        self.markdown = Some(
+            crate::diagnostic_markdown::writer::Writer::new(&self.reports_root, &name, &session)
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(())
+    }
+
+    pub fn markdown_path(&self) -> Option<&Path> {
+        self.markdown.as_ref().map(|report| report.path())
+    }
+
+    #[cfg(test)]
+    pub fn snapshot_markdown(
+        &mut self,
+        pending: bool,
+        copy: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        self.snapshot_markdown_with_receipt(pending, copy, std::sync::Arc::default())
+            .map(|(path, _)| path)
+    }
+
+    pub(crate) fn snapshot_markdown_with_receipt(
+        &mut self,
+        pending: bool,
+        copy: Option<&Path>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(PathBuf, crate::diagnostic_markdown::Published), String> {
+        let report = self
+            .markdown
+            .as_ref()
+            .ok_or("Материалы Markdown ещё не собраны.")?;
+        report
+            .snapshot(pending, copy, cancel)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn has_unpacked_report(&self) -> bool {
+        self.markdown_only && !self.needs_finalize && self.last_error.is_none()
+    }
+
+    pub fn begin_markdown_run(&mut self, mode: &'static str) {
+        self.markdown_passport_recorded = false;
+        self.states = None;
+        self.state_reasons.clear();
+        self.execution_override = None;
+        self.state_reasons_dirty = true;
+        if let Some(md) = &self.markdown {
+            match md.set_run_started(mode) {
+                Ok(()) => {
+                    self.markdown_runs += 1;
+                    self.evidence_changed();
+                }
+                Err(error) => self.markdown_error = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub(crate) fn markdown_operation_id(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        (self.markdown_runs > 0)
+            .then(|| format!("{}:op-{}", session.session_id, self.markdown_runs))
+    }
+
+    pub fn export_zip(&mut self) -> Result<PathBuf, String> {
+        self.trace_finalization("user", "zip_requested", None);
+        if let Some(zip) = self.final_zip()
+            && self.zip_revision == Some(self.diagnostic_revision)
+        {
+            return Ok(zip);
+        }
+        let id = self
+            .identity
+            .clone()
+            .ok_or("Нет материалов для экспорта ZIP.")?;
+        if !self.pending.is_empty() {
+            return Err("Есть несохранённые материалы. Сначала повтори сохранение отчёта.".into());
+        }
+        self.verify_owner(&id)?;
+        restore_loose(&id)?;
+        self.rebuild_inner(true)?;
+        self.finalize()?;
+        self.final_zip().ok_or_else(|| "ZIP не опубликован.".into())
+    }
+
+    pub fn take_markdown_error(&mut self) -> Option<String> {
+        self.markdown_error
+            .take()
+            .or_else(|| self.markdown.as_ref()?.take_error())
+    }
+
+    pub fn record_passport_markdown(&mut self, passport: &crate::passport::Passport) {
+        if self.markdown_passport_recorded {
+            return;
+        }
+        if self.markdown.is_none() {
+            return;
+        }
+        let data = serde_json::json!({"windows": passport.windows, "cpu":passport.cpu,
+            "ram": passport.ram, "board": passport.board, "bios":passport.bios});
+        let mut files = vec![EvidenceFile::new(
+            "Computer_Passport.json",
+            data.to_string().into_bytes(),
+        )];
+        if let Some(dimm) = crate::ram_details::evidence(&passport.dimms) {
+            files.push(dimm);
+        }
+        let date = identity_date(crate::ui::sysinfo::local_time());
+        match self.contribute("", "", &date, files) {
+            Ok(_) => self.markdown_passport_recorded = true,
+            Err(error) => self.markdown_error = Some(error),
+        }
+    }
+
+    pub fn finish_markdown(&mut self, pending: bool) {
+        if let Some(md) = &self.markdown
+            && let Err(err) = md.finish(pending)
+        {
+            self.markdown_error = Some(err.to_string());
+        }
     }
 
     /// The session this package belongs to, if bound.
@@ -484,7 +674,25 @@ impl SessionPackage {
     }
 
     pub fn set_states(&mut self, system: &str, hardware: &str) {
-        self.states = Some((system.to_string(), hardware.to_string()));
+        let next = (system.to_string(), hardware.to_string());
+        if self.states.as_ref() != Some(&next) {
+            self.states = Some(next);
+            self.state_reasons_dirty = true;
+        }
+    }
+
+    pub(crate) fn evidence_revision(&self) -> u64 {
+        self.evidence_revision
+    }
+
+    fn advance_revision(&mut self) {
+        self.diagnostic_revision += 1;
+        self.revision_at = crate::ui::sysinfo::local_time();
+    }
+
+    fn evidence_changed(&mut self) {
+        self.evidence_revision += 1;
+        self.advance_revision();
     }
 
     /// v1.1 RC: sets the states and, when they changed after the final ZIP
@@ -502,6 +710,8 @@ impl SessionPackage {
             return Ok(false);
         }
         let id = self.identity.clone().ok_or("Отчёт сессии ещё не создан.")?;
+        self.advance_revision();
+        self.trace_finalization("manifest", "diagnostic_state_changed", None);
         let result = self
             .verify_owner(&id)
             .and_then(|_| restore_loose(&id))
@@ -645,6 +855,7 @@ impl SessionPackage {
         let id = self.identity.as_ref()?;
         (self.last_error.is_none()
             && self.zip_ready
+            && !self.markdown_only
             && !(self.deferred && self.needs_finalize)
             && id.zip_path.is_file())
         .then(|| id.zip_path.clone())
@@ -670,11 +881,12 @@ impl SessionPackage {
             return Ok(());
         };
         let id = self.identity.as_ref().ok_or("No session workspace")?;
-        write_new_file(
-            &id.report_dir.join("Session_Journal.txt"),
-            journal[start..].join("\r\n").as_bytes(),
-        )?;
-        self.rebuild()?;
+        let path = id.report_dir.join("Session_Journal.txt");
+        let captured = journal[start..].join("\r\n");
+        if fs::read(&path).ok().as_deref() != Some(captured.as_bytes()) {
+            write_new_file(&path, captured.as_bytes())?;
+            self.rebuild()?;
+        }
         Ok(())
     }
 
@@ -701,7 +913,18 @@ impl SessionPackage {
         date: &str,
         files: Vec<EvidenceFile>,
     ) -> Result<(PathBuf, Vec<String>), String> {
-        let result = self.contribute_named_inner(client, computer, date, files);
+        self.contribute_with_markdown_scope(client, computer, date, files, None)
+    }
+
+    pub(crate) fn contribute_with_markdown_scope(
+        &mut self,
+        client: &str,
+        computer: &str,
+        date: &str,
+        files: Vec<EvidenceFile>,
+        operation: Option<String>,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        let result = self.contribute_named_inner(client, computer, date, files, operation);
         if let Err(e) = &result {
             self.record_packaging_failure(e);
         }
@@ -713,6 +936,7 @@ impl SessionPackage {
         computer: &str,
         date: &str,
         files: Vec<EvidenceFile>,
+        operation: Option<String>,
     ) -> Result<(PathBuf, Vec<String>), String> {
         let files = files
             .into_iter()
@@ -748,7 +972,7 @@ impl SessionPackage {
         // as loose files and the existing ZIP is left untouched.
         let restored = restore_loose(&id);
         self.attach_startup_log(&id);
-        let stored = match store_evidence(&evidence_dir, &all) {
+        let (stored, changed) = match store_evidence(&evidence_dir, &all) {
             Ok(names) => names,
             Err(err) => {
                 // Nothing is lost: what was not stored stays pending.
@@ -770,7 +994,32 @@ impl SessionPackage {
                 None => names.push(w.clone()),
             }
         }
+        if changed {
+            self.evidence_changed();
+        }
         restored?;
+        if !changed
+            && !self.state_reasons_dirty
+            && self.staged_revision == Some(self.diagnostic_revision)
+            && self.last_error.is_none()
+            && operation.is_none()
+        {
+            return Ok((id.zip_path, names));
+        }
+        if !changed
+            && self.state_reasons_dirty
+            && self.staged_revision == Some(self.diagnostic_revision)
+        {
+            self.advance_revision();
+        }
+        if let Some(markdown) = &self.markdown
+            && let Err(error) = markdown.contributed(
+                stored.iter().map(|(_, name)| archive_name(name)).collect(),
+                operation,
+            )
+        {
+            self.markdown_error = Some(error.to_string());
+        }
         self.rebuild().map(|zip| (zip, names))
     }
 
@@ -822,14 +1071,160 @@ impl SessionPackage {
         self.needs_finalize
     }
 
+    pub(crate) fn reserve_finalization(&mut self) -> Option<FinalizationTicket> {
+        if !self.needs_finalize || self.active_finalization.is_some() {
+            return None;
+        }
+        if self.verified_revision == Some(self.diagnostic_revision) {
+            self.needs_finalize = false;
+            return None;
+        }
+        let attempt = self
+            .last_finalization
+            .filter(|ticket| self.finalization_is_current(*ticket))
+            .map_or(1, |ticket| ticket.attempt + 1);
+        if attempt > FINALIZATION_ATTEMPTS {
+            return None;
+        }
+        let ticket = FinalizationTicket {
+            revision: self.diagnostic_revision,
+            operation: self.markdown_runs,
+            attempt,
+        };
+        self.last_finalization = Some(ticket);
+        self.active_finalization = Some(ticket);
+        self.trace_finalization("automatic", "queued", Some(ticket));
+        Some(ticket)
+    }
+
+    pub(crate) fn finalization_is_current(&self, ticket: FinalizationTicket) -> bool {
+        self.diagnostic_revision == ticket.revision && self.markdown_runs == ticket.operation
+    }
+
+    pub(crate) fn run_finalization(
+        &mut self,
+        ticket: FinalizationTicket,
+        journal: Option<&[String]>,
+    ) -> Result<bool, String> {
+        if self.active_finalization != Some(ticket) {
+            return Ok(false);
+        }
+        if !self.finalization_is_current(ticket) {
+            self.active_finalization = None;
+            self.trace_finalization("automatic", "superseded", Some(ticket));
+            return Ok(false);
+        }
+        self.trace_finalization("automatic", "finalize_started", Some(ticket));
+        // A ticket holds this package lock for its entire input snapshot and
+        // publication. New evidence is persisted under the next revision.
+        let result = (|| {
+            if self.staged_revision != Some(ticket.revision) {
+                self.rebuild()?;
+            }
+            if let Some(lines) = journal {
+                self.snapshot_session_journal(lines)?;
+            }
+            self.finalize()
+        })();
+        self.active_finalization = None;
+        match result {
+            Ok(_) => {
+                self.verified_revision = Some(ticket.revision);
+                self.trace_finalization("automatic", "verified", Some(ticket));
+                Ok(true)
+            }
+            Err(_) if ticket.attempt < FINALIZATION_ATTEMPTS => {
+                self.needs_finalize = true;
+                self.trace_finalization("automatic", "retry_pending", Some(ticket));
+                Ok(false)
+            }
+            Err(error) => {
+                self.needs_finalize = false;
+                if self.last_error.is_none() {
+                    self.record_packaging_failure(&error);
+                }
+                self.trace_finalization("automatic", "failed", Some(ticket));
+                Err(error)
+            }
+        }
+    }
+
+    fn trace_finalization(&self, initiator: &str, event: &str, ticket: Option<FinalizationTicket>) {
+        if !self.deferred {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let task = ticket.or(self.active_finalization);
+        let line = serde_json::json!({
+            "time": crate::repair::timestamp(),
+            "initiator": initiator,
+            "event": event,
+            "session": session.session_id,
+            "operation": self.markdown_operation_id(),
+            "revision": self.diagnostic_revision,
+            "evidence_revision": self.evidence_revision,
+            "task": task.map(|t| format!("{}:{}:{}", t.operation, t.revision, t.attempt)),
+            "task_revision": task.map(|t| t.revision),
+            "attempt": task.map(|t| t.attempt),
+        });
+        let directory = logs_dir(&self.reports_root).join("Packaging");
+        if fs::create_dir_all(&directory).is_ok() {
+            let _ = crate::lifecycle::append_named(
+                &directory,
+                "finalization.jsonl",
+                &format!("{line}\n"),
+                256 * 1024,
+                ".1",
+            );
+        }
+    }
+
     /// Final step of a successful package: leaves only the verified ZIP in
     /// the report folder. Returns removed loose files, or empty if already
     /// finalized. Unverified/new loose evidence is an error, never a silent
     /// success. Errors never remove anything further.
     pub fn finalize(&mut self) -> Result<Vec<String>, String> {
+        let incomplete = !self.pending.is_empty()
+            || self
+                .execution_override
+                .as_deref()
+                .is_some_and(|status| matches!(status, "ERROR" | "CANCELLED"));
+        if self.markdown_only && self.pending.is_empty() {
+            self.trace_finalization("markdown", "verify_started", None);
+            let result = self
+                .markdown
+                .as_ref()
+                .ok_or_else(|| "Markdown session unavailable".to_owned())
+                .and_then(|md| {
+                    md.set_output(incomplete, true).map_err(|e| e.to_string())?;
+                    if md.usable() {
+                        Ok(())
+                    } else {
+                        Err("Markdown: экспорт части источников не подтверждён; оригиналы сохранены.".into())
+                    }
+                });
+            match result {
+                Ok(()) => {
+                    self.needs_finalize = false;
+                    self.last_error = None;
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    self.markdown_error = Some(error);
+                    self.rebuild_inner(true)?;
+                }
+            }
+        }
         let result = self.finalize_with_receipt();
         if let Err(e) = &result {
             self.record_packaging_failure(e);
+        }
+        if let Some(md) = &mut self.markdown
+            && let Err(error) = md.set_output(incomplete || result.is_err(), false)
+        {
+            self.markdown_error = Some(error.to_string());
         }
         result
     }
@@ -906,6 +1301,8 @@ impl SessionPackage {
     }
     pub fn retry_export(&mut self) -> Result<Vec<String>, String> {
         // Explicit retry only, at idle. Original loose/runtime files survive failure.
+        self.trace_finalization("user", "retry_requested", None);
+        self.last_finalization = None;
         if self.zip_ready
             && self
                 .identity
@@ -938,7 +1335,12 @@ impl SessionPackage {
         }
         let id = self.identity.clone().ok_or("Отчёт сессии ещё не создан.")?;
         self.verify_owner(&id)?;
-        if self.deferred && self.needs_finalize {
+        if self.deferred
+            && self.needs_finalize
+            && (self.zip_revision != Some(self.diagnostic_revision)
+                || id.report_dir.join(".session-ready.zip").is_file())
+        {
+            self.trace_finalization("zip", "verify_started", None);
             // Fail closed on unexpected hidden files, ZIPs, or subdirectories.
             // They are not part of list_files and must never be silently deleted.
             for entry in fs::read_dir(&id.report_dir).map_err(|e| e.to_string())? {
@@ -975,6 +1377,7 @@ impl SessionPackage {
                 format!("ERROR: archive publication failed: {e}; workspace preserved")
             })?;
             self.zip_ready = true;
+            self.zip_revision = Some(self.diagnostic_revision);
         }
         if !self.zip_ready || !id.zip_path.is_file() {
             return Err("Итоговый ZIP не готов — файлы отчёта сохранены.".into());
@@ -1125,14 +1528,20 @@ impl SessionPackage {
     /// Rebuilds the ZIP from all persisted evidence. On any failure the
     /// previous final ZIP stays exactly as it was.
     pub fn rebuild(&mut self) -> Result<PathBuf, String> {
-        let result = self.rebuild_inner();
+        let result = self.rebuild_inner(false);
         if let Err(e) = &result {
+            self.staged_revision = None;
             self.record_packaging_failure(e);
         }
         result
     }
-    fn rebuild_inner(&mut self) -> Result<PathBuf, String> {
+    fn rebuild_inner(&mut self, force_zip: bool) -> Result<PathBuf, String> {
         self.needs_finalize = false;
+        self.trace_finalization(
+            if force_zip { "zip" } else { "report" },
+            "packaging_started",
+            None,
+        );
         let id = self.identity.clone().ok_or("Отчёт сессии ещё не создан.")?;
         self.verify_owner(&id)?;
         // Older builds restored generated summaries as loose evidence. Keep
@@ -1283,7 +1692,7 @@ impl SessionPackage {
             } else {
                 self.computer.clone()
             },
-            created_at: crate::ui::sysinfo::local_time(),
+            created_at: self.revision_at,
             windows_product,
             windows_build,
         };
@@ -1292,9 +1701,27 @@ impl SessionPackage {
         }
         entries.push(EvidenceFile::new(
             crate::manifest::MANIFEST_FILE,
-            crate::manifest::build(&ctx, &entries),
+            crate::manifest::build_revision(
+                &ctx,
+                &entries,
+                self.markdown_operation_id().as_deref(),
+                self.diagnostic_revision,
+            ),
         ));
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        self.markdown_only = false;
+        if let Some(report) = &self.markdown {
+            if !force_zip {
+                // All canonical originals have already been persisted. Projection and
+                // Markdown publication run in FIFO order without holding the package lock.
+                report.record(entries).map_err(|error| error.to_string())?;
+                self.markdown_only = true;
+                self.needs_finalize = true;
+                self.staged_revision = Some(self.diagnostic_revision);
+                self.state_reasons_dirty = false;
+                return Ok(id.zip_path);
+            }
+        }
         #[cfg(test)]
         let fail = std::mem::replace(&mut self.fail_next_replace, false);
         #[cfg(not(test))]
@@ -1318,8 +1745,18 @@ impl SessionPackage {
         } else {
             write_zip_staged(&id.zip_path, &id.report_dir, &entries, fail, self.zip_ready)?;
             self.zip_ready = true;
+            self.zip_revision = Some(self.diagnostic_revision);
+        }
+        // ZIP staging borrows the evidence. Markdown can take ownership once
+        // that borrow ends, without duplicating the entire diagnostic snapshot.
+        if let Some(report) = &self.markdown
+            && let Err(error) = report.record(entries)
+        {
+            self.markdown_error = Some(error.to_string());
         }
         self.needs_finalize = true;
+        self.staged_revision = Some(self.diagnostic_revision);
+        self.state_reasons_dirty = false;
         Ok(id.zip_path)
     }
 }
@@ -1329,7 +1766,10 @@ impl SessionPackage {
 /// whole group sharing that stem gets the first free `_NN` suffix.
 /// Returns `(original name, stored name)` for every file, in input order
 /// (a collision gives the stored file its first free `_NN` name).
-fn store_evidence(dir: &Path, files: &[EvidenceFile]) -> Result<Vec<(String, String)>, String> {
+type StoredEvidence = (Vec<(String, String)>, bool);
+
+fn store_evidence(dir: &Path, files: &[EvidenceFile]) -> Result<StoredEvidence, String> {
+    let mut changed = false;
     let mut stems: Vec<String> = Vec::new();
     for f in files {
         let stem = split_name(&f.name).0.to_string();
@@ -1368,6 +1808,7 @@ fn store_evidence(dir: &Path, files: &[EvidenceFile]) -> Result<Vec<(String, Str
             let path = dir.join(&name);
             if !path.is_file() {
                 write_new_file(&path, &f.bytes)?;
+                changed |= !matches!(name.as_str(), "Session_Journal.txt" | STARTUP_LOG_FILE);
             }
             stored.push((f.name.clone(), name));
         }
@@ -1380,7 +1821,7 @@ fn store_evidence(dir: &Path, files: &[EvidenceFile]) -> Result<Vec<(String, Str
         }
     }
     ordered.extend(stored);
-    Ok(ordered)
+    Ok((ordered, changed))
 }
 
 /// Append-only logs: written meanwhile by other code (start-up log, SSD
@@ -1445,6 +1886,7 @@ fn restore_loose(id: &PackageIdentity) -> Result<(), String> {
         let path = id.report_dir.join(&e.name);
         match fs::read(&path) {
             Ok(existing) if existing == e.bytes => {}
+            Ok(existing) if e.name == "Session_Journal.txt" && existing.starts_with(&e.bytes) => {}
             Ok(existing) if is_append_log(&e.name) => {
                 if !existing.starts_with(&e.bytes) {
                     let mut merged = e.bytes.clone();
@@ -1958,6 +2400,133 @@ mod tests {
             minute: 30,
             second: 12,
         }
+    }
+
+    #[test]
+    fn reserved_finalization_coalesces_evidence_and_uses_the_latest_report_revision() {
+        let root = scratch("finalization-revision");
+        let mut package = SessionPackage::for_exe_dir(&root);
+        package.bind_session(SessionIdentity::new("revision-fixture", "Fixture", "PC"));
+        package.start_markdown("08-12-26").unwrap();
+        package.begin_markdown_run("FULL");
+        let add = |package: &mut SessionPackage, name: &str, bytes: &[u8]| {
+            package
+                .contribute(
+                    "",
+                    "",
+                    "08-12-26",
+                    vec![EvidenceFile::new(name, bytes.to_vec())],
+                )
+                .unwrap();
+        };
+        add(&mut package, "EXPC_first.txt", b"first");
+        let superseded = package.reserve_finalization().unwrap();
+        assert!(package.reserve_finalization().is_none());
+        add(&mut package, "EXPC_events.txt", b"events");
+        add(&mut package, "EXPC_inventory.txt", b"inventory");
+        assert_eq!(package.run_finalization(superseded, None), Ok(false));
+        let latest = package.reserve_finalization().unwrap();
+        assert_eq!(latest.attempt, 1);
+        let journal = vec![
+            "Session revision-fixture".into(),
+            "Results collected".into(),
+        ];
+        assert_eq!(package.run_finalization(latest, Some(&journal)), Ok(true));
+        assert_eq!(package.run_finalization(latest, Some(&journal)), Ok(false));
+        assert!(package.reserve_finalization().is_none());
+
+        let md = package.markdown_path().unwrap().to_path_buf();
+        let source = package.export_zip().unwrap();
+        let entries = read_zip(&source).unwrap();
+        let manifest = entries
+            .iter()
+            .find(|entry| entry.name == "manifest.json")
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&manifest.bytes).unwrap();
+        assert_eq!(parsed["operation_id"], "revision-fixture:op-1");
+        assert_eq!(parsed["diagnostic_revision"], latest.revision);
+        let text = fs::read_to_string(&md).unwrap();
+        assert!(text.contains(&format!("| Diagnostic Revision | {} |", latest.revision)));
+        assert!(text.contains("| Snapshot Operation ID | revision-fixture:op-1 |"));
+        assert!(text.contains(&crate::content_hash::sha256(manifest.bytes.as_slice()).unwrap()));
+        let before = fs::read(&source).unwrap();
+        assert_eq!(package.export_zip().unwrap(), source);
+        assert_eq!(fs::read(&source).unwrap(), before);
+
+        add(
+            &mut package,
+            "IntelliBSOD_fixture.txt",
+            b"additional result",
+        );
+        let additional = package.reserve_finalization().unwrap();
+        assert!(additional.revision > latest.revision);
+        assert_eq!(additional.operation, latest.operation);
+        assert_eq!(
+            package.run_finalization(additional, Some(&journal)),
+            Ok(true)
+        );
+        let updated = read_zip(&package.export_zip().unwrap()).unwrap();
+        assert!(
+            updated
+                .iter()
+                .any(|entry| entry.name == "IntelliBSOD_fixture.txt")
+        );
+        assert!(updated.iter().any(|entry| entry.name == "EXPC_first.txt"));
+        package.finish_markdown(false);
+        drop(package);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_finalization_stops_after_two_failures_and_recovers_on_request() {
+        let root = scratch("finalization-retry");
+        let mut package = SessionPackage::for_exe_dir(&root);
+        package.bind_session(SessionIdentity::new("retry-fixture", "Fixture", "PC"));
+        let path = package
+            .contribute(
+                "",
+                "",
+                "08-12-26",
+                vec![EvidenceFile::new("EXPC_old.txt", b"old evidence".to_vec())],
+            )
+            .unwrap();
+        package.finalize().unwrap();
+        let before = fs::read(&path).unwrap();
+        package
+            .contribute(
+                "",
+                "",
+                "08-12-26",
+                vec![EvidenceFile::new("EXPC_new.txt", b"new evidence".to_vec())],
+            )
+            .unwrap();
+        let id = package.identity().unwrap().clone();
+        let obstacle = id.report_dir.join("Session_Journal.txt");
+        fs::create_dir(&obstacle).unwrap();
+        let first = package.reserve_finalization().unwrap();
+        let journal = vec!["Session retry-fixture".into()];
+        assert_eq!(package.run_finalization(first, Some(&journal)), Ok(false));
+        let second = package.reserve_finalization().unwrap();
+        assert_eq!(second.attempt, 2);
+        assert!(package.run_finalization(second, Some(&journal)).is_err());
+        assert!(package.packaging_error().is_some());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "prior verified archive changed"
+        );
+        assert!(
+            package.reserve_finalization().is_none(),
+            "third automatic attempt"
+        );
+        fs::remove_dir(obstacle).unwrap();
+        package.retry_export().unwrap();
+        assert!(package.packaging_error().is_none());
+        let entries = read_zip(&path).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == "EXPC_new.txt"));
+        assert!(entries.iter().any(|entry| entry.name == "EXPC_old.txt"));
+        assert!(package.reserve_finalization().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

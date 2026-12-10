@@ -1,6 +1,7 @@
 struct SensorEvidence {
     package: SharedPackage,
     session: SessionIdentity,
+    operation: Option<String>,
     generation: u64,
     requested_at_ms: u64,
     sealed_at_ms: Option<u64>,
@@ -33,9 +34,12 @@ impl WinStateDiagApp {
     }
 
     fn request_sensor_evidence(&mut self, generation: u64) {
-        let Some(session) = self.session_identity() else { return; };
+        let Some(session) = self.session_identity() else {
+            return;
+        };
+        let operation = report_package::lock(&self.package).markdown_operation_id();
         if let Some(request) = self.sensor_reports.iter_mut().find(|r| {
-            !r.saved && Arc::ptr_eq(&r.package, &self.package)
+            !r.saved && r.operation == operation && Arc::ptr_eq(&r.package, &self.package)
         }) {
             request.generation = request.generation.max(generation);
             return;
@@ -43,6 +47,7 @@ impl WinStateDiagApp {
         self.sensor_reports.push(SensorEvidence {
             package: Arc::clone(&self.package),
             session,
+            operation,
             generation,
             requested_at_ms: sensor_stream_now_ms(),
             sealed_at_ms: None,
@@ -96,12 +101,14 @@ impl WinStateDiagApp {
 
     /// Capture just before publication, or defer while the first hardware sample is pending.
     fn prepare_sensor_package(&mut self, package: &SharedPackage) -> bool {
-        let Some(index) = self.sensor_reports.iter().position(|r| Arc::ptr_eq(&r.package, package))
-        else { return true; };
-        let request = &self.sensor_reports[index];
-        if request.saved {
+        let Some(index) = self
+            .sensor_reports
+            .iter()
+            .position(|r| !r.saved && Arc::ptr_eq(&r.package, package))
+        else {
             return true;
-        }
+        };
+        let request = &self.sensor_reports[index];
         let current = Arc::ptr_eq(package, &self.package);
         let mut snapshot = if current {
             self.powerlab.completed_capture_for_session(
@@ -194,21 +201,53 @@ impl WinStateDiagApp {
                 }
             };
             set_once(fields, "session_id", J::str(&session.session_id));
-            set_once(fields, "requested_generation", J::int(request.generation as i64));
-            set_once(fields, "requested_at_unix_ms", J::Float(request.requested_at_ms as f64));
-            set_once(fields, "sealed_at_unix_ms", request.sealed_at_ms.map_or(J::Null, |v| J::Float(v as f64)));
+            if let Some(operation) = &request.operation {
+                set_once(fields, "operation_id", J::str(operation));
+            }
+            set_once(
+                fields,
+                "requested_generation",
+                J::int(request.generation as i64),
+            );
+            set_once(
+                fields,
+                "requested_at_unix_ms",
+                J::Float(request.requested_at_ms as f64),
+            );
+            set_once(
+                fields,
+                "sealed_at_unix_ms",
+                request.sealed_at_ms.map_or(J::Null, |v| J::Float(v as f64)),
+            );
             if !fields.iter().any(|(key, _)| key == "collection_phase") {
                 let initializing = snapshot.providers.iter().any(|p| p.detail.starts_with("INITIALIZING:"));
-                fields.push(("collection_phase".into(), J::str(if initializing { "INITIALIZING" } else { "UNAVAILABLE" })));
+                let phase = if !snapshot.sensors.is_empty() { "MEASURED" } else if initializing { "INITIALIZING" } else { "UNAVAILABLE" };
+                fields.push(("collection_phase".into(), J::str(phase)));
             }
         }
         snapshot.hardware_metadata = Some(metadata.render());
+        let frame_id = crate::content_hash::sha256(sensors::to_json(&snapshot).as_bytes()).ok();
+        if let (Some(frame_id), J::Object(fields)) = (&frame_id, &mut metadata) {
+            fields.push(("frame_id".into(), J::str(frame_id)));
+            snapshot.hardware_metadata = Some(metadata.render());
+        }
 
         let d = i18n::t(self.language);
         let name = format!("{}{}", sensors::EVIDENCE_PREFIX, evidence_stamp(sysinfo::local_time()));
         let files = vec![
             EvidenceFile::new(format!("{name}.txt"), self.sensors_details_text(&snapshot).into_bytes()),
             EvidenceFile::new(format!("{name}.json"), sensors::to_json(&snapshot).into_bytes()),
+            EvidenceFile::new(
+                "Sensor_Snapshot.json",
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "format":"windiag.sensor_snapshot_index/1",
+                    "session_id":session.session_id,
+                    "captured_at":snapshot.captured_at,
+                     "frame_id":frame_id,
+                    "channels":snapshot.sensors.len(),
+                    "sample_metadata":snapshot.hardware_metadata.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()),
+                })).unwrap_or_default(),
+            ),
         ];
         let mut package = report_package::lock(&shared);
         if package.session().is_none_or(|owner| owner.session_id != session.session_id) {
@@ -220,8 +259,12 @@ impl WinStateDiagApp {
             package.set_states(&system, &hardware);
             package.set_state_reasons(self.state_reasons());
         }
-        let result = package.contribute_named(
-            &session.client, &session.computer, &identity_date(sysinfo::local_time()), files,
+        let result = package.contribute_with_markdown_scope(
+            &session.client,
+            &session.computer,
+            &identity_date(sysinfo::local_time()),
+            files,
+            request.operation.clone(),
         );
         drop(package);
         let summary = sensors::summarize(&snapshot.sensors);

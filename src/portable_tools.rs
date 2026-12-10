@@ -12,14 +12,19 @@ pub(crate) struct Tool {
     pub id: &'static str,
     pub name: &'static str,
     pub relative: &'static str,
-    icon: &'static [u8; ICON_EDGE * ICON_EDGE * 4],
+    icon: &'static [u8],
 }
 
 const ICON_EDGE: usize = 48;
 
 impl Tool {
-    pub fn image(self) -> egui::ColorImage {
-        egui::ColorImage::from_rgba_premultiplied([ICON_EDGE, ICON_EDGE], self.icon)
+    pub fn image(self) -> Option<egui::ColorImage> {
+        (!self.icon.is_empty())
+            .then(|| egui::ColorImage::from_rgba_premultiplied([ICON_EDGE, ICON_EDGE], self.icon))
+    }
+
+    pub fn is_diagnostic_package(self) -> bool {
+        self.id == "microsoft_fix"
     }
 
     pub fn is_disk_diagnostic(self) -> bool {
@@ -37,11 +42,17 @@ impl Tool {
     }
 
     pub fn accepts_path(self, path: &Path) -> bool {
-        valid_path(path)
-            && (!(self.is_disk_diagnostic() || self.id == AIDA64.id)
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+        if !valid_path(path) {
+            return false;
+        }
+        let ext = path.extension().unwrap_or_default();
+        if self.is_diagnostic_package() {
+            ext.eq_ignore_ascii_case("diagcab")
+        } else if self.is_disk_diagnostic() || self.id == AIDA64.id {
+            ext.eq_ignore_ascii_case("exe")
+        } else {
+            !ext.eq_ignore_ascii_case("diagcab")
+        }
     }
 }
 
@@ -65,7 +76,7 @@ pub(crate) const AIDA64: Tool = Tool {
     icon: include_bytes!("../assets/c8/aida64.rgba"),
 };
 
-pub(crate) const TOOLS: [Tool; 13] = [
+pub(crate) const TOOLS: [Tool; 18] = [
     AIDA64,
     Tool {
         id: "lhm",
@@ -75,7 +86,7 @@ pub(crate) const TOOLS: [Tool; 13] = [
     },
     Tool {
         id: "diskscanner",
-        name: "Macrofit DiskScanner",
+        name: "Macrorit Disk Scanner",
         relative: "Macrofit DiskScanner/x64/dm.st.exe",
         icon: include_bytes!("../assets/c8/diskscanner.rgba"),
     },
@@ -87,7 +98,7 @@ pub(crate) const TOOLS: [Tool; 13] = [
     },
     Tool {
         id: "ssdoptimizer",
-        name: "Auslogics SSDOptimizer",
+        name: "Auslogics SSD Optimizer",
         relative: "Auslogics SSDOptimizer/AuslogicsSSDOptimizerPortable.exe",
         icon: include_bytes!("../assets/c8/ssdoptimizer.rgba"),
     },
@@ -125,11 +136,43 @@ pub(crate) const TOOLS: [Tool; 13] = [
     },
     Tool {
         id: "wrt",
-        name: "WindowsRepairToolbox",
+        name: "Windows Repair Toolbox",
         relative: "WindowsRepairToolbox/Windows_Repair_Toolbox.exe",
         icon: include_bytes!("../assets/c8/wrt.rgba"),
     },
+    Tool {
+        id: "optimizer",
+        name: "Optimizer",
+        relative: "Optimizer.exe",
+        icon: include_bytes!("../assets/c8/optimizer.rgba"),
+    },
+    Tool {
+        id: "multron",
+        name: "MultronWinCleaner",
+        relative: "MultronWinCleaner/MultronWinCleaner.exe",
+        icon: include_bytes!("../assets/c8/multron.rgba"),
+    },
+    Tool {
+        id: "minersearch",
+        name: "MinerSearch",
+        relative: "MinerSearch/MinerSearch_v1.5.0.0.exe",
+        icon: include_bytes!("../assets/c8/minersearch.rgba"),
+    },
+    Tool {
+        id: "expcdelete",
+        name: "EXPC Uninstaller",
+        relative: "EXPCdelete.exe",
+        icon: include_bytes!("../assets/c8/expcdelete.rgba"),
+    },
+    Tool {
+        id: "microsoft_fix",
+        name: "Microsoft Program Install and Uninstall",
+        relative: "MicrosoftProgram_Install_and_Uninstall.meta.diagcab",
+        icon: &[],
+    },
 ];
+
+pub(crate) const MICROSOFT_TOOL: Tool = TOOLS[17];
 
 const KIT_NAME: &str = "=CLEAN=";
 
@@ -144,6 +187,14 @@ pub(crate) struct Settings(BTreeMap<String, PathBuf>);
 
 impl Settings {
     pub fn load(root: &Path) -> std::io::Result<Self> {
+        crate::lifecycle::measure(
+            crate::lifecycle::Log::Startup,
+            "portable-tools-settings",
+            || Self::read_settings(root),
+        )
+    }
+
+    fn read_settings(root: &Path) -> std::io::Result<Self> {
         let Some(text) = read_config(&root.join("tools.json"))? else {
             return Ok(Self::default());
         };
@@ -289,7 +340,7 @@ fn valid_path(path: &Path) -> bool {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let binary = ext.eq_ignore_ascii_case("exe");
     let script = ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat");
-    if !binary && !script {
+    if !binary && !script && !ext.eq_ignore_ascii_case("diagcab") {
         return false;
     }
     let text = path.to_string_lossy();
@@ -307,7 +358,9 @@ fn relative_path(path: &Path) -> bool {
 
 pub(crate) fn save(root: &Path, tool: Tool, picked: &Path) -> std::io::Result<Settings> {
     let selection_error = || {
-        invalid(if tool.is_disk_diagnostic() {
+        invalid(if tool.is_diagnostic_package() {
+            "Choose an existing DIAGCAB"
+        } else if tool.is_disk_diagnostic() {
             "Choose an existing EXE"
         } else {
             "Choose an existing EXE, BAT or CMD"
@@ -367,10 +420,70 @@ pub(crate) fn launch_with(
     start(path, directory)
 }
 
-pub(crate) fn launch(tool: Tool, path: &Path) -> Result<(), String> {
+fn launch_checked(
+    tool: Tool,
+    path: &Path,
+    handler_available: impl FnOnce() -> bool,
+    start: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
     launch_with(tool, path, |file, dir| {
-        crate::engine::shell_open_in(file, Some(dir))
+        if tool.is_diagnostic_package() && !handler_available() {
+            return Err("Windows не зарегистрировала доступный обработчик .diagcab".into());
+        }
+        start(file, dir)
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn diagcab_handler() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn AssocQueryStringW(
+            flags: u32,
+            item: u32,
+            association: *const u16,
+            verb: *const u16,
+            output: *mut u16,
+            count: *mut u32,
+        ) -> i32;
+    }
+    let association: Vec<_> = ".diagcab\0".encode_utf16().collect();
+    let verb: Vec<_> = "open\0".encode_utf16().collect();
+    let mut result = vec![0u16; 32_768];
+    let mut len = result.len() as u32;
+    // ASSOCSTR_EXECUTABLE is 2. Do not fall back to a generic file handler.
+    let hr = unsafe {
+        AssocQueryStringW(
+            0,
+            2,
+            association.as_ptr(),
+            verb.as_ptr(),
+            result.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if hr != 0 {
+        return None;
+    }
+    let end = result.iter().position(|c| *c == 0)?;
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&result[..end]));
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn diagcab_handler() -> Option<PathBuf> {
+    None
+}
+
+pub(crate) fn launch(tool: Tool, path: &Path) -> Result<(), String> {
+    launch_checked(
+        tool,
+        path,
+        || diagcab_handler().is_some(),
+        |file, dir| crate::engine::shell_open_in(file, Some(dir)),
+    )
 }
 
 #[cfg(test)]
@@ -396,7 +509,7 @@ mod tests {
         let root = kit("13");
         let settings = Settings::default();
         let mut verified = std::collections::HashSet::new();
-        assert_eq!(TOOLS.len(), 13);
+        assert_eq!(TOOLS.len(), 18);
         for tool in TOOLS {
             let target = settings.path(&root, tool);
             assert!(verified.insert(tool.id));
@@ -566,11 +679,14 @@ mod tests {
     }
 
     #[test]
-    fn all_thirteen_embedded_logos_have_color_and_are_distinct() {
+    fn all_embedded_logos_have_color_and_are_distinct() {
         let mut unique = std::collections::HashSet::new();
         for tool in TOOLS {
             assert!(unique.insert(tool.icon));
-            let image = tool.image();
+            let Some(image) = tool.image() else {
+                assert!(tool.is_diagnostic_package());
+                continue;
+            };
             assert_eq!(image.size, [ICON_EDGE, ICON_EDGE]);
             assert!(
                 image.pixels.iter().any(|p| {
@@ -614,7 +730,12 @@ mod tests {
         for tool in TOOLS {
             let target = settings.path(&root, tool);
             let image = tool.image();
-            assert!(image.pixels.iter().any(|c| c.a() > 0));
+            assert!(
+                image
+                    .as_ref()
+                    .is_some_and(|i| i.pixels.iter().any(|c| c.a() > 0))
+                    || tool.is_diagnostic_package()
+            );
             let checked = launch_with(tool, &target, |path, principal| {
                 assert_eq!(path, target);
                 assert_eq!(path.parent(), Some(principal));
@@ -622,9 +743,50 @@ mod tests {
             });
             assert!(checked.is_ok(), "{target:?}");
             println!(
-                "{} | {} | embedded icon={}x{} | mock=PASS",
-                tool.name, tool.relative, image.size[0], image.size[1]
+                "{} | {} | icon={} | mock=PASS",
+                tool.name,
+                tool.relative,
+                if image.is_some() { "48x48" } else { "vector" }
             );
         }
+        println!(
+            "Windows DIAGCAB associated: {}",
+            diagcab_handler().is_some()
+        );
+    }
+
+    #[test]
+    fn diagnostic_package_requires_handler_and_preserves_its_portable_path() {
+        let root = kit("diagcab");
+        let tool = TOOLS
+            .into_iter()
+            .find(|t| t.is_diagnostic_package())
+            .unwrap();
+        let picked = root.join("Fix Copy.diagcab");
+        place(&picked);
+        save(&root, tool, &picked).unwrap();
+        let settings = Settings::load(&root).unwrap();
+        assert!(settings.is_portable(tool));
+        assert_eq!(settings.path(&root, tool), picked);
+        assert!(!tool.accepts_path(&picked.with_extension("exe")));
+        assert!(!AIDA64.accepts_path(&picked));
+        let fail = launch_checked(
+            tool,
+            &picked,
+            || false,
+            |_, _| panic!("No association must block launch"),
+        );
+        assert!(fail.unwrap_err().contains(".diagcab"));
+        launch_checked(
+            tool,
+            &picked,
+            || true,
+            |file, dir| {
+                assert_eq!(file, picked);
+                assert_eq!(dir, root);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

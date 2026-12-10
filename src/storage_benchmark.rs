@@ -38,6 +38,7 @@ const MEM_RELEASE: Dword = 0x0000_8000;
 const PAGE_READWRITE: Dword = 0x04;
 
 pub const DEFAULT_TEST_FILE_SIZE: u64 = 512 * 1024 * 1024;
+pub(crate) const DIAGNOSTIC_REQUIRED_BYTES: u64 = DEFAULT_TEST_FILE_SIZE + 128 * 1024 * 1024;
 pub const DIAGNOSTIC_BLOCK_SIZE: usize = 1024 * 1024;
 pub const DIAGNOSTIC_QUEUE_DEPTH: u32 = 4;
 pub const DIAGNOSTIC_PASSES: u32 = 4;
@@ -275,7 +276,7 @@ where
     };
     validate_config(&config)?;
     let drive = inspect_drive(&directory)?;
-    if drive.available_bytes < profile.test_file_size.saturating_add(128 * 1024 * 1024) {
+    if drive.available_bytes < DIAGNOSTIC_REQUIRED_BYTES {
         return Err(io::Error::other(format!(
             "insufficient free space: {} bytes available, {} bytes plus 128 MiB reserve required",
             drive.available_bytes, profile.test_file_size
@@ -695,7 +696,7 @@ fn validate_config(config: &StorageBenchmarkConfig) -> io::Result<()> {
     Ok(())
 }
 
-fn inspect_drive(directory: &Path) -> io::Result<DriveInfo> {
+pub(crate) fn inspect_drive(directory: &Path) -> io::Result<DriveInfo> {
     let canonical = directory.canonicalize()?;
     let text = canonical.to_string_lossy();
     let root = if text.starts_with(r"\\") {

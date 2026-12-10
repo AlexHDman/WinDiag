@@ -15,6 +15,7 @@ struct RepairCenterState {
     history_rx: Option<Receiver<CenterRecord>>,
     previous_snapshot: String,
     log: Option<(PathBuf, String)>,
+    log_view: RepairCenterLogView,
     wim_path: String,
     wim_index: u32,
     cancel_plan: bool,
@@ -25,6 +26,12 @@ struct RepairCenterState {
     saved_history: Option<deep_checks::json::Value>,
     plan: Option<crate::repair_center::Plan>,
     confirmed: bool,
+    confirm_irreversible: bool,
+    plan_focus: Option<egui::Id>,
+    plan_origin: Option<RepairDetail>,
+    completion: Option<CenterCompletion>,
+    active_title: String,
+    settings: CenterSettings,
     caches: std::collections::BTreeSet<String>,
     started: Option<Instant>,
     mutating: bool,
@@ -34,6 +41,23 @@ struct RepairCenterState {
     history_titles: Vec<String>,
     message: String,
     volume: String,
+    volume_filter: VolumeFilter,
+    volume_serial: String,
+    volume_selection_lost: bool,
+    active_volume_serial: String,
+    tool: Option<DeepCheck>,
+    detail: Option<RepairDetail>,
+    old_quick: bool,
+    history_open: bool,
+    history_ui: RepairHistoryUi,
+    expanded_log: bool,
+    log_points: f32,
+    log_lines: Vec<String>,
+    log_tick: Option<Instant>,
+    stop_space_requested: bool,
+    #[cfg(test)]
+    trace_fixture: bool,
+    #[cfg(test)]
     filter: String,
     installer_path: String,
     installer: Option<deep_checks::json::Value>,
@@ -51,6 +75,8 @@ impl WinStateDiagApp {
             created: Instant::now(),
         });
         self.repair_center.confirmed = false;
+        self.repair_center.confirm_irreversible = false;
+        self.repair_center.plan_origin = self.repair_center.detail.take();
     }
     fn request_center_history(&mut self) {
         if self.reference.is_some() || self.repair_center.history_rx.is_some() {
@@ -82,8 +108,21 @@ impl WinStateDiagApp {
             self.request_center_history();
             return;
         }
-        if self.report_busy() || self.crypto_rx.is_some() || self.reference.is_some() {
+        if self.report_busy()
+            || self.cleanup_mutating()
+            || self.crypto_rx.is_some()
+            || self.reference.is_some()
+            || self.repair_center.space.rx.is_some()
+        {
             self.repair_center.message = "Дождись завершения другой операции".into();
+            return;
+        }
+        if let CenterOp::CheckVolume(drive) = &op
+            && (self.repair_center.volume_selection_lost
+                || self.repair_center.volume != *drive
+                || self.repair_center.volume_serial.is_empty())
+        {
+            self.repair_center.message = "Выбери доступный том для проверки".into();
             return;
         }
         if op.mutating() {
@@ -102,6 +141,17 @@ impl WinStateDiagApp {
                 self.repair_center.message = e;
                 return;
             }
+            if matches!(
+                op,
+                CenterOp::ComponentResetBase
+                    | CenterOp::PreviousWindowsCleanup
+                    | CenterOp::MsiRemove(_)
+            ) && !self.repair_center.confirm_irreversible
+            {
+                self.repair_center.message =
+                    "Отдельное подтверждение необратимости не получено".into();
+                return;
+            }
         }
         #[cfg(test)]
         if self.repair_center.test_worker.is_none() {
@@ -116,7 +166,19 @@ impl WinStateDiagApp {
             .as_ref()
             .map_or(root, |(p, _)| p.clone());
         let id = self.computer_name.clone();
-        let snapshot = self.repair_center.snapshot_for(&op);
+        let snapshot = if op == CenterOp::ComponentResetBase {
+            if !self.repair_center.settings.stabilization_backup
+                || !self.repair_center.confirm_irreversible
+            {
+                return;
+            }
+            serde_json::json!({"BackupConfirmed":self.repair_center.settings.stabilization_backup,
+                "IrreversibleConfirmed":self.repair_center.confirm_irreversible,
+                "VerifyAfter":self.repair_center.settings.stabilization_verify})
+            .to_string()
+        } else {
+            self.repair_center.snapshot_for(&op)
+        };
         let dir = root.join(crate::repair::operation_id());
         self.repair_center.active_directory = (!matches!(
             op,
@@ -124,6 +186,13 @@ impl WinStateDiagApp {
         ))
         .then(|| dir.clone());
         self.repair_center.active_op = Some(op.clone());
+        self.repair_center.log_tick = None;
+        self.repair_center.log_lines.clear();
+        self.repair_center.active_volume_serial = if matches!(op, CenterOp::CheckVolume(_)) {
+            self.repair_center.volume_serial.clone()
+        } else {
+            String::new()
+        };
         if op == CenterOp::CheckSystem(DeepCheck::Dism) {
             self.repair_center.last_dism_was_check = true;
         }
@@ -157,7 +226,26 @@ impl WinStateDiagApp {
         } else {
             crate::repair_center::plan_target(&op)
         };
-        self.repair_center.message.clear();
+        let is_confirmation_context =
+            !matches!(op, CenterOp::VolumeInventory | CenterOp::Compare(..));
+        if is_confirmation_context {
+            self.repair_center.completion = None;
+        }
+        self.repair_center.active_title = if let CenterOp::CheckVolume(drive)
+        | CenterOp::RepairVolume(drive)
+        | CenterOp::ScheduleVolume(drive) = &op
+        {
+            self.repair_center
+                .volume_title(drive, &self.repair_center.volume_serial)
+        } else if self.repair_center.target == op.label() || self.repair_center.target.is_empty() {
+            center_label(&op, self.language == Language::Ru).into()
+        } else {
+            format!(
+                "{} · {}",
+                center_label(&op, self.language == Language::Ru),
+                self.repair_center.target
+            )
+        };
         self.repair_center.message = if op.mutating() {
             "Выполняется обслуживание; безопасная отмена текущего этапа не поддерживается."
         } else {
@@ -259,7 +347,21 @@ impl WinStateDiagApp {
             .join(" · ");
             if status == "VOLUMES_READY" {
                 self.repair_center.volume_inventory = Some(v);
+                let volumes = self.repair_center.volumes();
+                self.repair_center.reconcile_volumes(&volumes);
                 return;
+            }
+            if operation == Some(CenterOp::PreviousAnalysis)
+                && std::mem::take(&mut self.repair_center.old_quick)
+            {
+                if v.get("Previous")
+                    .is_some_and(|old| matches!(field(old, "Status"), "OBSERVED" | "PARTIAL"))
+                {
+                    self.stage_center_plan(CenterOp::PreviousWindowsCleanup);
+                } else {
+                    self.repair_center
+                        .open_detail(RepairDetail::PreviousWindows);
+                }
             }
             if status == "COMPARISON" {
                 self.repair_center.focus_history = true;
@@ -272,13 +374,7 @@ impl WinStateDiagApp {
             if status == "AWAITING_WINDOWS_CLEANUP" {
                 self.repair_center.previous_snapshot =
                     crate::repair_center::previous_window_snapshot(&v).unwrap_or_default();
-                if !cfg!(test)
-                    && let Err(e) =
-                        crate::engine::shell_open_in(Path::new("ms-settings:storagesense"), None)
-                {
-                    self.repair_center.message =
-                        format!("Не удалось открыть параметры хранилища: {e}");
-                }
+                // Retain the legacy receipt for explicit verification from C4.
             } else if operation == Some(CenterOp::VerifyPreviousWindows)
                 && status == "CLEANUP_VERIFIED"
             {
@@ -317,6 +413,10 @@ impl WinStateDiagApp {
             return;
         }
         if let Some(op) = operation {
+            if !matches!(op, CenterOp::Compare(..)) {
+                self.repair_center.completion =
+                    Some(self.repair_center.completion_from_center(&op, &r, ru));
+            }
             self.repair_center.card_results.push((op, r.clone()));
         }
         push_journal(
@@ -339,6 +439,38 @@ impl WinStateDiagApp {
         self.repair_center.history.push(r);
     }
 
+    fn smart_clean_window(&mut self, ctx: &egui::Context) {
+        if !self.smart_clean.smart_open() {
+            return;
+        }
+        let root = self.language_pref_dir.clone();
+        if self.reference.is_none() && !cfg!(test) {
+            self.smart_clean
+                .launch(root.clone(), self.reports_root.clone(), ctx);
+        }
+        let blocked = self.report_busy()
+            || self.is_running()
+            || self.repair_busy()
+            || self.maintenance.mutating()
+            || self.repair_center.rx.is_some()
+            || self.repair_center.space.rx.is_some()
+            || self.repair_center.plan.is_some()
+            || self.dump_manager.busy();
+        if self
+            .smart_clean
+            .smart_view(ctx, &root, self.language == Language::Ru, blocked)
+        {
+            self.repair_center.open_detail(RepairDetail::Thumbnails);
+            if self.repair_center.analyzed.is_none() {
+                self.start_repair_center(CenterOp::Analyze);
+            }
+        }
+        if self.smart_clean.take_operation_started() {
+            self.begin_operation(false);
+            self.claim_package("smart_clean");
+        }
+    }
+
     fn repair_center_page(&mut self, ctx: &egui::Context) {
         let is_ru = self.language == Language::Ru;
         let l = |s| crate::locale::literal(is_ru, s);
@@ -346,328 +478,38 @@ impl WinStateDiagApp {
         if self.page != Page::Repair {
             return;
         }
-        use crate::repair_center::{field, rows};
-        let busy = self.report_busy();
+        let busy =
+            self.report_busy() || self.crypto_rx.is_some() || self.repair_center.space.rx.is_some();
         let mut a = CenterActions::default();
         let old_selection = (
             self.repair_center.volume.clone(),
+            self.repair_center.volume_serial.clone(),
             self.repair_center.product.clone(),
         );
-        let screen = ctx.content_rect();
-        let width = (screen.width().min(CANVAS_W) - 36.).max(300.);
-        let canvas_top = screen.top() + ((screen.height() - CANVAS_H) * 0.5).max(0.);
-        let top = canvas_top + 120.;
-        let bottom = (canvas_top + CANVAS_H - 40.).min(screen.bottom() - 10.);
-        egui::Window::new(l("Ремонт"))
-            .id(egui::Id::new("repair_page"))
-            .fixed_pos(egui::pos2((screen.center().x - width / 2.).max(8.), top))
-            .fixed_size(egui::vec2(width, (bottom - top).max(185.)))
-            .frame(
-                egui::Frame::new()
-                    .fill(c::BG_ROOT)
-                    .inner_margin(egui::Margin::symmetric(2, 6)),
-            )
-            .movable(false)
-            .resizable(false)
-            .collapsible(false)
-            .title_bar(false)
-            .show(ctx, |ui| {
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Small, egui::FontId::proportional(14.));
-                ui.style_mut().spacing.item_spacing = egui::vec2(8., 8.);
-                ui::paint::panel_action_style(ui.style_mut(), ui::paint::ButtonKind::Secondary);
-                egui::ScrollArea::vertical()
-                    .id_salt("repair-page-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui::paint::panel_primary(
-                                ui,
-                                l("Анализировать систему и программы"),
-                                !busy,
-                            )
-                            .clicked()
-                            {
-                                a.run = Some(CenterOp::Analyze);
-                            }
-                        });
-                        self.draw_c1(ui, &mut a, is_ru, busy);
-                        let active = self
-                            .repair_center
-                            .plan
-                            .as_ref()
-                            .map(|p| p.operation.clone())
-                            .or_else(|| self.repair_center.active_op.clone());
-                        let slot = match active {
-                            Some(
-                                CenterOp::CheckSystem(_)
-                                | CenterOp::VolumeInventory
-                                | CenterOp::CheckVolume(_)
-                                | CenterOp::RepairVolume(_)
-                                | CenterOp::ScheduleVolume(_),
-                            ) => 1,
-                            Some(
-                                CenterOp::UpdateCheck
-                                | CenterOp::UpdateSearch
-                                | CenterOp::UpdateCache,
-                            ) => 2,
-                            Some(_) => 4,
-                            None if self.repair_busy() => 1,
-                            None => 4,
-                        };
-                        if slot == 1 {
-                            self.draw_c6(ui, &mut a, is_ru, busy);
-                        }
-                        self.draw_c2(ui, &mut a, is_ru, busy);
-                        if slot == 2 {
-                            self.draw_c6(ui, &mut a, is_ru, busy);
-                        }
-                        if width >= 1000. {
-                            ui.columns(2, |columns| {
-                                self.draw_c4(&mut columns[0], &mut a, is_ru, busy);
-                                self.draw_c5(&mut columns[1], &mut a, is_ru, busy);
-                            });
-                        } else {
-                            self.draw_c4(ui, &mut a, is_ru, busy);
-                            self.draw_c5(ui, &mut a, is_ru, busy);
-                        }
-                        if slot == 4 {
-                            self.draw_c6(ui, &mut a, is_ru, busy);
-                        }
-                        let history_response = repair_card(
-                            ui,
-                            "C7",
-                            l("История и результаты"),
-                            |ui| {
-                                let saved = self.repair_center.saved_history.as_ref();
-                                let empty = self.repair_center.history.is_empty()
-                                    && self.repair_ui.reports.is_empty()
-                                    && saved.is_none_or(|v| rows(v, "Entries").is_empty());
-                                ui.horizontal_wrapped(|ui| {
-                                    if empty {
-                                        ui.label(l("Сохранённых операций ещё нет"));
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            self.reference.is_none()
-                                                && self.repair_center.history_rx.is_none(),
-                                            egui::Button::new(l("Прочитать историю")),
-                                        )
-                                        .clicked()
-                                    {
-                                        a.run = Some(CenterOp::History);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !busy
-                                                && report_package::lock(&self.package)
-                                                    .final_zip()
-                                                    .is_some(),
-                                            egui::Button::new(l("Сравнить с предыдущим ZIP")),
-                                        )
-                                        .clicked()
-                                    {
-                                        a.compare = true;
-                                    }
-                                });
-                                if let Some(v) = self
-                                    .repair_center
-                                    .history
-                                    .iter()
-                                    .rev()
-                                    .filter_map(|r| crate::repair_center::parse(&r.raw))
-                                    .find(|v| field(v, "Status") == "COMPARISON")
-                                {
-                                    ui.label(crate::locale::structured(
-                                        is_ru,
-                                        &comparison_view(field(&v, "Detail")),
-                                    ));
-                                }
-                                if empty {
-                                    return;
-                                }
-                                let mut log = None;
-                                let history_text = |ru, a, b| repair_extra_text(ru, a, b);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("repair-history-readable")
-                                    .max_height(220.)
-                                    .show(ui, |ui| {
-                                        for report in self.repair_ui.reports.iter().rev() {
-                                            let title = format!(
-                                                "{} · {} · {} · {}",
-                                                report.completed_at,
-                                                report.plan.check.key(),
-                                                report.plan.drive,
-                                                center_status(&report.status, is_ru)
-                                            );
-                                            ui.collapsing(title, |ui| {
-                                                ui.label(crate::locale::text(
-                                                    is_ru,
-                                                    &report.message,
-                                                ));
-                                                if report.reboot {
-                                                    ui.label(history_text(
-                                                        is_ru,
-                                                        "Ожидается перезагрузка",
-                                                        "Waiting for restart",
-                                                    ));
-                                                }
-                                                if ui
-                                                    .button(history_text(is_ru, "Журнал", "Log"))
-                                                    .clicked()
-                                                {
-                                                    let id = report.operation_id();
-                                                    if let Some(dir) = self
-                                                        .repair_ui
-                                                        .directory
-                                                        .as_ref()
-                                                        .and_then(|p| p.parent())
-                                                        .map(|p| p.join(id))
-                                                    {
-                                                        log = Some((dir, report.text()));
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        for (i, r) in
-                                            self.repair_center.history.iter().enumerate().rev()
-                                        {
-                                            if saved.is_some_and(|v| {
-                                                rows(v, "Entries").iter().any(|v| {
-                                                    field(v, "directory")
-                                                        == r.directory.to_string_lossy()
-                                                        && !field(v, "boot_detail").is_empty()
-                                                })
-                                            }) {
-                                                continue;
-                                            }
-                                            let title = self
-                                                .repair_center
-                                                .history_titles
-                                                .get(i)
-                                                .cloned()
-                                                .unwrap_or_else(|| record_outcome(r));
-                                            ui.collapsing(
-                                                crate::locale::structured(is_ru, &title),
-                                                |ui| {
-                                                    if let Some(detail) =
-                                                        space_history_detail(&r.raw, is_ru)
-                                                    {
-                                                        ui.label(detail);
-                                                    }
-                                                    if ui
-                                                        .button(history_text(
-                                                            is_ru,
-                                                            "Журнал",
-                                                            "Log",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        log = Some((
-                                                            r.directory.clone(),
-                                                            r.raw.clone(),
-                                                        ));
-                                                    }
-                                                },
-                                            );
-                                        }
-                                        if let Some(v) = saved {
-                                            for r in rows(v, "Entries") {
-                                                let Some(m) = r.get("metadata") else { continue };
-                                                let raw = field(r, "detail");
-                                                let boot = field(r, "boot_detail");
-                                                let detail =
-                                                    if boot.is_empty() { raw } else { boot };
-                                                let dir = field(r, "directory");
-                                                if boot.is_empty()
-                                                    && (self
-                                                        .repair_center
-                                                        .history
-                                                        .iter()
-                                                        .any(|h| h.directory == Path::new(dir))
-                                                        || self.repair_ui.reports.iter().any(
-                                                            |rr| {
-                                                                Path::new(dir)
-                                                                    .file_name()
-                                                                    .is_some_and(|n| {
-                                                                        n == rr.operation_id()
-                                                                    })
-                                                            },
-                                                        ))
-                                                {
-                                                    continue;
-                                                }
-                                                ui.collapsing(
-                                                    crate::locale::structured(
-                                                        is_ru,
-                                                        &history_entry_title(m, detail),
-                                                    ),
-                                                    |ui| {
-                                                        if let Some(d) =
-                                                            space_history_detail(raw, is_ru)
-                                                        {
-                                                            ui.label(d);
-                                                        }
-                                                        if let Some(v) =
-                                                            crate::repair_center::parse(detail)
-                                                        {
-                                                            let note = field(&v, "Detail");
-                                                            if !note.is_empty() {
-                                                                ui.label(note);
-                                                            }
-                                                        }
-                                                        if ui
-                                                            .button(history_text(
-                                                                is_ru,
-                                                                "Журнал",
-                                                                "Log",
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            log = Some((
-                                                                PathBuf::from(dir),
-                                                                if boot.is_empty() {
-                                                                    raw.into()
-                                                                } else {
-                                                                    format!("{raw}\n\n{boot}")
-                                                                },
-                                                            ));
-                                                        }
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-                                if log.is_some() {
-                                    self.repair_center.log = log;
-                                }
-                            },
-                        );
-                        if self.repair_center.focus_history {
-                            history_response.scroll_to_me(Some(egui::Align::BOTTOM));
-                            self.repair_center.focus_history = false;
-                        }
-                        a.tool = draw_c8(ui, &mut self.repair_center.tools, is_ru);
-                    });
-            });
+        self.draw_measured_repair(ctx, &mut a, is_ru, busy);
+        if self.repair_center.focus_history {
+            self.repair_center.history_open = true;
+            self.repair_center.focus_history = false;
+        }
+        self.repair_history_window(ctx, &mut a, is_ru, busy);
+        self.repair_detail_window(ctx, &mut a, is_ru, busy);
+        if a.open_smart_clean {
+            self.smart_clean.open_smart();
+        }
         if a.open_space {
+            self.repair_center.stop_space_requested = false;
             self.repair_center.space.show();
         }
-        if let Some(action) = a.tool {
+        if let Some(action) = a.tool.take() {
             self.act_c8(action, is_ru);
         }
         self.space_analysis_window(ctx, is_ru);
         self.center_log_window(ctx, is_ru);
+        self.confirm_center_operation(ctx, &mut a, is_ru, busy);
         if old_selection
             != (
                 self.repair_center.volume.clone(),
+                self.repair_center.volume_serial.clone(),
                 self.repair_center.product.clone(),
             )
         {
@@ -687,18 +529,23 @@ impl WinStateDiagApp {
                 );
             }
             self.repair_center.confirmed = false;
+            self.repair_center.confirm_irreversible = false;
+            self.repair_center.detail = self.repair_center.plan_origin.take();
         }
         if let Some(path) = a.shell
             && let Err(e) = crate::engine::shell_open_in(&path, None)
         {
             self.repair_center.message = e;
         }
-        if a.compare
-            && let Some(current) = report_package::lock(&self.package).final_zip()
-        {
+        if a.compare {
             match crate::win_dialog::open_zip(&self.reports_root) {
                 crate::win_dialog::SavePick::Path(old) => {
-                    a.run = Some(CenterOp::Compare(current, old))
+                    let current = self.package.try_lock().ok().and_then(|p| p.final_zip());
+                    if let Some(current) = current {
+                        a.run = Some(CenterOp::Compare(current, old));
+                    } else {
+                        self.prepare_session_zip(SessionZipAction::Compare(old));
+                    }
                 }
                 crate::win_dialog::SavePick::Cancelled => {}
                 crate::win_dialog::SavePick::Unavailable => {
@@ -738,6 +585,612 @@ impl WinStateDiagApp {
         if !cfg!(test) && self.reference.is_none() && !self.repair_center.history_requested {
             self.request_center_history();
         }
+    }
+    fn confirm_center_operation(
+        &mut self,
+        ctx: &egui::Context,
+        a: &mut CenterActions,
+        ru: bool,
+        busy: bool,
+    ) {
+        use ui::satin::{self, Icon};
+        let tr = |a, b| repair_extra_text(ru, a, b);
+        let Some(plan) = self.repair_center.plan.as_ref() else {
+            if let Some(id) = self.repair_center.plan_focus.take() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            return;
+        };
+        let op = plan.operation.clone();
+        let irreversible = matches!(
+            op,
+            CenterOp::ComponentResetBase
+                | CenterOp::PreviousWindowsCleanup
+                | CenterOp::MsiRemove(_)
+        );
+        if self.repair_center.plan_focus.is_none() {
+            self.repair_center.plan_focus = ctx.memory(|m| m.focused());
+        }
+        let title = center_label(&op, ru);
+        let dialog = egui::Modal::new(egui::Id::new("repair-confirm-operation"))
+            .backdrop_color(egui::Color32::from_black_alpha(153))
+            .frame(repair_modal_frame(ctx))
+            .show(ctx, |ui| {
+                repair_surface(ui);
+                ui.set_width((ctx.content_rect().width() - 90.).clamp(280., 590.));
+                repair_window_heading(ui, title, Icon::Shield);
+                let destination = crate::repair_center::plan_target(&op);
+                if !destination.is_empty() {
+                    ui.label(egui::RichText::new(destination).size(16.).strong());
+                }
+                ui.label(center_consequences(&op, ru));
+                ui.collapsing(
+                    tr("Что будет выполнено", "What will run"),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(op.command_preview())
+                                .monospace()
+                                .size(14.),
+                        );
+                    },
+                );
+                ui.add_space(5.);
+                if irreversible {
+                    let label = tr(
+                        "Понимаю, что действие необратимо",
+                        "I understand this action is irreversible",
+                    );
+                    repair_toggle(
+                        ui,
+                        "irreversible",
+                        label,
+                        &mut self.repair_center.confirm_irreversible,
+                        true,
+                    );
+                }
+                let label = tr("Разрешаю выбранный план", "Authorize selected plan");
+                let toggle = repair_toggle(
+                    ui,
+                    "authorize",
+                    label,
+                    &mut self.repair_center.confirmed,
+                    true,
+                );
+                rl::record(
+                    ui,
+                    "c6.confirm",
+                    toggle.rect,
+                    Some("repair.confirm_plan"),
+                    Some(label),
+                    Some(true),
+                    Some(self.repair_center.confirmed),
+                );
+                ui.add_space(9.);
+                ui.horizontal_wrapped(|ui| {
+                    let label = tr("Отмена", "Cancel");
+                    if repair_button(ui, label, Some(Icon::Clear), satin::TOOL, true).clicked() {
+                        self.repair_center.cancel_plan = true;
+                    }
+                    let label = tr("Выполнить", "Run");
+                    let enabled = !busy
+                        && self.repair_center.confirmed
+                        && (!irreversible || self.repair_center.confirm_irreversible);
+                    let response =
+                        repair_button(ui, label, Some(Icon::Play), satin::GREEN, enabled);
+                    rl::record(
+                        ui,
+                        "c6.execute",
+                        response.rect,
+                        Some("repair.start_plan"),
+                        Some(label),
+                        Some(enabled),
+                        None,
+                    );
+                    if response.clicked() && enabled {
+                        a.run = Some(op.clone());
+                    }
+                });
+            });
+        if dialog.should_close() {
+            self.repair_center.cancel_plan = true;
+        }
+    }
+
+    fn repair_detail_window(
+        &mut self,
+        ctx: &egui::Context,
+        a: &mut CenterActions,
+        ru: bool,
+        busy: bool,
+    ) {
+        let Some(detail) = self.repair_center.detail else {
+            return;
+        };
+        let tr = |x, y| repair_extra_text(ru, x, y);
+        use ui::satin::Icon;
+        let (title, key, icon, size) = match detail {
+            RepairDetail::Windows(DeepCheck::Dism) => (
+                tr(
+                    "DISM — диагностика и восстановление Windows",
+                    "DISM — diagnose and repair Windows",
+                ),
+                "repair_windows_details",
+                Icon::Windows,
+                [900., 700.],
+            ),
+            RepairDetail::Windows(DeepCheck::Sfc) => (
+                tr(
+                    "SFC — системные файлы Windows",
+                    "SFC — Windows system files",
+                ),
+                "repair_sfc_details",
+                Icon::Report,
+                [900., 700.],
+            ),
+            RepairDetail::Windows(DeepCheck::Chkdsk) => (
+                tr(
+                    "CHKDSK — проверка и восстановление диска",
+                    "CHKDSK — check and repair a disk",
+                ),
+                "repair_chkdsk_details",
+                Icon::Drive,
+                [900., 700.],
+            ),
+            RepairDetail::Update => (
+                "Windows Update",
+                "repair_update_details",
+                Icon::Refresh,
+                [830., 660.],
+            ),
+            RepairDetail::Stabilization => (
+                tr("Стабилизация Windows", "Windows stabilization"),
+                "repair_stabilization",
+                Icon::Shield,
+                [900., 730.],
+            ),
+            RepairDetail::Thumbnails => (
+                tr("Эскизы Windows", "Windows thumbnails"),
+                "repair_thumbnails",
+                Icon::Broom,
+                [900., 700.],
+            ),
+            RepairDetail::ComponentStore => (
+                "WinSxS",
+                "repair_component_store",
+                Icon::Layers,
+                [860., 670.],
+            ),
+            RepairDetail::PreviousWindows => (
+                "Windows.old",
+                "repair_previous_windows",
+                Icon::Folder,
+                [840., 650.],
+            ),
+        };
+        let mut open = true;
+        repair_dialog(ctx, key, title, icon, size, &mut open, |ui| {
+            if matches!(
+                detail,
+                RepairDetail::Thumbnails | RepairDetail::Windows(DeepCheck::Dism | DeepCheck::Sfc)
+            ) {
+                match detail {
+                    RepairDetail::Thumbnails => self.draw_c4(ui, a, ru, busy, detail),
+                    RepairDetail::Windows(check) => {
+                        self.draw_windows_options(ui, a, ru, busy, check)
+                    }
+                    _ => {}
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match detail {
+                        RepairDetail::Windows(DeepCheck::Chkdsk) => {
+                            self.draw_c1_disk_details(ui, a, ru, busy)
+                        }
+                        RepairDetail::Windows(_) => {}
+                        RepairDetail::Update => self.draw_c2(ui, a, ru, busy),
+                        RepairDetail::Stabilization => self.draw_stabilization(ui, a, ru, busy),
+                        _ => self.draw_c4(ui, a, ru, busy, detail),
+                    });
+            }
+        });
+        if !open {
+            self.repair_center.detail = None;
+        }
+    }
+
+    fn repair_history_window(
+        &mut self,
+        ctx: &egui::Context,
+        a: &mut CenterActions,
+        ru: bool,
+        busy: bool,
+    ) {
+        use crate::repair_center::{field, parse, rows};
+        use ui::satin::{self, Icon};
+        if !self.repair_center.history_open {
+            return;
+        }
+        let tr = |r, e| repair_extra_text(ru, r, e);
+        let saved = self
+            .repair_center
+            .saved_history
+            .as_ref()
+            .map_or(&[][..], |value| rows(value, "Entries"));
+        let signature = (
+            self.repair_center.history.len(),
+            self.repair_ui.reports.len(),
+            saved.as_ptr() as usize,
+        );
+        if self.repair_center.history_ui.signature != Some(signature) {
+            let records = collect_repair_history(self, saved);
+            let state = &mut self.repair_center.history_ui;
+            state.signature = Some(signature);
+            state
+                .selected
+                .retain(|key| records.iter().any(|record| &record.key == key));
+            state.rows = records;
+        }
+        let mut open = true;
+        let state = &mut self.repair_center.history_ui;
+        repair_dialog(
+            ctx,
+            "repair-history-window",
+            tr("История ремонта", "Repair history"),
+            Icon::Report,
+            [1120., 790.],
+            &mut open,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for group in RepairHistoryFilter::ALL {
+                        let tone = if group == state.filter {
+                            satin::VIOLET
+                        } else {
+                            satin::TOOL
+                        };
+                        if repair_button(ui, group.label(ru), None, tone, true).clicked() {
+                            state.filter = group;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .desired_width(210.)
+                            .hint_text(tr("Поиск в истории…", "Search repair history…")),
+                    );
+                    ui.label(tr("Период с", "Date from"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.from)
+                            .desired_width(102.)
+                            .hint_text("YYYY-MM-DD"),
+                    );
+                    ui.label(tr("по", "to"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.to)
+                            .desired_width(102.)
+                            .hint_text("YYYY-MM-DD"),
+                    );
+                    let sort = if state.oldest_first {
+                        tr("Сначала старые", "Oldest first")
+                    } else {
+                        tr("Сначала новые", "Newest first")
+                    };
+                    if repair_button(ui, sort, Some(Icon::Down), satin::TOOL, true).clicked() {
+                        state.oldest_first = !state.oldest_first;
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Обновить", "Refresh"),
+                        Some(Icon::Refresh),
+                        satin::CONTROL,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        a.run = Some(CenterOp::History);
+                    }
+                    let compare_zip = !busy
+                        && self.package.try_lock().is_ok_and(|package| {
+                            package.final_zip().is_some() || package.has_unpacked_report()
+                        });
+                    if repair_button(
+                        ui,
+                        tr("Сравнить с ZIP…", "Compare with ZIP…"),
+                        Some(Icon::Folder),
+                        satin::BRONZE,
+                        compare_zip,
+                    )
+                    .clicked()
+                    {
+                        a.compare = true;
+                    }
+                });
+                let from = state.from.trim();
+                let to = state.to.trim();
+                let valid = repair_history_date(from)
+                    && repair_history_date(to)
+                    && (from.is_empty() || to.is_empty() || from <= to);
+                if !valid {
+                    ui.colored_label(
+                        satin::GOLD,
+                        tr("Проверь даты периода.", "Check the date range."),
+                    );
+                }
+                let query = state.query.trim().to_lowercase();
+                let mut visible = state
+                    .rows
+                    .iter()
+                    .filter(|row| valid && row.matches(state.filter, &query, from, to))
+                    .collect::<Vec<_>>();
+                visible.sort_by(|x, y| {
+                    if state.oldest_first {
+                        x.date.cmp(&y.date)
+                    } else {
+                        y.date.cmp(&x.date)
+                    }
+                });
+                let table = |w: f32| {
+                    let date = (w * 0.23).clamp(95., 158.);
+                    let status = (w * 0.26).clamp(80., 204.);
+                    [date, (w - date - status).max(45.), status]
+                };
+                ui.horizontal(|ui| {
+                    for (name, width) in [
+                        tr("Дата и время", "Date and time"),
+                        tr("Операция и объект", "Operation and target"),
+                        tr("Результат", "Outcome"),
+                    ]
+                    .into_iter()
+                    .zip(table(ui.available_width() - 16.))
+                    {
+                        ui.add_sized(
+                            [width - 8., 25.],
+                            egui::Label::new(egui::RichText::new(name).strong().color(satin::CYAN))
+                                .truncate(),
+                        );
+                    }
+                });
+                if visible.is_empty() {
+                    ui.label(tr(
+                        "Записей по текущему фильтру нет.",
+                        "No history entries match the current filter.",
+                    ));
+                }
+                let has_detail = state.details || state.comparison.is_some();
+                let height =
+                    (ui.available_height() - if has_detail { 230. } else { 110. }).clamp(87., 455.);
+                egui::ScrollArea::vertical()
+                    .id_salt("repair-history-table")
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .show_rows(ui, 33., visible.len(), |ui, range| {
+                        for row in &visible[range] {
+                            let selected = state.selected.contains(&row.key);
+                            let label = format!(
+                                "{} · {}",
+                                crate::locale::structured(ru, &row.operation),
+                                row.target
+                            );
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 32.),
+                                egui::Sense::click(),
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
+                                    &label,
+                                )
+                            });
+                            satin::surface(
+                                ui.painter(),
+                                rect,
+                                7,
+                                if selected {
+                                    satin::CONTROL
+                                } else {
+                                    satin::CARD
+                                },
+                            );
+                            let status = center_status(&row.status, ru);
+                            let mut left = rect.left();
+                            for (text, width) in [row.date.as_str(), &label, status]
+                                .into_iter()
+                                .zip(table(rect.width()))
+                            {
+                                let cell = egui::Rect::from_min_size(
+                                    egui::pos2(left + 4., rect.top()),
+                                    egui::vec2((width - 8.).max(2.), rect.height()),
+                                );
+                                satin::label(
+                                    ui.painter(),
+                                    text,
+                                    cell,
+                                    14.,
+                                    Weight::Regular,
+                                    satin::TEXT,
+                                    egui::Align::Min,
+                                );
+                                left += width;
+                            }
+                            ui::paint::action_focus(ui.painter(), rect, &response, 7);
+                            if response
+                                .on_hover_text(format!("{label}\n{status}"))
+                                .clicked()
+                            {
+                                if let Some(index) =
+                                    state.selected.iter().position(|key| key == &row.key)
+                                {
+                                    state.selected.remove(index);
+                                } else {
+                                    if state.selected.len() == 2 {
+                                        state.selected.remove(0);
+                                    }
+                                    state.selected.push(row.key.clone());
+                                }
+                                state.comparison = None;
+                            }
+                        }
+                    });
+                let selected = state
+                    .selected
+                    .iter()
+                    .filter_map(|key| state.rows.iter().find(|row| &row.key == key))
+                    .collect::<Vec<_>>();
+                let current = selected.last().copied();
+                let same = matches!(selected.as_slice(), [one, two] if one.comparable(two));
+                ui.horizontal_wrapped(|ui| {
+                    if repair_button(
+                        ui,
+                        tr("Открыть", "Open"),
+                        Some(Icon::Info),
+                        satin::VIOLET,
+                        current.is_some(),
+                    )
+                    .clicked()
+                    {
+                        state.details = !state.details;
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Копировать", "Copy"),
+                        Some(Icon::Copy),
+                        satin::TOOL,
+                        current.is_some(),
+                    )
+                    .clicked()
+                        && let Some(row) = current
+                    {
+                        ctx.copy_text(row.text(ru));
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Сохранить", "Save"),
+                        Some(Icon::Save),
+                        satin::TOOL,
+                        current.is_some(),
+                    )
+                    .clicked()
+                        && let Some(row) = current
+                    {
+                        save_history_text(
+                            &self.reports_root,
+                            "Repair-result.txt",
+                            &row.text(ru),
+                            false,
+                            &mut state.notice,
+                            ru,
+                        );
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Экспорт MD", "Export MD"),
+                        Some(Icon::Save),
+                        satin::BLUE,
+                        !visible.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        let text = visible
+                            .iter()
+                            .map(|row| {
+                                format!("## {} · {}\n\n{}", row.date, row.operation, row.text(ru))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        save_history_text(
+                            &self.reports_root,
+                            "Repair-history.md",
+                            &text,
+                            true,
+                            &mut state.notice,
+                            ru,
+                        );
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Сравнить", "Compare"),
+                        Some(Icon::Layers),
+                        satin::CONTROL,
+                        same,
+                    )
+                    .clicked()
+                        && let [one, two] = selected.as_slice()
+                    {
+                        state.comparison = Some(format!(
+                            "{}\n\n{}\n\n{}",
+                            tr(
+                                "Сравнение сопоставимых результатов",
+                                "Comparable repair results"
+                            ),
+                            one.text(ru),
+                            two.text(ru)
+                        ));
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Журнал", "Log"),
+                        Some(Icon::Terminal),
+                        satin::TOOL,
+                        current.is_some(),
+                    )
+                    .clicked()
+                        && let Some(row) = current
+                    {
+                        self.repair_center.log = Some((row.directory.clone(), row.receipt.clone()));
+                    }
+                    if repair_button(
+                        ui,
+                        tr("Открыть папку", "Open folder"),
+                        Some(Icon::Folder),
+                        satin::BRONZE,
+                        current.is_some_and(|row| row.directory.is_dir()),
+                    )
+                    .clicked()
+                        && let Some(row) = current
+                        && let Err(error) = crate::engine::shell_open_in(&row.directory, None)
+                    {
+                        state.notice = error;
+                    }
+                });
+                if let Some(text) = &state.comparison {
+                    egui::ScrollArea::vertical()
+                        .id_salt("repair-history-comparison")
+                        .max_height(130.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(text).selectable(true).wrap());
+                        });
+                } else if state.details
+                    && let Some(row) = current
+                {
+                    egui::ScrollArea::vertical()
+                        .id_salt("repair-history-details")
+                        .max_height(130.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(row.text(ru)).selectable(true).wrap());
+                        });
+                }
+                if let Some(comparison) = self
+                    .repair_center
+                    .history
+                    .iter()
+                    .rev()
+                    .filter_map(|row| parse(&row.raw))
+                    .find(|value| field(value, "Status") == "COMPARISON")
+                {
+                    ui.label(crate::locale::structured(
+                        ru,
+                        &comparison_view(field(&comparison, "Detail")),
+                    ));
+                }
+                if !state.notice.is_empty() {
+                    ui.label(&state.notice);
+                }
+            },
+        );
+        self.repair_center.history_open = open;
     }
 }
 
@@ -782,6 +1235,10 @@ mod repair_center_flow_tests {
         app.start_repair_center(op.clone());
         assert!(app.repair_center.message.contains("подтверждён"));
         app.repair_center.confirmed = true;
+        app.start_repair_center(op.clone());
+        assert!(app.repair_center.message.contains("необратимости"));
+        assert!(app.repair_center.rx.is_none());
+        app.repair_center.confirm_irreversible = true;
         app.start_repair_center(op);
         assert!(app.repair_center.message.contains("disabled in unit tests"));
         assert!(app.repair_center.rx.is_none());
@@ -793,13 +1250,451 @@ mod repair_center_flow_tests {
         assert_eq!(before, app.collector_requests.len());
     }
     #[test]
-    fn three_header_tabs_are_bounded_and_nonoverlapping() {
+    fn four_header_tabs_are_bounded_and_nonoverlapping() {
         for lang in [&i18n::RU, &i18n::EN] {
             let tabs = crate::ui::pages::page_tab_rects(egui::Pos2::ZERO, lang);
-            assert_eq!(tabs.len(), 3);
-            assert!(tabs[0].left() > 530.0);
-            assert!(tabs[2].right() < 1033.0);
-            assert!(tabs.windows(2).all(|p| p[0].right() < p[1].left()));
+            assert_eq!(tabs.len(), 4);
+            let width = crate::ui::tokens::CANVAS_W;
+            assert!((tabs[0].left() - 14.).abs() < 0.1);
+            assert!((width - tabs[3].right() - 14.).abs() < 0.1);
+            assert!(
+                tabs.iter()
+                    .all(|tab| (tab.width() - tabs[0].width()).abs() < 0.1
+                        && tab.top() == tabs[0].top()
+                        && tab.height() == tabs[0].height())
+            );
+            assert!(
+                tabs.windows(2)
+                    .all(|p| (p[1].left() - p[0].right() - 10.).abs() < 0.1)
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RepairHistoryFilter {
+    #[default]
+    All,
+    Dism,
+    Sfc,
+    Chkdsk,
+    Update,
+    Cleanup,
+    Programs,
+    Stabilization,
+}
+
+impl RepairHistoryFilter {
+    const ALL: [Self; 8] = [
+        Self::All,
+        Self::Dism,
+        Self::Sfc,
+        Self::Chkdsk,
+        Self::Update,
+        Self::Cleanup,
+        Self::Programs,
+        Self::Stabilization,
+    ];
+
+    fn label(self, ru: bool) -> &'static str {
+        let tr = |a, b| repair_extra_text(ru, a, b);
+        match self {
+            Self::All => tr("Все", "All"),
+            Self::Dism => "DISM",
+            Self::Sfc => "SFC",
+            Self::Chkdsk => "CHKDSK",
+            Self::Update => "Windows Update",
+            Self::Cleanup => tr("Очистка", "Cleanup"),
+            Self::Programs => tr("Программы", "Programs"),
+            Self::Stabilization => tr("Стабилизация", "Stabilization"),
+        }
+    }
+
+    fn for_operation(kind: &str, description: &str) -> Self {
+        let input = format!("{kind} {description}").to_lowercase();
+        let names: [(Self, &[&str]); 7] = [
+            (Self::Stabilization, &["stabili", "стабилиз", "resetbase"]),
+            (
+                Self::Chkdsk,
+                &["chkdsk", "checkvolume", "repairvolume", "schedulevolume"],
+            ),
+            (Self::Sfc, &["sfc"]),
+            (Self::Dism, &["dism"]),
+            (Self::Update, &["update"]),
+            (
+                Self::Programs,
+                &["msi", "program", "installer", "product", "программ"],
+            ),
+            (
+                Self::Cleanup,
+                &[
+                    "cleanup",
+                    "очистк",
+                    "windows.old",
+                    "space",
+                    "component",
+                    "эскиз",
+                ],
+            ),
+        ];
+        names
+            .into_iter()
+            .find_map(|(group, terms)| {
+                terms
+                    .iter()
+                    .any(|term| input.contains(term))
+                    .then_some(group)
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct RepairHistoryUi {
+    filter: RepairHistoryFilter,
+    query: String,
+    from: String,
+    to: String,
+    oldest_first: bool,
+    selected: Vec<String>,
+    rows: Vec<RepairHistoryRow>,
+    signature: Option<(usize, usize, usize)>,
+    details: bool,
+    comparison: Option<String>,
+    notice: String,
+}
+
+#[derive(Default)]
+struct RepairHistoryRow {
+    key: String,
+    date: String,
+    kind: String,
+    operation: String,
+    target: String,
+    serial: String,
+    command: String,
+    duration: String,
+    exit_code: String,
+    status: String,
+    conclusion: String,
+    reboot: bool,
+    directory: PathBuf,
+    receipt: String,
+}
+
+impl RepairHistoryRow {
+    fn group(&self) -> RepairHistoryFilter {
+        RepairHistoryFilter::for_operation(&self.kind, &self.operation)
+    }
+
+    fn comparable(&self, other: &Self) -> bool {
+        self.key != other.key
+            && self.group() != RepairHistoryFilter::All
+            && self.group() == other.group()
+            && self.kind == other.kind
+            && !self.kind.is_empty()
+            && !self.target.is_empty()
+            && self.target.eq_ignore_ascii_case(&other.target)
+            && self.serial.eq_ignore_ascii_case(&other.serial)
+            && (self.group() != RepairHistoryFilter::Chkdsk || !self.serial.is_empty())
+    }
+
+    fn matches(&self, filter: RepairHistoryFilter, query: &str, from: &str, to: &str) -> bool {
+        let date = self.date.get(..10).unwrap_or_default();
+        (filter == RepairHistoryFilter::All || self.group() == filter)
+            && (from.is_empty() || date >= from)
+            && (to.is_empty() || !date.is_empty() && date <= to)
+            && (query.is_empty()
+                || [
+                    &self.operation,
+                    &self.target,
+                    &self.status,
+                    &self.conclusion,
+                    &self.command,
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(query)))
+    }
+
+    fn text(&self, ru: bool) -> String {
+        let tr = |a, b| repair_extra_text(ru, a, b);
+        let string = |value: &str| {
+            if value.is_empty() {
+                "—".to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        [
+            (tr("Дата", "Date"), string(&self.date)),
+            (
+                tr("Операция", "Operation"),
+                crate::locale::structured(ru, &self.operation),
+            ),
+            (tr("Объект", "Target"), string(&self.target)),
+            (tr("Команда", "Command"), string(&self.command)),
+            (tr("Продолжительность", "Duration"), string(&self.duration)),
+            (tr("Код завершения", "Exit code"), string(&self.exit_code)),
+            (tr("Статус", "Status"), string(&self.status)),
+            (tr("Итог", "Conclusion"), string(&self.conclusion)),
+            (
+                tr("Перезагрузка требуется", "Restart required"),
+                if self.reboot {
+                    tr("Да", "Yes")
+                } else {
+                    tr("Не указано", "Not reported")
+                }
+                .into(),
+            ),
+        ]
+        .iter()
+        .map(|(key, val)| format!("{key} · {val}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+}
+
+fn repair_history_date(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let fields = value.split('-').collect::<Vec<_>>();
+    if fields.len() != 3 || [fields[0].len(), fields[1].len(), fields[2].len()] != [4, 2, 2] {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        fields[0].parse::<u32>(),
+        fields[1].parse::<usize>(),
+        fields[2].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = [
+        31,
+        28 + u32::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    year > 0
+        && month
+            .checked_sub(1)
+            .and_then(|index| days.get(index))
+            .is_some_and(|max| (1..=*max).contains(&day))
+}
+
+impl RepairHistoryRow {
+    fn attach_receipt(mut self, receipt: &str) -> Self {
+        use crate::repair_center::{field, number, parse};
+        self.receipt = receipt.into();
+        let Some(data) = parse(receipt) else {
+            return self;
+        };
+        let execution = data.get("Execution").or_else(|| data.get("Repair"));
+        let actual_command = execution.map_or("", |value| field(value, "Command"));
+        if !actual_command.is_empty() {
+            self.command = actual_command.into();
+        }
+        if self.target.is_empty() {
+            self.target = field(&data, "Drive").into();
+        }
+        let state = field(&data, "Status");
+        if !state.is_empty() {
+            self.status = state.into();
+        }
+        self.serial = data
+            .get("Before")
+            .map_or("", |before| field(before, "VolumeSerialNumber"))
+            .into();
+        let number_text = |key| {
+            execution
+                .and_then(|row| number(row, key))
+                .map_or_else(String::new, |value| value.to_string())
+        };
+        let seconds = number_text("DurationSeconds");
+        if !seconds.is_empty() {
+            self.duration = format!("{seconds} s");
+        }
+        self.exit_code = number_text("ExitCode");
+        self.conclusion = space_history_detail(receipt, true).unwrap_or_else(|| {
+            ["Detail", "Error", "Notice"]
+                .iter()
+                .map(|key| field(&data, key))
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+        self.reboot = matches!(self.status.as_str(), "REBOOT_REQUIRED" | "SCHEDULED");
+        self
+    }
+}
+
+fn collect_repair_history(app: &WinStateDiagApp, saved: &[CenterJson]) -> Vec<RepairHistoryRow> {
+    use crate::repair_center::field;
+    let mut rows = Vec::new();
+    let mut current_dirs = std::collections::BTreeSet::new();
+    let mut boot_dirs = std::collections::BTreeSet::new();
+    for item in saved {
+        let Some(meta) = item.get("metadata") else {
+            continue;
+        };
+        let path = PathBuf::from(field(item, "directory"));
+        let boot = field(item, "boot_detail");
+        let raw = field(item, "detail");
+        let kind = field(meta, "kind");
+        let target = field(meta, "target");
+        let fallback_title = history_entry_title(meta, if boot.is_empty() { raw } else { boot });
+        let label = if field(meta, "operation").is_empty() {
+            kind
+        } else {
+            field(meta, "operation")
+        };
+        let date = ["start_time", "started_at", "created_at"]
+            .iter()
+            .map(|key| field(meta, key))
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
+        let mut row = RepairHistoryRow {
+            key: format!("saved:{}", path.display()),
+            date: date.into(),
+            kind: kind.into(),
+            operation: if label.is_empty() {
+                fallback_title
+            } else {
+                operation_display(label).into()
+            },
+            target: if target.is_empty() {
+                field(meta, "object_label").into()
+            } else {
+                target.into()
+            },
+            command: field(meta, "command").into(),
+            directory: path.clone(),
+            status: field(meta, "status").into(),
+            ..Default::default()
+        }
+        .attach_receipt(if boot.is_empty() { raw } else { boot });
+        if !boot.is_empty() {
+            boot_dirs.insert(path);
+            row.receipt = format!("{raw}\n\n{boot}");
+        }
+        rows.push(row);
+    }
+    for (index, record) in app.repair_center.history.iter().enumerate() {
+        if boot_dirs.contains(&record.directory) {
+            continue;
+        }
+        current_dirs.insert(record.directory.clone());
+        let full = app
+            .repair_center
+            .history_titles
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let mut title = full.splitn(4, " · ");
+        let date = title.next().unwrap_or_default();
+        let name = title.next().unwrap_or_default();
+        let target = title.next().unwrap_or_default();
+        let kind = app
+            .repair_center
+            .card_results
+            .iter()
+            .rev()
+            .find_map(|(operation, r)| (r.directory == record.directory).then(|| operation.label()))
+            .unwrap_or(name);
+        rows.push(
+            RepairHistoryRow {
+                key: format!("current:{index}"),
+                date: date.into(),
+                kind: kind.into(),
+                operation: name.into(),
+                target: target.into(),
+                status: record_outcome(record),
+                directory: record.directory.clone(),
+                ..Default::default()
+            }
+            .attach_receipt(&record.raw),
+        );
+    }
+    for report in &app.repair_ui.reports {
+        let dir = app
+            .repair_ui
+            .directory
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|root| root.join(report.operation_id()));
+        let mut row = RepairHistoryRow {
+            key: format!("native:{}", report.id),
+            date: report.completed_at.clone(),
+            kind: report.plan.check.key().into(),
+            operation: report.plan.check.key().into(),
+            target: report.plan.drive.clone(),
+            command: report.plan.command(),
+            status: report.status.clone(),
+            conclusion: report.message.clone(),
+            reboot: report.reboot,
+            receipt: report.text(),
+            ..Default::default()
+        };
+        if let Some(path) = dir {
+            if boot_dirs.contains(&path) {
+                continue;
+            }
+            current_dirs.insert(path.clone());
+            row.directory = path;
+        }
+        if let Some(n) = report.repair.as_ref().and_then(|report| report.code) {
+            row.exit_code = n.to_string();
+        }
+        rows.push(row);
+    }
+    rows.retain(|row| !row.key.starts_with("saved:") || !current_dirs.contains(&row.directory));
+    rows
+}
+
+fn save_history_text(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    markdown: bool,
+    notice: &mut String,
+    ru: bool,
+) {
+    use std::io::Write;
+    let tr = |a, b| repair_extra_text(ru, a, b);
+    let title = tr("Сохранить историю", "Save repair history");
+    let choice = if markdown {
+        crate::win_dialog::save_markdown(dir, name, title)
+    } else {
+        crate::win_dialog::save_as(dir, name, title)
+    };
+    match choice {
+        crate::win_dialog::SavePick::Path(path) => {
+            let result = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()));
+            *notice = match result {
+                Ok(()) => format!("{} {}", tr("Сохранено:", "Saved:"), path.display()),
+                Err(error) => format!("{} {error}", tr("Ошибка записи:", "Save error:")),
+            };
+        }
+        crate::win_dialog::SavePick::Cancelled => {}
+        crate::win_dialog::SavePick::Unavailable => {
+            *notice = tr(
+                "Диалог сохранения недоступен.",
+                "The save dialog is unavailable.",
+            )
+            .into()
         }
     }
 }
@@ -869,7 +1764,9 @@ fn record_outcome(r: &crate::repair_center::ResultRecord) -> String {
 fn operation_display(s: &str) -> &str {
     match s {
         "Analyze" => "Анализ системы",
-        "UpdateCache" => "Обслуживание Windows Update",
+        "UpdateCache" => "Очистка кэша Windows Update",
+        "UpdateDeepCleanup" => "Глубокая очистка Windows Update",
+        "UpdateRepair" => "Восстановление Windows Update",
         "CheckVolume" => "Проверка тома",
         "RepairVolume" => "Исправление тома",
         "MsiInstall" => "Установка программы",
@@ -1017,6 +1914,7 @@ mod ux19_state_tests {
     fn c1_dism_marks_success_only_after_the_current_operation_is_verified() {
         let mut app = WinStateDiagApp::default();
         let ctx = egui::Context::default();
+        crate::ui::fonts::install(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 460.0));
         let render = |app: &mut WinStateDiagApp, busy| {
             let mut output = ctx.run_ui(
@@ -1108,7 +2006,14 @@ mod ux19_state_tests {
                     )),
                     ..Default::default()
                 },
-                |_| app.repair_center_page(&ctx),
+                |ui| {
+                    let mut actions = CenterActions::default();
+                    for check in [DeepCheck::Dism, DeepCheck::Sfc] {
+                        app.draw_c1_windows(ui, &mut actions, true, false, check);
+                    }
+                    app.draw_c2(ui, &mut actions, true, false);
+                    assert!(actions.run.is_none() && actions.stage.is_none());
+                },
             );
             labels.clear();
             for s in &output.shapes {
@@ -1153,13 +2058,19 @@ mod v119_center_e2e {
             }
             CenterOp::CheckSystem(_) => r#"{"Status":"SYSTEM_CLEAN"}"#,
             CenterOp::VolumeInventory => {
-                r#"{"Status":"VOLUMES_READY","Volumes":[{"Drive":"C:","FileSystem":"NTFS","Label":"System"}]}"#
+                r#"{"Status":"VOLUMES_READY","SystemDrive":"C:","Volumes":[{"Drive":"C:","FileSystem":"NTFS","Label":"System","VolumeSerialNumber":"FIXTURE-123"},{"Drive":"E:","FileSystem":"NTFS","Label":"Install","VolumeSerialNumber":"FIXTURE-456"}]}"#
             }
             CenterOp::UpdateCheck => {
                 r#"{"Status":"LOCAL_CHECKED","Cache":{"Bytes":"12288"},"SearchStatus":"NOT_RUN","Services":[{"Name":"bits","State":"Running"}]}"#
             }
             CenterOp::UpdateCache => {
                 r#"{"Status":"CACHE_PRESERVED","PreservedCache":"test-only","ReclaimedBytes":"0"}"#
+            }
+            CenterOp::UpdateRepair => {
+                r#"{"Status":"UPDATE_REPAIR_VERIFIED","SearchStatus":"SUCCEEDED"}"#
+            }
+            CenterOp::UpdateDeepCleanup => {
+                r#"{"Status":"UPDATE_DEEP_CLEANED","ReclaimedBytes":"0"}"#
             }
             CenterOp::UpdateSearch => {
                 r#"{"Status":"UPDATE_SEARCHED","AvailableCount":3,"SearchStatus":"SUCCEEDED"}"#
@@ -1235,7 +2146,7 @@ mod v119_center_e2e {
     }
 
     #[test]
-    fn v127_standalone_c1_and_restarted_c2_controls_dispatch_without_a_diagnostic() {
+    fn measured_c1_and_restarted_c2_dispatch_without_a_diagnostic() {
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -1268,6 +2179,7 @@ mod v119_center_e2e {
             let (mut app, ctx, mut index) = new_app();
             let (_tx, rx) = std::sync::mpsc::channel();
             app.repair_center.history_rx = Some(rx);
+            click_text(&mut app, &ctx, &mut index, check.key());
             click_text(&mut app, &ctx, &mut index, label);
             assert_eq!(
                 app.repair_center.active_op,
@@ -1286,25 +2198,27 @@ mod v119_center_e2e {
 
         let (mut app, ctx, mut index) = new_app();
         assert!(app.repair_center.volume_inventory.is_none());
-        click_text(&mut app, &ctx, &mut index, "Проверка диска…");
+        click_text(&mut app, &ctx, &mut index, "CHKDSK");
         assert_eq!(app.repair_center.active_op, Some(CenterOp::VolumeInventory));
         app.poll_repair_center();
-        assert!(app.repair_center.volume.is_empty());
-        click_text(&mut app, &ctx, &mut index, "Выбери том");
-        click_text(&mut app, &ctx, &mut index, "C: · System · NTFS");
-        click_text(&mut app, &ctx, &mut index, "Проверить без исправлений");
+        assert_eq!(app.repair_center.volume, "C:");
+        click_text(&mut app, &ctx, &mut index, "E:");
+        assert_eq!(app.repair_center.volume_serial, "FIXTURE-456");
+        assert!(app.repair_center.rx.is_none());
+        click_text(&mut app, &ctx, &mut index, "Проверить E:");
         assert_eq!(
             app.repair_center.active_op,
-            Some(CenterOp::CheckVolume("C:".into()))
+            Some(CenterOp::CheckVolume("E:".into()))
         );
+        assert_eq!(app.repair_center.active_volume_serial, "FIXTURE-456");
         assert_waiting(&mut app);
         app.poll_repair_center();
         assert_eq!(app.repair_center.history.len(), 1);
 
         let (mut app, ctx, mut index) = new_app();
-        click_text(&mut app, &ctx, &mut index, "Ремонт Windows Update…");
+        click_text(&mut app, &ctx, &mut index, "Восстановить");
         let plan = app.repair_center.plan.as_ref().unwrap();
-        assert_eq!(plan.operation, CenterOp::UpdateCache);
+        assert_eq!(plan.operation, CenterOp::UpdateRepair);
         assert!(plan.snapshot.is_empty());
         assert!(!app.repair_center.confirmed);
         click_text(&mut app, &ctx, &mut index, "Выполнить");
@@ -1312,18 +2226,16 @@ mod v119_center_e2e {
             app.repair_center.rx.is_none(),
             "mutation needs confirmation"
         );
-        click_text(
-            &mut app,
-            &ctx,
-            &mut index,
-            "Объект проверен. Разрешаю выбранный план.",
-        );
+        click_text(&mut app, &ctx, &mut index, "Разрешаю выбранный план");
         click_text(&mut app, &ctx, &mut index, "Выполнить");
-        assert_eq!(app.repair_center.active_op, Some(CenterOp::UpdateCache));
+        assert_eq!(app.repair_center.active_op, Some(CenterOp::UpdateRepair));
         assert_waiting(&mut app);
         app.poll_repair_center();
         let r = app.repair_center.history.last().unwrap();
-        assert_eq!(field(&parse(&r.raw).unwrap(), "Status"), "CACHE_PRESERVED");
+        assert_eq!(
+            field(&parse(&r.raw).unwrap(), "Status"),
+            "UPDATE_REPAIR_VERIFIED"
+        );
         assert!(r.directory.join("result.txt").is_file());
 
         let (mut restarted, _, _) = new_app();
@@ -1340,6 +2252,8 @@ mod v119_center_e2e {
 
         let (mut app, ctx, mut index) = new_app();
         app.repair_center.analyzed = deep_checks::json::parse(r#"{"Errors":[]}"#);
+        app.repair_center.detail = Some(RepairDetail::Update);
+        ctx.set_embed_viewports(true);
         frame(&mut app, &ctx, &mut index, vec![]);
         let output = frame(&mut app, &ctx, &mut index, vec![]);
         assert!(
@@ -1349,10 +2263,7 @@ mod v119_center_e2e {
             )
             .is_some()
         );
-        assert!(
-            super::v11_tests::visible_benchmark_text(&output, "C3  Проверка диска (CHKDSK)")
-                .is_some()
-        );
+        assert!(super::v11_tests::visible_benchmark_text(&output, "CHKDSK").is_some());
     }
 
     #[test]
@@ -1381,19 +2292,17 @@ mod v119_center_e2e {
             .first()
             .cloned();
         app.repair_center.volume = "C:".into();
+        app.repair_center.tool = Some(DeepCheck::Chkdsk);
+        ctx.set_embed_viewports(true);
         frame(&mut app, &ctx, &mut frame_index, Vec::new());
-        click_text(
-            &mut app,
-            &ctx,
-            &mut frame_index,
-            "Проверить без исправлений",
-        );
+        click_text(&mut app, &ctx, &mut frame_index, "Проверить C:");
         app.poll_repair_center();
         assert_eq!(app.repair_center.history.len(), 1);
         assert_eq!(
             field(&parse(&app.repair_center.history[0].raw).unwrap(), "Status"),
             "PROBLEMS_FOUND"
         );
+        app.repair_center.detail = Some(RepairDetail::Windows(DeepCheck::Chkdsk));
         click_text(&mut app, &ctx, &mut frame_index, "Исправить…");
         let plan = app.repair_center.plan.as_ref().unwrap().operation.clone();
         app.start_repair_center(plan.clone());
@@ -1415,6 +2324,9 @@ mod v119_center_e2e {
                 app.stage_center_plan(op.clone());
                 assert!(app.repair_center.rx.is_none());
                 app.repair_center.confirmed = true;
+                if matches!(op, CenterOp::MsiRemove(_)) {
+                    app.repair_center.confirm_irreversible = true;
+                }
             }
             app.start_repair_center(op);
             app.poll_repair_center();

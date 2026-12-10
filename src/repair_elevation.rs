@@ -96,6 +96,8 @@ pub fn elevate_sequence(
             .map_err(|e| e.to_string())?;
         progress.lock().unwrap_or_else(|e| e.into_inner()).phase =
             "RUNNING · Ожидание штатного UAC Windows".into();
+        crate::access::write_repair_permit(&id)
+            .map_err(|_| "Не удалось подтвердить доступ владельца к операции")?;
         launch(&dir, &id, cancel, progress)?;
         let v = json::parse(
             &fs::read_to_string(dir.join("elevation-result.json"))
@@ -192,7 +194,7 @@ pub fn elevated_worker(args: &[String]) -> i32 {
     }
     let dir = PathBuf::from(&args[1]);
     let id = &args[2];
-    if !helper_directory(&dir, id) {
+    if !helper_directory(&dir, id) || !crate::access::take_repair_permit(id) {
         return 5;
     }
     let result = (|| -> Result<(), String> {

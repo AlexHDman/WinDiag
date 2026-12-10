@@ -6,7 +6,7 @@ function Eq($a,$b,$label){if($a -ne $b){throw "$label actual=$a expected=$b"};$s
 $t=$null;$e=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'embedded/EXPC-Diagnostic/EXPC-Diagnostic.ps1'),[ref]$t,[ref]$e)
 Eq $e.Count 0 'syntax'
-foreach($name in @('Get-DismRepairIntelligence','Get-SfcSemanticResult','Get-SfcClassification','Get-SfcCbsViolations','Get-LocalizedTextDecodeScore','Convert-BytesToTextAuto','Read-BytesShared','Read-TextFileAuto','Get-LatestPercentFromText','Invoke-NativeWithProgress')){
+foreach($name in @('Get-DismRepairIntelligence','Get-SfcSemanticResult','Get-SfcClassification','Get-SfcCbsViolations','Get-LocalizedTextDecodeScore','Convert-BytesToTextAuto','Read-BytesShared','Read-TextFileAuto','Get-LatestPercentFromText','Invoke-NativeWithProgress','Test-ExpcLowVolumeSpace')){
  $f=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
  . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -77,4 +77,13 @@ Eq (Get-RepairPreflight -Check SFC).Allowed $true 'SFC native decides WU advisor
 Eq (Get-RepairPreflight -Check DISM).Allowed $false 'DISM WU explicit blocker'
 $script:pending=$true
 Eq (Get-RepairPreflight -Check SFC).Allowed $false 'active pending package blocks'
+$small = [uint64]1GB
+$freeEcp = [uint64]($small * 0.799)
+Eq (Test-ExpcLowVolumeSpace D: C: $small $freeEcp) $false 'small non-system volume with 79.9 percent free'
+Eq (Test-ExpcLowVolumeSpace E: C: $small ([uint64]($small * 0.05))) $true 'small non-system volume actually low'
+Eq (Test-ExpcLowVolumeSpace C: C: $small $freeEcp) $true 'legacy system floor retained'
+Eq (Test-ExpcLowVolumeSpace D: C: 512GB 18GB) $true 'ordinary volume baseline unchanged'
+Eq (Test-ExpcLowVolumeSpace D: C: 2TB 150GB) $false 'large volume with 150 GiB free unchanged'
+Eq (Test-ExpcLowVolumeSpace D: C: $small 0) $true 'empty space on small volume'
+Eq (Test-ExpcLowVolumeSpace D: C: 0 0) $false 'missing capacity not used for low-space warning'
 Write-Host "V1.4 SYNTHETIC: $n PASS; REAL REPAIR NOT RUN"

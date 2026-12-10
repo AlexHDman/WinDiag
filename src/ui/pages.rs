@@ -7,7 +7,7 @@ use super::tokens::{ACTIVE_DIAGNOSTICS_STROKE, color as c, layout as l, mrect, t
 use super::vm::{Action, DashboardVm, InfoRow, Page, RowState, Tone};
 use crate::details::StageState;
 use crate::i18n;
-use egui::{Align, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
+use egui::{Align, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 fn r(o: Pos2, v: l::R) -> Rect {
     mrect(o, v[0], v[1], v[2], v[3])
@@ -80,103 +80,140 @@ fn info_rows(
 // Header: page tabs
 // ---------------------------------------------------------------------
 
-/// v1.0 compact page tabs: each tab is as wide as its label (+ padding,
-/// never below `PAGE_TAB_MIN_W`), the pair centred under the Start button.
-/// Width comes from the label length (caps at the tab font average ~9.6 px
-/// per glyph) so the geometry is deterministic and testable.
-pub fn page_tab_rects(o: Pos2, d: &i18n::Dict) -> [Rect; 3] {
-    let w = |label: &str| {
-        (label.chars().count() as f32 * 9.6 + 2.0 * l::PAGE_TAB_PAD_X).max(l::PAGE_TAB_MIN_W)
-    };
-    let (wd, wh) = (w(d.page_diagnostics), w(d.page_hardware));
-    let start = r(o, l::START_BUTTON);
-    let wr = w(if d.page_diagnostics == i18n::RU.page_diagnostics {
-        "РЕМОНТ"
-    } else {
-        "REPAIR"
-    });
-    let x0 = start.right() - (wd + wh + wr + 2.0 * l::PAGE_TAB_GAP);
-    let y = mrect(o, 0.0, l::PAGE_TAB_Y, 1.0, 1.0).top();
-    [
-        Rect::from_min_size(egui::pos2(x0, y), vec2(wd, l::PAGE_TAB_H)),
-        Rect::from_min_size(
-            egui::pos2(x0 + wd + l::PAGE_TAB_GAP, y),
-            vec2(wh, l::PAGE_TAB_H),
-        ),
-        Rect::from_min_size(
-            egui::pos2(x0 + wd + wh + 2.0 * l::PAGE_TAB_GAP, y),
-            vec2(wr, l::PAGE_TAB_H),
-        ),
-    ]
+#[cfg(test)]
+pub fn page_tab_rects(o: Pos2, _d: &i18n::Dict) -> [Rect; 4] {
+    super::satin::tab_rects(Rect::from_min_size(
+        o,
+        vec2(super::tokens::CANVAS_W, super::satin::HEADER_HEIGHT),
+    ))
 }
 
+#[cfg(test)]
 pub fn draw_tabs(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>) {
-    let d = i18n::t(vm.lang);
-    let rects = page_tab_rects(o, d);
-    for (page, rect, label, id) in [
-        (Page::Diagnostics, rects[0], d.page_diagnostics, "page_diag"),
-        (Page::Hardware, rects[1], d.page_hardware, "page_hw"),
-        (
-            Page::Repair,
-            rects[2],
-            if vm.lang == i18n::Language::Ru {
-                "РЕМОНТ"
-            } else {
-                "REPAIR"
+    let rects = page_tab_rects(o, i18n::t(vm.lang));
+    draw_tabs_at(ui, rects, vm, actions, false);
+}
+
+pub(crate) fn tab_colors(page: Page) -> (super::satin::Surface, Color32) {
+    use super::satin;
+    match page {
+        Page::Diagnostics => (
+            satin::Surface {
+                top: Color32::from_rgb(12, 54, 45),
+                bottom: Color32::from_rgb(5, 34, 26),
+                border: Color32::from_rgb(65, 174, 145),
             },
-            "page_repair",
+            Color32::from_rgb(32, 218, 151),
         ),
-    ] {
+        Page::Hardware => (satin::BRONZE, Color32::from_rgb(255, 200, 73)),
+        Page::Repair => (satin::RED, Color32::from_rgb(255, 83, 102)),
+        Page::Maintenance => (
+            satin::Surface {
+                top: Color32::from_rgb(48, 26, 74),
+                bottom: Color32::from_rgb(32, 18, 54),
+                border: Color32::from_rgb(156, 97, 207),
+            },
+            Color32::from_rgb(184, 121, 255),
+        ),
+    }
+}
+
+pub(crate) fn draw_tabs_at(
+    ui: &mut Ui,
+    rects: [Rect; 4],
+    vm: &DashboardVm,
+    actions: &mut Vec<Action>,
+    measured: bool,
+) {
+    use super::satin;
+    let ru = vm.lang == i18n::Language::Ru;
+    let captions = if ru {
+        ["Диагностика", "Оборудование", "Ремонт", "Обслуживание"]
+    } else {
+        ["Diagnostics", "Hardware", "Repair", "Maintenance"]
+    };
+    let nodes = ["header.a", "header.b", "header.c", "header.maintenance"];
+    let intents = ["page.a", "page.b", "page.c", "page.maintenance"];
+    let size = (rects[0].width() / 12.).clamp(11., 23.);
+    for (i, page) in [
+        Page::Diagnostics,
+        Page::Hardware,
+        Page::Repair,
+        Page::Maintenance,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let active = vm.page == page;
-        let palette = match page {
-            Page::Diagnostics => c::DIAGNOSTICS_TAB,
-            Page::Hardware => c::HARDWARE_TAB,
-            Page::Repair => c::REPAIR_TAB,
-        };
-        let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
-        let p = ui.painter();
-        if active {
-            for (grow, alpha) in [(5.0, 0.12), (2.5, 0.28)] {
-                p.rect_filled(
-                    rect.expand(grow),
-                    CornerRadius::same(8),
-                    palette.selected_border.gamma_multiply(alpha),
-                );
+        let rect = rects[i];
+        let (idle, accent) = tab_colors(page);
+        let label = captions[i];
+        let resp = ui.interact(rect, ui.id().with(intents[i]), egui::Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+        });
+        let step = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("selected"), active, 0.15);
+        let colors = if active && page == Page::Maintenance {
+            satin::VIOLET
+        } else if active {
+            satin::Surface {
+                top: idle.top.gamma_multiply(1. + step * 0.44),
+                bottom: idle.bottom.gamma_multiply(1. + step * 0.29),
+                border: accent,
             }
-            p.rect(
-                rect,
-                CornerRadius::same(6),
-                palette.selected_fill,
-                Stroke::new(1.5, palette.selected_border),
-                StrokeKind::Inside,
-            );
         } else {
-            let border = if resp.hovered() || resp.has_focus() {
-                palette.selected_border
-            } else {
-                palette.border
-            };
-            p.rect(
-                rect,
-                CornerRadius::same(6),
-                palette.fill,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
+            idle
+        };
+        let p = ui.painter();
+        if active || resp.hovered() {
+            p.rect_filled(
+                rect.expand(2.6),
+                11,
+                colors
+                    .border
+                    .gamma_multiply(if active { 0.32 } else { 0.17 }),
             );
         }
-        paint::text(
+        satin::surface(p, rect, 9, colors);
+        let digit_slot = (rect.width() * 0.16).clamp(22., 43.);
+        let digit_x = rect.left() + digit_slot;
+        satin::label(
             p,
-            rect.center().x,
-            rect.center().y + 5.0,
+            ["1", "2", "3", "4"][i],
+            Rect::from_min_max(rect.min + vec2(3., 0.), pos2(digit_x, rect.bottom())),
+            size + 3.,
+            t::Weight::Bold,
+            accent,
             Align::Center,
-            label,
-            t::BUTTON_TEXT_SMALL,
-            if active {
-                c::PAGE_TAB_ACTIVE_TEXT
-            } else {
-                c::TEXT_BODY
-            },
         );
+        p.vline(
+            digit_x,
+            (rect.center().y - 13.)..=(rect.center().y + 13.),
+            Stroke::new(1., accent.gamma_multiply(0.45)),
+        );
+        satin::label(
+            p,
+            label,
+            rect.shrink2(vec2(digit_slot + 5., 0.)),
+            size,
+            t::Weight::Semibold,
+            satin::TEXT,
+            Align::Center,
+        );
+        paint::action_focus(p, rect, &resp, 9);
+        if measured {
+            crate::repair_layout::record(
+                ui,
+                nodes[i],
+                rect,
+                Some(intents[i]),
+                Some(label),
+                Some(true),
+                Some(active),
+            );
+        }
         if resp.clicked() && !active {
             actions.push(Action::SetPage(page));
         }
@@ -387,6 +424,7 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
                 c::BLUE_STAGE,
             ),
             RowState::Done => (row.right_text.clone(), c::GREEN_PROGRESS),
+            RowState::Partial => (row.right_text.clone(), c::YELLOW_WARNING),
             RowState::Error => (row.right_text.clone(), c::RED_ERROR),
             _ => (row.right_text.clone(), c::TEXT_MUTED),
         };
@@ -397,14 +435,20 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
                 egui::pos2(cols[2], row_rect.center().y + 9.0),
                 vec2(cols[3] - cols[2] - 16.0, 4.0),
             );
-            paint::progress_bar(
-                &p,
-                bar,
-                paint::BAR_STAGE,
-                row.fraction,
-                c::BLUE_STAGE,
-                (row.fraction.is_none() && vm.animate).then_some(vm.time),
-            );
+            if let Some(fraction) = row.fraction {
+                paint::progress_bar(
+                    &p,
+                    bar,
+                    paint::BAR_STAGE,
+                    Some(fraction),
+                    c::BLUE_STAGE,
+                    None,
+                );
+            } else if vm.animate {
+                super::spectrum::paint(ui, bar, None, c::BLUE_STAGE);
+            } else {
+                paint::progress_bar(&p, bar, paint::BAR_STAGE, None, c::BLUE_STAGE, None);
+            }
         }
         paint::text_clipped(
             &p,
@@ -609,6 +653,28 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
     let p = ui.painter().clone();
     let rect = card(&p, o, l::PASSPORT_CARD, d.passport_title);
     let x = rect.left() + 21.0;
+    if paint::button(
+        ui,
+        Rect::from_min_size(
+            egui::pos2(rect.right() - 132., rect.top() + 7.),
+            vec2(120., 27.),
+        ),
+        "cpu_reference",
+        "Benchmark",
+        ButtonKind::Secondary,
+        true,
+        ButtonIcon::BarChart,
+        t::BUTTON_TEXT_SMALL,
+    )
+    .on_hover_text(if vm.lang == i18n::Language::Ru {
+        "Сравнить процессоры"
+    } else {
+        "Compare CPUs"
+    })
+    .clicked()
+    {
+        actions.push(Action::OpenCpuBenchmark);
+    }
     let rows: Vec<InfoRow> = if vm.passport.is_empty() {
         [
             d.passport_windows,
@@ -625,7 +691,7 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
     };
     for (i, row) in rows.iter().take(5).enumerate() {
         if i == 4 {
-            draw_bios_row(ui, rect, &row.value, &vm.bios, actions);
+            draw_bios_row(ui, rect, &row.value, &vm.bios, vm.lang, actions);
             continue;
         }
         let b = rect.top() + 56.0 + i as f32 * 21.0;
@@ -639,10 +705,10 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
                 - x
                 - 104.0
                 - 16.0
-                - if i == 1 {
-                    112.0
+                - if i == 2 {
+                    98.
                 } else if (1..=3).contains(&i) {
-                    26.0
+                    32.0
                 } else {
                     0.0
                 },
@@ -650,9 +716,46 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
             t::CAPTION,
             passport_card_value_color(d, &row.label, &row.value),
         );
+        if i == 2 && !vm.passport.is_empty() {
+            let area =
+                Rect::from_center_size(egui::pos2(rect.right() - 61., b - 6.), vec2(26., 24.));
+            let response = ui.interact(
+                area,
+                egui::Id::new(crate::ram_details::BUTTON_ID),
+                egui::Sense::click(),
+            );
+            let ring = if response.hovered() || response.has_focus() {
+                super::satin::CYAN
+            } else {
+                super::satin::INFO
+            };
+            p.circle(
+                area.center(),
+                10.,
+                super::satin::TOOL.top,
+                Stroke::new(1.3, ring),
+            );
+            p.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                "i",
+                egui::FontId::proportional(15.),
+                ring,
+            );
+            if response
+                .on_hover_text(if vm.lang == i18n::Language::Ru {
+                    "Информация об оперативной памяти"
+                } else {
+                    "Memory information"
+                })
+                .clicked()
+            {
+                actions.push(Action::ShowRamDetails);
+            }
+        }
         if (1..=3).contains(&i) {
             let r =
-                Rect::from_min_size(egui::pos2(rect.right() - 34.0, b - 15.0), vec2(19.0, 18.0));
+                Rect::from_min_size(egui::pos2(rect.right() - 38.0, b - 16.0), vec2(28.0, 21.0));
             let response = ui
                 .interact(
                     r,
@@ -660,9 +763,25 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
                     egui::Sense::click(),
                 )
                 .on_hover_text(&row.value);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!(
+                        "{} · {}",
+                        if vm.lang == i18n::Language::Ru {
+                            "Копировать"
+                        } else {
+                            "Copy"
+                        },
+                        row.label
+                    ),
+                )
+            });
+            paint::action_focus(&p, r, &response, 4);
             paint::icon_copy(
                 &p,
-                r.shrink(2.0),
+                Rect::from_center_size(r.center(), vec2(25., 24.)),
                 if response.hovered() {
                     c::TEXT_TITLE
                 } else {
@@ -672,25 +791,6 @@ pub fn draw_passport_actions(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &m
             if response.clicked() {
                 actions.push(Action::CopyPassportRow(i));
             }
-        }
-        if i == 1
-            && paint::button(
-                ui,
-                Rect::from_min_size(egui::pos2(rect.right() - 119.0, b - 15.0), vec2(78.0, 18.0)),
-                "cpu_reference",
-                if vm.lang == i18n::Language::Ru {
-                    "Бенчмарк"
-                } else {
-                    "Benchmark"
-                },
-                ButtonKind::Secondary,
-                true,
-                ButtonIcon::None,
-                t::BUTTON_TEXT_SMALL,
-            )
-            .clicked()
-        {
-            actions.push(Action::OpenCpuBenchmark);
         }
     }
 }
@@ -987,138 +1087,185 @@ fn ai_report_button(ui: &mut Ui, rect: Rect, vm: &DashboardVm) -> egui::Response
     } else { "Export AI.zip containing UTF-8 AI.txt. Right-click: another ZIP or the original report. No rescan." })
 }
 
+fn journal_menu(ui: &mut Ui, vm: &DashboardVm, actions: &mut Vec<Action>) {
+    let d = i18n::t(vm.lang);
+    let ru = vm.lang == i18n::Language::Ru;
+    for (title, action, enabled) in [
+        (d.journal_open_button, Action::OpenJournal, true),
+        (d.journal_clear_button, Action::ClearLog, true),
+        (
+            if ru {
+                "Разбор отчёта ИИ"
+            } else {
+                "AI report analysis"
+            },
+            Action::OpenAiAnalysis,
+            true,
+        ),
+        (
+            if ru {
+                "Создать AI.zip"
+            } else {
+                "Export AI.zip"
+            },
+            Action::ExportAi,
+            vm.ai_export_enabled,
+        ),
+        (
+            if ru {
+                "AI.zip из другого ZIP…"
+            } else {
+                "AI.zip from another ZIP…"
+            },
+            Action::SelectAiArchive,
+            vm.ai_export_enabled,
+        ),
+    ] {
+        if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+            actions.push(action);
+            ui.close();
+        }
+    }
+}
+
 pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>) {
+    use super::satin::ReportAction;
     let d = i18n::t(vm.lang);
     let p = ui.painter().clone();
     let rect = card(&p, o, l::JOURNAL_COMPACT_CARD, d.journal_title);
     let done = matches!(&vm.result, super::vm::ResultVm::Done { .. });
     let ru = vm.lang == i18n::Language::Ru;
-    let y = l::JOURNAL_COMPACT_CARD[1] + 40.0;
-    let report_rect = mrect(o, 40.0, y, 112.0, 26.0);
-    for (expand, alpha) in [(3.0, 22), (1.5, 45)] {
-        p.rect_stroke(
-            report_rect.expand(expand),
-            CornerRadius::same(l::BUTTON_RADIUS),
-            Stroke::new(
-                2.0,
-                egui::Color32::from_rgba_unmultiplied(160, 90, 240, alpha),
-            ),
-            StrokeKind::Outside,
-        );
+    let controls = [
+        (
+            "ИИ",
+            "AI",
+            "Сохранить технический ZIP с первичными данными диагностики",
+            "Save a technical ZIP with original diagnostic evidence",
+            Action::ExportReportZip,
+            vm.session_zip_ready,
+            ReportAction::Ai,
+        ),
+        (
+            "Постер",
+            "Poster",
+            "Создать наглядный отчёт для клиента",
+            "Create a visual report for the customer",
+            Action::CreatePoster,
+            !vm.session_zip_busy,
+            ReportAction::Poster,
+        ),
+        (
+            "Отчёты",
+            "Reports",
+            "Открыть папку отчётов",
+            "Open the reports folder",
+            Action::OpenFolder,
+            done || vm.markdown_ready,
+            ReportAction::Folder,
+        ),
+        (
+            ".md",
+            ".md",
+            "Сохранить единый инженерный отчёт для анализа в ИИ",
+            "Save the complete engineering report for AI analysis",
+            Action::SnapshotMarkdown,
+            vm.markdown_ready && !vm.session_zip_busy,
+            ReportAction::Markdown,
+        ),
+        (
+            "Копия",
+            "Copy",
+            "Сохранить копию снимка Markdown",
+            "Save a copy of the Markdown snapshot",
+            Action::SaveMarkdown,
+            vm.markdown_ready && !vm.session_zip_busy,
+            ReportAction::Copy,
+        ),
+        (
+            "ZIP",
+            "ZIP",
+            "Экспортировать оригиналы в ZIP",
+            "Export original evidence as ZIP",
+            Action::ExportReportZip,
+            vm.session_zip_ready || done && !vm.markdown_ready && !vm.session_zip_busy,
+            ReportAction::Zip,
+        ),
+    ];
+    const JOURNAL_INSET: f32 = 12.;
+    const BUTTON_HEIGHT: f32 = 29.;
+    const JOURNAL_GAP: f32 = 5.;
+    let left = rect.left() + JOURNAL_INSET;
+    let right = rect.right() - JOURNAL_INSET;
+    let title_width = p
+        .layout_no_wrap(
+            d.journal_title.to_owned(),
+            super::fonts::font(t::CARD_TITLE),
+            c::TEXT_TITLE,
+        )
+        .size()
+        .x;
+    let mut x = rect.left() + 21. + title_width + 9.;
+    let y = rect.top() + 6.;
+    let available = right - x;
+    let measured = |size| {
+        controls.each_ref().map(|(rus, eng, _, _, _, _, surface)| {
+            surface.content_width(&p, if ru { rus } else { eng }, size)
+        })
+    };
+    let mut size = 13.5;
+    let mut widths = measured(size);
+    if widths.iter().sum::<f32>() + 40. > available {
+        size = 12.5;
+        widths = measured(size);
     }
-    let report = paint::button(
-        ui,
-        report_rect,
-        "open_ai_analysis",
-        if ru { "Отчёт ИИ" } else { "AI report" },
-        ButtonKind::Nav,
-        true,
-        ButtonIcon::None,
-        t::BUTTON_TEXT_SMALL,
-    );
-    if report.clicked() {
-        actions.push(Action::OpenAiAnalysis);
-    }
-    report.context_menu(|ui| {
-        if vm.ai_export_busy {
-            ui.label(if ru {
-                "Формируется AI.zip…"
+    let content: f32 = widths.iter().sum();
+    let gaps = (controls.len() - 1) as f32;
+    let gap = ((available - content) / gaps).clamp(2., 6.);
+    let padding = (available - content - gap * gaps).max(0.) / controls.len() as f32;
+    #[cfg(test)]
+    let trace = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("a6-trace-enabled")))
+        .unwrap_or_default();
+    for (i, (rus, eng, tip, tip_en, action, ready, surface)) in controls.into_iter().enumerate() {
+        let title = if ru { rus } else { eng };
+        let width = widths[i] + padding;
+        let slot = Rect::from_min_size(pos2(x, y), vec2(width, BUTTON_HEIGHT));
+        #[cfg(test)]
+        if trace {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("a6-trace", i)), (slot, ready, title)));
+        }
+        let tip = if ru { tip } else { tip_en };
+        let reason = if vm.session_zip_busy {
+            if ru {
+                "Идёт экспорт ZIP."
             } else {
-                "AI.zip export in progress…"
+                "ZIP export is running."
+            }
+        } else if ru {
+            "Сначала дождись появления материалов диагностики."
+        } else {
+            "Wait for diagnostic evidence to become available."
+        };
+        let response = surface
+            .button(ui, slot, ui.id().with(("a6_report", i)), title, ready, size)
+            .on_hover_text(if ready {
+                tip.to_owned()
+            } else {
+                format!("{tip}\n{reason}")
             });
+        if response.clicked() {
+            actions.push(action);
         }
-        if ui
-            .add_enabled(
-                vm.ai_export_enabled,
-                egui::Button::new(if ru {
-                    "Создать AI.zip"
-                } else {
-                    "Export AI.zip"
-                }),
-            )
-            .clicked()
-        {
-            actions.push(Action::ExportAi);
-            ui.close();
+        if i == 0 {
+            response.context_menu(|ui| journal_menu(ui, vm, actions));
         }
-        if ui
-            .add_enabled(
-                vm.ai_export_enabled,
-                egui::Button::new(if ru {
-                    "AI.zip из другого ZIP…"
-                } else {
-                    "AI.zip from another ZIP…"
-                }),
-            )
-            .clicked()
-        {
-            actions.push(Action::SelectAiArchive);
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                done,
-                egui::Button::new(if ru {
-                    "Обычный отчёт / ZIP"
-                } else {
-                    "Original report / ZIP"
-                }),
-            )
-            .clicked()
-        {
-            actions.push(Action::OpenReport);
-            ui.close();
-        }
-        ui.separator();
-        if ui.button(d.journal_open_button).clicked() {
-            actions.push(Action::OpenJournal);
-            ui.close();
-        }
-        if ui.button(d.journal_clear_button).clicked() {
-            actions.push(Action::ClearLog);
-            ui.close();
-        }
-    });
-    if paint::button(
-        ui,
-        mrect(o, 160.0, y, 94.0, 26.0),
-        "client_poster",
-        if ru { "Постер" } else { "Poster" },
-        ButtonKind::Secondary,
-        true,
-        ButtonIcon::None,
-        t::BUTTON_TEXT_SMALL,
-    )
-    .clicked()
-    {
-        actions.push(Action::CreatePoster);
-    }
-    let folder = mrect(o, 262.0, y, 94.0, 26.0);
-    if done {
-        p.rect_stroke(
-            folder.expand(1.5),
-            CornerRadius::same(l::BUTTON_RADIUS),
-            Stroke::new(2.0, c::ATTENTION_REPORT.gamma_multiply(0.22)),
-            StrokeKind::Outside,
-        );
-    }
-    if paint::button(
-        ui,
-        folder,
-        "open_folder",
-        d.report_row_folder,
-        ButtonKind::Secondary,
-        done,
-        ButtonIcon::None,
-        t::BUTTON_TEXT_SMALL,
-    )
-    .clicked()
-    {
-        actions.push(Action::OpenFolder);
+        x += width + gap;
     }
     let panel = Rect::from_min_max(
-        egui::pos2(rect.left() + 12.0, rect.top() + 74.0),
-        egui::pos2(rect.right() - 12.0, rect.bottom() - 10.0),
+        pos2(left, y + BUTTON_HEIGHT + JOURNAL_GAP),
+        pos2(right, rect.bottom() - JOURNAL_INSET),
     );
     p.rect(
         panel,
@@ -1127,6 +1274,8 @@ pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mu
         Stroke::new(1.0, c::BORDER_JOURNAL),
         StrokeKind::Inside,
     );
+    ui.interact(panel, ui.id().with("journal-context"), egui::Sense::click())
+        .context_menu(|ui| journal_menu(ui, vm, actions));
     let pitch = 18.0;
     let fit = ((panel.height() - 8.0) / pitch).floor() as usize;
     let start = vm.journal.len().saturating_sub(fit);
@@ -1456,7 +1605,7 @@ pub fn draw_sensors(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Ac
             Action::OpenPowerLab,
         ),
     ] {
-        if paint::button(
+        let response = paint::button(
             ui,
             area,
             id,
@@ -1465,9 +1614,23 @@ pub fn draw_sensors(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Ac
             enabled,
             ButtonIcon::None,
             t::BUTTON_TEXT_SMALL,
-        )
-        .clicked()
-        {
+        );
+        let highlight = match id {
+            "sensors_refresh" => sv.highlights.0,
+            "sensors_details" => sv.highlights.1,
+            _ => 0.,
+        };
+        if highlight > 0. {
+            for pad in [1.0, 2.4] {
+                p.rect_stroke(
+                    area.expand(pad),
+                    CornerRadius::same(6),
+                    Stroke::new(1., c::SENSOR_ACTION_GOLD.gamma_multiply(0.6 * highlight)),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        if response.clicked() {
             actions.push(action);
         }
     }
@@ -1481,39 +1644,6 @@ pub fn draw_sensors(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Ac
             .auto_shrink([false, false])
             .max_height(body.height())
             .show(ui, |ui| {
-                for fan in &sv.cooling {
-                    sensor_reading_row(ui, fan);
-                }
-                for (id, title, readings) in [
-                    (
-                        "b3-board-voltage",
-                        if ru {
-                            "Напряжения платы"
-                        } else {
-                            "Board voltages"
-                        },
-                        &sv.board_voltages,
-                    ),
-                    (
-                        "b3-dimm-temperature",
-                        if ru {
-                            "Температуры модулей DIMM"
-                        } else {
-                            "DIMM temperatures"
-                        },
-                        &sv.dimm_temperatures,
-                    ),
-                ] {
-                    if !readings.is_empty() {
-                        egui::CollapsingHeader::new(title)
-                            .id_salt(id)
-                            .show(ui, |ui| {
-                                for reading in readings {
-                                    sensor_reading_row(ui, reading);
-                                }
-                            });
-                    }
-                }
                 let (header, _) =
                     ui.allocate_exact_size(vec2(body.width() - 10., 20.), egui::Sense::hover());
                 let header_painter = ui.painter();
@@ -1544,7 +1674,22 @@ pub fn draw_sensors(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Ac
                         &sv.power_state
                     });
                 }
-                for row in &sv.matrix {
+                let measured = |row: &&super::vm::SensorMatrixRow| {
+                    [&row.temp, &row.volt, &row.watt]
+                        .into_iter()
+                        .any(|cell| matches!(cell, SensorCell::Value { .. }))
+                };
+                let rows = sv
+                    .matrix
+                    .iter()
+                    .filter(measured)
+                    .chain(sv.matrix.iter().filter(|row| !measured(row)));
+                for (i, row) in rows.enumerate() {
+                    if i == 3 && !sv.cooling.is_empty() {
+                        for entry in sv.cooling.iter().take(2) {
+                            sensor_reading_row(ui, entry);
+                        }
+                    }
                     let (rr, response) =
                         ui.allocate_exact_size(vec2(body.width() - 10., 25.), egui::Sense::hover());
                     response.on_hover_text(&row.label);
@@ -1579,6 +1724,55 @@ pub fn draw_sensors(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Ac
                             style,
                             tone_color(tone),
                         );
+                    }
+                }
+                if sv.matrix.len() <= 3 {
+                    for entry in sv.cooling.iter().take(2) {
+                        sensor_reading_row(ui, entry);
+                    }
+                }
+                if sv.cooling.len() > 2 {
+                    ui.collapsing(
+                        if ru {
+                            "Остальное охлаждение"
+                        } else {
+                            "More cooling readings"
+                        },
+                        |ui| {
+                            for entry in sv.cooling.iter().skip(2) {
+                                sensor_reading_row(ui, entry);
+                            }
+                        },
+                    );
+                }
+                for (id, title, readings) in [
+                    (
+                        "b3-board-voltage",
+                        if ru {
+                            "Напряжения платы"
+                        } else {
+                            "Board voltages"
+                        },
+                        &sv.board_voltages,
+                    ),
+                    (
+                        "b3-dimm-temperature",
+                        if ru {
+                            "Температуры модулей DIMM"
+                        } else {
+                            "DIMM temperatures"
+                        },
+                        &sv.dimm_temperatures,
+                    ),
+                ] {
+                    if !readings.is_empty() {
+                        egui::CollapsingHeader::new(title)
+                            .id_salt(id)
+                            .show(ui, |ui| {
+                                for reading in readings {
+                                    sensor_reading_row(ui, reading);
+                                }
+                            });
                     }
                 }
                 ui.separator();
@@ -1699,306 +1893,9 @@ fn draw_sensor_read_indicator(p: &Painter, card: Rect, vm: &DashboardVm) {
 /// v1.0 SMART / Health: one compact column — the selected NVMe disk's key
 /// facts, then every ATA / SATA disk (HDDs included) with its read-only
 /// SMART health and temperature.
-pub fn draw_smart(ui: &mut Ui, o: Pos2, vm: &DashboardVm) {
-    let d = i18n::t(vm.lang);
-    let p = ui.painter().clone();
-    let rect = card(&p, o, l::SMART_CARD, d.smart_title);
-    let x = rect.left() + 21.0;
-    let pitch = 21.0;
-    let fit = ((rect.height() - 62.0) / pitch).floor().max(1.0) as usize;
-    let rows: Vec<InfoRow> = vm.smart.iter().take(fit).cloned().collect();
-    info_rows(
-        &p,
-        &rows,
-        x,
-        rect.top() + 54.0,
-        pitch,
-        190.0,
-        rect.right() - 16.0,
-    );
-}
+mod equipment;
+pub use equipment::{draw_crash, draw_smart};
 
-pub fn draw_crash(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>) {
-    use super::vm::StageMark;
-    let d = i18n::t(vm.lang);
-    let p = ui.painter().clone();
-    let rect = card(&p, o, l::CRASH_CARD, d.crash_title);
-    let x = rect.left() + 21.0;
-    paint::text_clipped(
-        &p,
-        x,
-        rect.top() + 58.0,
-        rect.width() - 42.0,
-        &vm.crash.headline,
-        t::BODY_STRONG,
-        tone_color(vm.crash.tone),
-    );
-    // v0.4.5 counts: unexpected shutdowns / BugCheck / dumps.
-    paint::text_clipped(
-        &p,
-        x,
-        rect.top() + 82.0,
-        rect.width() - 42.0,
-        &vm.crash.counts,
-        t::CAPTION,
-        c::TEXT_BODY,
-    );
-    let ru = vm.lang == crate::i18n::Language::Ru;
-    let installation = vm
-        .crash
-        .install
-        .as_ref()
-        .filter(|state| state.running || state.failed);
-    let phase = installation
-        .map(|state| (state.status.as_str(), vm.crash.debugger_tone))
-        .or_else(|| {
-            (!vm.crash.debugger_missing && !vm.crash.busy)
-                .then_some(vm.crash.outcome.as_ref())
-                .flatten()
-                .map(|(label, tone)| (label.as_str(), *tone))
-        })
-        .unwrap_or((&vm.crash.debugger, vm.crash.debugger_tone));
-    paint::text_clipped(
-        &p,
-        x,
-        rect.top() + 103.,
-        rect.width() - 42.,
-        phase.0,
-        t::CAPTION,
-        tone_color(phase.1),
-    );
-    let inner = Rect::from_min_max(
-        egui::pos2(x - 6.0, rect.top() + 116.0),
-        egui::pos2(rect.right() - 15.0, rect.bottom() - 58.0),
-    );
-    p.rect(
-        inner,
-        CornerRadius::same(5),
-        c::BG_CARD_INNER,
-        Stroke::new(1.0, c::BORDER_INNER),
-        StrokeKind::Inside,
-    );
-    if let Some(a) = &vm.crash.analysis {
-        // v1.0: LARGE indeterminate ring (no fake percentage), comparable in
-        // visual weight to the main progress ring, with the real stages.
-        let dia = (inner.height() - 30.0).min(160.0);
-        let center = egui::pos2(inner.left() + 24.0 + dia / 2.0, inner.center().y);
-        let r_mid = dia / 2.0 - 6.0;
-        paint::ring_track(&p, center, r_mid, 8.0, c::RING_TRACK);
-        let phase = if vm.animate {
-            ((vm.time * 140.0) % 360.0) as f32
-        } else {
-            0.0
-        };
-        let pulse = super::dashboard::running_stage_intensity(vm.time, vm.animate);
-        let sweep = 110.0;
-        paint::arc_band(&p, center, r_mid, 8.0, phase, phase + sweep, |deg| {
-            let k = ((deg - phase) / sweep).clamp(0.0, 1.0);
-            paint::intensity(c::BLUE_STATUS, (0.35 + 0.65 * k) * (0.75 + 0.25 * pulse))
-        });
-        if phase + sweep > 360.0 {
-            let rest = phase + sweep - 360.0;
-            paint::arc_band(&p, center, r_mid, 8.0, 0.0, rest, |deg| {
-                let k = ((deg + 360.0 - phase) / sweep).clamp(0.0, 1.0);
-                paint::intensity(c::BLUE_STATUS, (0.35 + 0.65 * k) * (0.75 + 0.25 * pulse))
-            });
-        }
-        paint::text(
-            &p,
-            center.x,
-            center.y - 2.0,
-            Align::Center,
-            d.crash_progress_title,
-            t::METRIC_SMALL,
-            c::TEXT_HEADLINE,
-        );
-        paint::text(
-            &p,
-            center.x,
-            center.y + 22.0,
-            Align::Center,
-            &a.elapsed,
-            t::RING_STATUS,
-            c::TEXT_SECONDARY,
-        );
-        let sx = center.x + dia / 2.0 + 28.0;
-        let mut sy = inner.top() + 26.0;
-        paint::text_clipped(
-            &p,
-            sx,
-            sy,
-            inner.right() - sx - 12.0,
-            &a.dump_label,
-            t::CAPTION,
-            c::TEXT_SECONDARY,
-        );
-        sy += 26.0;
-        for (label, mark) in &a.stages {
-            let (marker, col) = match mark {
-                // Glyphs present in Segoe UI (no tofu boxes).
-                StageMark::Done => ("●", c::GREEN_SUCCESS),
-                StageMark::Active => ("→", c::BLUE_STATUS),
-                StageMark::Pending => ("·", c::TEXT_MUTED),
-            };
-            paint::text(&p, sx, sy, Align::Min, marker, t::CAPTION, col);
-            paint::text(
-                &p,
-                sx + 20.0,
-                sy,
-                Align::Min,
-                label,
-                t::CAPTION,
-                match mark {
-                    StageMark::Active => c::TEXT_HEADLINE,
-                    StageMark::Done => c::TEXT_BODY,
-                    StageMark::Pending => c::TEXT_MUTED,
-                },
-            );
-            sy += 22.0;
-        }
-        if let Some(note) = &a.note {
-            paint::text_clipped(
-                &p,
-                sx,
-                sy + 6.0,
-                inner.right() - sx - 12.0,
-                note,
-                t::CAPTION,
-                c::YELLOW_WARNING,
-            );
-        }
-    } else {
-        let content = inner.shrink(12.);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-            ui.set_clip_rect(content);
-            egui::ScrollArea::vertical()
-                .id_salt("crash_summary_cards")
-                .max_height(content.height())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in &vm.crash.rows {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&row.value)
-                                    .size(14.)
-                                    .color(tone_color(row.tone)),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-        });
-    }
-    let y = rect.bottom() - 46.;
-    let mut left = rect.left() + 15.;
-    let installed = vm.crash.debugger_installed;
-    let installing = vm.crash.install.as_ref().is_some_and(|state| state.running);
-    let failed = vm.crash.install.as_ref().is_some_and(|state| state.failed);
-    let first = if installed {
-        if ru {
-            "Установлен"
-        } else {
-            "Installed"
-        }
-    } else if installing {
-        if ru {
-            "Установка…"
-        } else {
-            "Installing…"
-        }
-    } else if failed {
-        d.install_retry
-    } else {
-        d.crash_install
-    };
-    for (width, id, label, kind, enabled, action) in [
-        (
-            198.,
-            "crash_install",
-            first,
-            ButtonKind::Secondary,
-            installed || (vm.crash.debugger_missing && !installing && !vm.crash.busy),
-            if installed {
-                Action::ShowAnalyzerLog
-            } else {
-                Action::InstallAnalyzer
-            },
-        ),
-        (
-            93.,
-            "crash_details",
-            d.crash_details,
-            ButtonKind::Secondary,
-            vm.crash.has_details,
-            Action::ShowCrashDetails,
-        ),
-        (
-            218.,
-            "crash_folder",
-            if ru {
-                "Открыть папку отчёта"
-            } else {
-                "Open report folder"
-            },
-            ButtonKind::Secondary,
-            true,
-            Action::OpenFolder,
-        ),
-        (
-            207.,
-            "crash_analyze",
-            d.crash_analyze,
-            ButtonKind::Primary,
-            vm.crash.can_analyze && !vm.crash.busy && !installing,
-            Action::AnalyzeDumps,
-        ),
-    ] {
-        let area = Rect::from_min_size(egui::pos2(left, y), vec2(width, l::PAGE_ACTION_HEIGHT));
-        left += width + 10.;
-        if paint::button(
-            ui,
-            area,
-            id,
-            if installed && id == "crash_install" {
-                ""
-            } else {
-                label
-            },
-            kind,
-            enabled,
-            ButtonIcon::None,
-            t::BUTTON_TEXT_SMALL,
-        )
-        .clicked()
-        {
-            actions.push(action);
-        }
-        if installed && id == "crash_install" {
-            let icon_x = if ru {
-                area.center().x - 40.
-            } else {
-                area.center().x - 31.
-            };
-            paint::icon_check_ring(
-                &p,
-                egui::pos2(icon_x, area.center().y),
-                11.,
-                c::GREEN_SUCCESS,
-            );
-            paint::text(
-                &p,
-                area.center().x + 7.,
-                area.center().y + 5.,
-                Align::Center,
-                label,
-                t::BUTTON_TEXT_SMALL,
-                c::GREEN_SUCCESS,
-            );
-        }
-    }
-}
-
-/// Benchmark Test 1 / Test 2 blocks inside the SSD result frame.
 pub fn draw_test_blocks(
     p: &Painter,
     frame: Rect,
@@ -2282,17 +2179,45 @@ fn draw_bios_row(
     card: Rect,
     value: &str,
     vm: &super::vm::BiosVm,
+    lang: i18n::Language,
     actions: &mut Vec<Action>,
 ) {
     let p = ui.painter().clone();
     let center = egui::pos2(card.right() - 23.0, card.bottom() - 16.0);
-    let button =
-        paint::round_refresh_button(ui, center, l::CRYPTO_RECHECK_D, "bios_recheck", vm.enabled);
-    if button.clicked() {
-        actions.push(Action::CheckBios)
+    let bounds = Rect::from_center_size(center, vec2(30., 30.));
+    let tip = if lang == i18n::Language::Ru {
+        "Проверить обновление BIOS"
+    } else {
+        "Check for BIOS updates"
+    };
+    let button = ui.interact(
+        bounds,
+        ui.id().with("bios_recheck"),
+        if vm.enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, vm.enabled, tip));
+    if vm.enabled && button.hovered() {
+        p.rect_filled(bounds.shrink(1.), 6, c::BUTTON_SECONDARY_HOVER);
     }
-    button.on_hover_text("Проверить обновление BIOS");
-    let right = center.x - l::CRYPTO_RECHECK_D / 2.0 - 7.0;
+    paint::icon_refresh(
+        &p,
+        center,
+        13.5,
+        if vm.enabled {
+            c::BLUE_ACCENT
+        } else {
+            c::TEXT_MUTED
+        },
+    );
+    paint::action_focus(&p, bounds, &button, 6);
+    if button.on_hover_text(tip).clicked() && vm.enabled {
+        actions.push(Action::CheckBios);
+    }
+    let right = bounds.left() - 7.0;
     let x = card.left() + 21.0;
     let font = egui::FontId::proportional(14.2);
     let value_g = p.layout_no_wrap(value.into(), font.clone(), c::IDENT_BIOS);
@@ -2437,7 +2362,7 @@ mod bios_layout_tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    draw_bios_row(ui, card, value, &vm, &mut Vec::new())
+                    draw_bios_row(ui, card, value, &vm, i18n::Language::Ru, &mut Vec::new())
                 });
                 out.textures_delta.clear();
                 let text: Vec<_> = out

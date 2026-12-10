@@ -11,8 +11,10 @@ public static class WinDiagThumbnailCleanup {
  [StructLayout(LayoutKind.Sequential)]struct Info {public uint Attributes,CreateLo,CreateHi,AccessLo,AccessHi,WriteLo,WriteHi,Volume,SizeHi,SizeLo,Links,IndexHi,IndexLo;}
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern SafeFileHandle CreateFile(string p,uint access,uint share,IntPtr sa,uint disposition,uint flags,IntPtr template);
  [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
+ [StructLayout(LayoutKind.Sequential)]struct StandardInfo {public long AllocationSize,EndOfFile;public uint Links;public byte DeletePending,Directory;}
+ [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,out StandardInfo info,uint size);
  [DllImport("kernel32.dll",SetLastError=true)]static extern bool SetFileInformationByHandle(SafeFileHandle h,int kind,ref int info,uint size);
- public sealed class Item {public string Path,Hash,Identity;public long Bytes;public bool Deleted;}
+ public sealed class Item {public string Path,Hash,Identity;public long Bytes;public long? AllocatedBytes;public bool Deleted;}
  static Info Get(SafeFileHandle h){Info i;if(!GetFileInformationByHandle(h,out i))throw new Win32Exception();return i;}
  static SafeFileHandle Open(string path,uint access,uint flags){var h=CreateFile(path,access,1,IntPtr.Zero,3,flags,IntPtr.Zero);if(h.IsInvalid){h.Dispose();throw new Win32Exception();}return h;}
  static string Hex(byte[] b){return BitConverter.ToString(b).Replace("-","");}
@@ -50,7 +52,12 @@ public static class WinDiagThumbnailCleanup {
      byte[] magic=new byte[4];if(stream.Read(magic,0,4)!=4||System.Text.Encoding.ASCII.GetString(magic)!="CMMM")throw new IOException("Unknown cache format");
      stream.Position=0;string hash;using(var sha=SHA256.Create())hash=Hex(sha.ComputeHash(stream));
      string identity=i.Volume.ToString("X8")+":"+i.IndexHi.ToString("X8")+i.IndexLo.ToString("X8");
-     var result=new Item{Path=path,Hash=hash,Identity=identity,Bytes=size,Deleted=false};
+     // FILE_STANDARD_INFO reports allocated storage on the same verified handle.
+     StandardInfo standard;
+     long? allocated=null;
+     if(GetFileInformationByHandleEx(h,1,out standard,(uint)Marshal.SizeOf(typeof(StandardInfo))) &&
+        standard.EndOfFile==size && standard.AllocationSize>=0)allocated=standard.AllocationSize;
+     var result=new Item{Path=path,Hash=hash,Identity=identity,Bytes=size,AllocatedBytes=allocated,Deleted=false};
      if(delete){if(hash!=expectedHash||identity!=expectedIdentity)throw new IOException("Stale selected file");int disposition=1;if(!SetFileInformationByHandle(h,4,ref disposition,4))throw new Win32Exception();result.Deleted=true;}
      return result;
     }

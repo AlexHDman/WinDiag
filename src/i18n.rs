@@ -811,7 +811,7 @@ pub static RU: Dict = Dict {
         "Антивирус и Defender",
         "SFC /verifyonly",
         "DISM /ScanHealth",
-        "CHKDSK (только чтение)",
+        "CHKDSK /scan",
         "BIOS / Драйверы / Firmware",
     ],
     stage_scope: [
@@ -827,7 +827,7 @@ pub static RU: Dict = Dict {
         "Microsoft Defender: состояние и обнаружения",
         "SFC /verifyonly: целостность системных файлов (без исправления)",
         "DISM /ScanHealth: хранилище компонентов (без исправления)",
-        "CHKDSK /scan: файловая система (только чтение)",
+        "CHKDSK — онлайн-проверка NTFS. Проверка структуры файловой системы без отключения тома.",
         "BIOS, драйверы и микропрограммы",
     ],
     stage_window_title_fmt: "Этап {n} — {name}",
@@ -861,7 +861,7 @@ pub static RU: Dict = Dict {
     stage_error: "Ошибка",
     stage_more_suffix: "— «Подробнее»",
 
-    driver_title: "ПРОВЕРКА ДРАЙВЕРОВ",
+    driver_title: "ДРАЙВЕРЫ И КОНФЛИКТЫ",
     driver_details_button: "Подробнее",
     driver_running: "Проверка драйверов выполняется…",
     driver_readonly_note: "Только чтение: PnP, драйверы, журналы Windows.",
@@ -1079,7 +1079,7 @@ pub static RU: Dict = Dict {
     smart_reading: "Чтение…",
     smart_sata_disks: "Диски SATA",
     smart_sata_na: "SMART недоступен (SATA): нет данных, не отказ",
-    crash_title: "АНАЛИЗ BSOD / ДАМПОВ ПАМЯТИ",
+    crash_title: "Аварии Windows",
     crash_none: "Голубых экранов не обнаружено",
     crash_incomplete: "Сбоев не найдено, но часть источников не прочитана",
     crash_no_dump: "BugCheck обнаружен, dump не найден.",
@@ -1177,7 +1177,7 @@ pub static RU: Dict = Dict {
     journal_retest_scheduled_fmt: "SSD / NVMe: замер нестабилен — через {s} с будет выполнен один контрольный повтор.",
     journal_retest_started: "SSD / NVMe: контрольный повтор запущен.",
     journal_storage_assessment_fmt: "Оценка накопителя ({disk}): {state}",
-    driver_details_title: "Проверка драйверов — подробности",
+    driver_details_title: "Драйверы и конфликты",
     driver_popup_running: "Проверка выполняется…",
     driver_popup_retry: "Повторить проверку",
     driver_popup_run: "Запустить проверку",
@@ -1429,7 +1429,7 @@ pub static RU: Dict = Dict {
     crypto_rehash_warning: "ReHash ИЗМЕНЯЕТ СИСТЕМУ: cpverify -rm пересчитает и сохранит эталонные хэши файлов CryptoPro CSP. После завершения состояние будет проверено повторно (cpverify -rv).",
     crypto_rehash_confirm_yes: "Да, выполнить ReHash",
     confirm_cancel: "Отмена",
-    driver_check_button: "Проверка",
+    driver_check_button: "Проверить",
     driver_history_title: "Журнал проверок",
     driver_history_copy: "Копировать",
     driver_history_save: "Сохранить отчёт",
@@ -1568,7 +1568,7 @@ pub static EN: Dict = Dict {
         "Microsoft Defender: state and detections",
         "SFC /verifyonly: system file integrity (no repair)",
         "DISM /ScanHealth: component store (no repair)",
-        "CHKDSK /scan: file system (read-only)",
+        "CHKDSK — NTFS online scan. Checks the file system structure without dismounting the volume.",
         "BIOS, drivers and firmware",
     ],
     stage_window_title_fmt: "Stage {n} — {name}",
@@ -1602,7 +1602,7 @@ pub static EN: Dict = Dict {
     stage_error: "Error",
     stage_more_suffix: "— \"Details\"",
 
-    driver_title: "DRIVER CHECK",
+    driver_title: "DRIVERS AND CONFLICTS",
     driver_details_button: "Details",
     driver_running: "Driver check running…",
     driver_readonly_note: "Read-only: PnP, drivers, Windows logs.",
@@ -1820,7 +1820,7 @@ pub static EN: Dict = Dict {
     smart_reading: "Reading…",
     smart_sata_disks: "SATA / HDD disks",
     smart_sata_na: "SMART not available (SATA): no data, not a failure",
-    crash_title: "BSOD / CRASH DUMP ANALYSIS",
+    crash_title: "Windows failures",
     crash_none: "No blue screens detected",
     crash_incomplete: "No crashes found, but some sources were not readable",
     crash_no_dump: "BugCheck detected, dump not found.",
@@ -1918,7 +1918,7 @@ pub static EN: Dict = Dict {
     journal_retest_scheduled_fmt: "SSD / NVMe: benchmark unstable — one confirmation retest in {s} s.",
     journal_retest_started: "SSD / NVMe: confirmation retest started.",
     journal_storage_assessment_fmt: "Storage assessment ({disk}): {state}",
-    driver_details_title: "Driver Check — Details",
+    driver_details_title: "Drivers and Conflicts",
     driver_popup_running: "Check in progress…",
     driver_popup_retry: "Retry check",
     driver_popup_run: "Run check",
@@ -2282,6 +2282,14 @@ pub fn load(exe_dir: &std::path::Path) -> Language {
 /// Best-effort save; a read-only portable medium or a locked file must
 /// never surface as an application error, so any failure is silently
 /// ignored (the language simply won't persist for the next launch).
+pub(crate) fn load_at_startup(profile: &std::path::Path, portable: &std::path::Path) -> Language {
+    if profile.join("WinStateDiag.lang").exists() {
+        load(profile)
+    } else {
+        load(portable)
+    }
+}
+
 pub fn save(exe_dir: &std::path::Path, lang: Language) {
     let _ = std::fs::write(pref_path(exe_dir), lang.code());
 }
@@ -2515,6 +2523,7 @@ mod tests {
             "SFC",
             "DISM",
             "CHKDSK",
+            "NTFS",
             "STABLE",
             "ACCEPT",
             "UNSTABLE",
@@ -2664,7 +2673,7 @@ mod tests {
             (d.stage_short[2], "Устройства и драйверы"),
             (d.stage_short[3], "События системы"),
             (d.stage_short[4], "Теневые копии"),
-            (d.driver_title, "ПРОВЕРКА ДРАЙВЕРОВ"),
+            (d.driver_title, "ДРАЙВЕРЫ И КОНФЛИКТЫ"),
             (d.driver_details_button, "Подробнее"),
             (d.driver_status_warning, "Внимание"),
             (d.driver_status_problem, "Проблема"),
@@ -2762,7 +2771,7 @@ mod tests {
             (d.stage_short[2], "Devices and drivers"),
             (d.stage_short[3], "System events"),
             (d.stage_short[4], "Shadow copies"),
-            (d.driver_title, "DRIVER CHECK"),
+            (d.driver_title, "DRIVERS AND CONFLICTS"),
             (d.driver_details_button, "Details"),
             (d.driver_status_warning, "Warning"),
             (d.driver_status_problem, "Problem"),

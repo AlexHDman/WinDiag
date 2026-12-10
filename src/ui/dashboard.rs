@@ -12,7 +12,7 @@ use crate::engine::{DeepChecks, DiagnosticMode};
 use crate::i18n;
 use egui::{
     Align, Color32, CornerRadius, Margin, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, vec2,
+    UiBuilder, pos2, vec2,
 };
 
 /// Mutable values edited directly by widgets (all UI-side state).
@@ -61,36 +61,32 @@ pub fn draw(
     ctl: &mut Controls<'_>,
     actions: &mut Vec<Action>,
 ) {
+    draw_content(ui, origin, vm, ctl, actions);
+    let area = if matches!(vm.page, Page::Repair | Page::Maintenance) {
+        ui.ctx().content_rect()
+    } else {
+        Rect::from_min_size(
+            origin,
+            vec2(super::tokens::CANVAS_W, super::satin::HEADER_HEIGHT),
+        )
+    };
+    draw_satin_header(ui, area, vm, actions);
+}
+
+pub(crate) fn draw_content(
+    ui: &mut Ui,
+    origin: Pos2,
+    vm: &DashboardVm,
+    ctl: &mut Controls<'_>,
+    actions: &mut Vec<Action>,
+) {
+    if matches!(vm.page, Page::Repair | Page::Maintenance) {
+        return;
+    }
     let o = origin;
     let canvas = Rect::from_min_size(o, vec2(super::tokens::CANVAS_W, super::tokens::CANVAS_H));
     ui.painter()
-        .rect_filled(canvas, CornerRadius::ZERO, c::BG_ROOT);
-
-    // v0.4.4: common header (title, Start, page tabs, RU/EN, EXPC) and two
-    // pages. Existing cards are reused unchanged, placed by origin shift.
-    draw_header(ui, o, vm);
-    let about_rect = Rect::from_min_size(o + vec2(390., 8.), vec2(150., 27.));
-    if paint::button(
-        ui,
-        about_rect,
-        "about_header",
-        if vm.lang == crate::i18n::Language::Ru {
-            "О программе"
-        } else {
-            "About"
-        },
-        ButtonKind::Secondary,
-        true,
-        ButtonIcon::None,
-        t::BUTTON_TEXT_SMALL,
-    )
-    .clicked()
-    {
-        actions.push(Action::About);
-    }
-    draw_language_switch(ui, o, vm, actions);
-    draw_start(ui, o, vm, actions);
-    super::pages::draw_tabs(ui, o, vm, actions);
+        .rect_filled(canvas, CornerRadius::ZERO, super::satin::ROOT);
     // v1.0: every body card of BOTH pages (and the status bar) sits
     // BODY_SHIFT lower, so the full EXPC logo has room in the header.
     let o = body_origin(o);
@@ -117,14 +113,14 @@ pub fn draw(
             draw_overall(ui, o, vm, actions);
             super::pages::draw_stages_table(ui, o, vm, actions);
         }
-        Page::Repair => {}
+        Page::Repair | Page::Maintenance => {}
         Page::Hardware => {
             draw_hardware(ui, shift(l::HW_HARDWARE_SHIFT), vm, ctl, actions);
             super::pages::draw_system_state(ui, o, vm);
             super::pages::draw_sensors(ui, o, vm, actions);
             // v0.4.5: Driver Audit and the report action live on the
             // Diagnostics page only (no duplicated cards).
-            super::pages::draw_smart(ui, o, vm);
+            super::pages::draw_smart(ui, o, vm, actions);
             draw_ssd(ui, shift(l::HW_SSD_SHIFT), vm, ctl, actions);
             super::pages::draw_crash(ui, o, vm, actions);
         }
@@ -132,7 +128,9 @@ pub fn draw(
     // v1.1: compact yellow block indices (A1… / B1…) on top of the cards.
     let p = ui.painter().clone();
     for (index, rect) in block_index_rects(o, vm.page) {
-        draw_block_index(&p, rect, &index);
+        if index != "B6" {
+            draw_block_index(&p, rect, &index);
+        }
     }
     draw_status_bar(ui, o, vm);
 }
@@ -169,7 +167,7 @@ pub fn block_rects(o: Pos2, page: Page) -> Vec<(BlockId, Rect)> {
             (BlockId::Overall, at(l::OVERALL_CARD, none)),
             (BlockId::ExpcStages, at(l::STAGE_TABLE_CARD, none)),
         ],
-        Page::Repair => Vec::new(),
+        Page::Repair | Page::Maintenance => Vec::new(),
         Page::Hardware => vec![
             (
                 BlockId::HardwareReport,
@@ -190,6 +188,7 @@ pub fn block_index_rects(o: Pos2, page: Page) -> Vec<(String, Rect)> {
         Page::Diagnostics => 'A',
         Page::Hardware => 'B',
         Page::Repair => 'C',
+        Page::Maintenance => 'D',
     };
     block_rects(o, page)
         .into_iter()
@@ -245,14 +244,16 @@ fn draw_legacy_cards(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<A
 /// replacing the earlier green; inactive stays subdued blue/cyan. Clicking
 /// pushes `Action::SetLanguage`; the whole GUI re-reads `vm.lang` on the
 /// very next frame, no restart or window recreation involved.
-fn draw_language_switch(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>) {
+fn draw_language_switch_at(
+    ui: &mut Ui,
+    rects: [Rect; 2],
+    vm: &DashboardVm,
+    actions: &mut Vec<Action>,
+    measured: bool,
+) {
     let p = ui.painter().clone();
-    let pairs = [
-        (i18n::Language::Ru, "RU", l::LANG_BUTTON_RU),
-        (i18n::Language::En, "EN", l::LANG_BUTTON_EN),
-    ];
-    for (lang, label, rect_tok) in pairs {
-        let rect = r(o, rect_tok);
+    let pairs = [(i18n::Language::Ru, "RU"), (i18n::Language::En, "EN")];
+    for ((lang, label), rect) in pairs.into_iter().zip(rects) {
         let active = vm.lang == lang;
         let (border, text_col) = lang_button_colors(active);
         p.rect(
@@ -272,6 +273,26 @@ fn draw_language_switch(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Ve
             text_col,
         );
         let resp = ui.interact(rect, egui::Id::new(("lang_switch", label)), Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+        });
+        paint::action_focus(ui.painter(), rect, &resp, 5);
+        if measured {
+            let (node, intent) = if lang == i18n::Language::Ru {
+                ("header.ru", "language.ru")
+            } else {
+                ("header.en", "language.en")
+            };
+            crate::repair_layout::record(
+                ui,
+                node,
+                resp.rect,
+                Some(intent),
+                Some(label),
+                Some(true),
+                Some(active),
+            );
+        }
         if resp.clicked() && !active {
             actions.push(Action::SetLanguage(lang));
         }
@@ -315,37 +336,198 @@ pub(crate) fn expc_header_logo(ctx: &egui::Context) -> egui::TextureHandle {
 // Header
 // ---------------------------------------------------------------------------
 
-fn draw_header(ui: &mut Ui, o: Pos2, vm: &DashboardVm) {
+pub(crate) fn draw_satin_header(
+    ui: &mut Ui,
+    area: Rect,
+    vm: &DashboardVm,
+    actions: &mut Vec<Action>,
+) {
+    use super::satin::{self, Icon};
     let d = i18n::t(vm.lang);
-    let p = ui.painter();
-    paint::icon_pulse(p, r(o, l::HEADER_ICON), c::BLUE_ACCENT);
-    paint::text(
-        p,
-        mx(o, l::APP_TITLE_X),
-        my(o, l::APP_TITLE_BASELINE),
-        Align::Min,
+    let ru = vm.lang == i18n::Language::Ru;
+    let origin = area.min;
+    let width = area.width();
+    let scale = (width / 1359.).min(1.);
+    let x = |p: f32| origin.x + p * width;
+    let placed = |at: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(pos2(x(at), origin.y + y), vec2(w, h))
+    };
+    let full = Rect::from_min_size(origin, vec2(width, satin::HEADER_HEIGHT));
+    ui.painter().rect_filled(full, 0, satin::ROOT);
+    crate::repair_layout::record(ui, "header", full, None, None, None, None);
+    let p = ui.painter().clone();
+    paint::icon_pulse(&p, placed(0.019, 17., 63. * scale, 64.), c::BLUE_ACCENT);
+    satin::label(
+        &p,
         d.app_title,
-        t::APP_TITLE,
-        c::TEXT_HEADLINE,
-    );
-    paint::text(
-        p,
-        mx(o, l::APP_TITLE_X),
-        my(o, l::APP_SUBTITLE_BASELINE),
+        Rect::from_min_max(
+            pos2(x(0.082), origin.y + 15.),
+            pos2(x(0.234), origin.y + 58.),
+        ),
+        (37. * scale).max(23.),
+        t::Weight::Bold,
+        satin::TEXT,
         Align::Min,
-        d.header_subtitle,
-        t::APP_SUBTITLE,
-        c::TEXT_SUBTITLE,
     );
-    // v0.3.6 Visual Master alignment (§3): the old bilingual slogan is
-    // removed entirely (in both languages) and replaced by the EXPC
-    // wordmark + emblem, placed top-right after the compact RU/EN switch.
+    satin::label(
+        &p,
+        d.header_subtitle,
+        Rect::from_min_max(
+            pos2(x(0.082), origin.y + 57.),
+            pos2(x(0.407), origin.y + 86.),
+        ),
+        (20. * scale).max(13.),
+        t::Weight::Regular,
+        satin::CYAN,
+        Align::Min,
+    );
+    let size = 39. * scale;
+    let id = ui.id();
+    let rect = |n: usize| {
+        placed(
+            0.239 + 0.035 * n as f32 + if n > 0 { 0.018 } else { 0. },
+            16.,
+            size,
+            36.,
+        )
+    };
+    let ps = if ru {
+        "Запустить PowerShell от имени администратора"
+    } else {
+        "Open PowerShell as administrator"
+    };
+    let shell_hint = vm
+        .shell_hint
+        .as_ref()
+        .map_or_else(|| ps.to_owned(), |label| format!("{ps}\n{label}"));
+    if satin::button(
+        ui,
+        rect(0),
+        id.with("admin_powershell"),
+        "",
+        Some(Icon::Terminal),
+        true,
+        satin::ARCHIVE,
+        15.,
+    )
+    .on_hover_text(shell_hint)
+    .clicked()
+    {
+        actions.push(Action::OpenPowerShell);
+    }
+    if satin::button(
+        ui,
+        placed(0.270, 16., 24. * scale, 36.),
+        egui::Id::new("shell_version_button"),
+        "",
+        Some(Icon::Down),
+        true,
+        satin::ARCHIVE,
+        15.,
+    )
+    .on_hover_text(if ru {
+        "Выбрать PowerShell"
+    } else {
+        "Choose PowerShell"
+    })
+    .clicked()
+    {
+        actions.push(Action::OpenPowerShellOptions);
+    }
+    let about = if ru { "О программе" } else { "About" };
+    let info = satin::button(
+        ui,
+        rect(1),
+        id.with("about_header"),
+        "",
+        Some(Icon::Info),
+        true,
+        satin::Surface {
+            border: satin::INFO,
+            ..satin::TOOL
+        },
+        15.,
+    )
+    .on_hover_text(about);
+    if info.clicked() {
+        actions.push(Action::About);
+    }
+    crate::repair_layout::record(
+        ui,
+        "header.about",
+        info.rect,
+        Some("app.about"),
+        Some(about),
+        Some(true),
+        None,
+    );
+    let settings = if ru { "Настройки" } else { "Settings" };
+    if satin::button(
+        ui,
+        rect(2),
+        id.with("settings"),
+        "",
+        Some(Icon::Gear),
+        true,
+        satin::TOOL,
+        15.,
+    )
+    .on_hover_text(settings)
+    .clicked()
+    {
+        actions.push(Action::OpenSettings);
+    }
+    let login = if ru { "Вход" } else { "Access" };
+    let login_tooltip = if ru {
+        "Пароль и доверенные компьютеры"
+    } else {
+        "Password and trusted computers"
+    };
+    if satin::button(
+        ui,
+        placed(0.362, 16., 66. * scale, 36.),
+        id.with("owner_access"),
+        login,
+        None,
+        true,
+        satin::GREEN,
+        16. * scale + 1.,
+    )
+    .on_hover_text(login_tooltip)
+    .clicked()
+    {
+        actions.push(Action::OpenAccess);
+    }
+    let start = Rect::from_min_max(
+        pos2(x(0.419), origin.y + 17.),
+        pos2(x(0.732), origin.y + 76.),
+    );
+    draw_start_at(ui, start, vm, actions, true);
+    let lang = 44. * scale;
+    draw_language_switch_at(
+        ui,
+        [placed(0.749, 20., lang, 27.), placed(0.749, 52., lang, 27.)],
+        vm,
+        actions,
+        true,
+    );
     let logo = expc_header_logo(ui.ctx());
+    let logo_width = width * 0.187;
+    let logo_size = vec2(
+        logo_width,
+        logo_width * EXPC_HEADER_LOGO_DIM[1] as f32 / EXPC_HEADER_LOGO_DIM[0] as f32,
+    );
     p.image(
         logo.id(),
-        r(o, l::EXPC_HEADER_LOGO),
-        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Rect::from_center_size(pos2(x(0.894), origin.y + 51.), logo_size),
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
+    );
+    super::pages::draw_tabs_at(ui, satin::tab_rects(full), vm, actions, true);
+    p.hline(
+        (origin.x + 12.)..=(full.right() - 12.),
+        full.bottom() - 2.,
+        Stroke::new(1., c::BORDER_NORMAL),
     );
 }
 
@@ -983,6 +1165,7 @@ fn draw_stages(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>
                 let da = if row.active { d + 2.0 } else { d };
                 paint::icon_radio_active(&p, icon_c, da, c::BLUE_STAGE)
             }
+            RowState::Partial => paint::icon_ring(&p, icon_c, d, c::YELLOW_WARNING),
             RowState::Pending => paint::icon_ring(&p, icon_c, d, c::PENDING),
             RowState::Skipped => paint::icon_ring(&p, icon_c, d, c::RADIO_UNSELECTED),
             RowState::Error => paint::icon_error(&p, icon_c, d),
@@ -996,6 +1179,7 @@ fn draw_stages(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>
                 RowState::Running => c::TEXT_STAGE_RUNNING,
                 RowState::Pending => c::TEXT_STAGE_PENDING,
                 RowState::Skipped => c::TEXT_MUTED,
+                RowState::Partial => c::YELLOW_WARNING,
                 RowState::Error => c::RED_ERROR,
             }
         };
@@ -1040,7 +1224,7 @@ fn draw_stages(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>
                 row.fraction,
                 if vm.animate { Some(vm.time) } else { None },
             ),
-            RowState::Error => (BAR_STAGE, Some(1.0), None),
+            RowState::Partial | RowState::Error => (BAR_STAGE, None, None),
             RowState::Pending | RowState::Skipped => (BAR_STAGE_PENDING, None, None),
         };
         paint::progress_bar(&p, bar, style, fraction, fill, anim);
@@ -1135,6 +1319,7 @@ pub(crate) fn stage_bar_color(state: RowState, time: f64, animate: bool) -> Colo
         }
         RowState::Done => paint::intensity(c::GREEN_PROGRESS, c::STAGE_DONE_INTENSITY),
         RowState::Error => c::RED_ERROR,
+        RowState::Partial => c::YELLOW_WARNING,
         RowState::Pending | RowState::Skipped => c::BLUE_STAGE,
     }
 }
@@ -1238,7 +1423,7 @@ fn draw_drivers(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action
         d.driver_title,
         t::TITLE_DRIVERS,
     );
-    let details_enabled = !matches!(vm.drivers, DriversVm::Running);
+    let details_enabled = true;
     // v1.1 «Проверка»: manual re-check of this module only (never two).
     if paint::button(
         ui,
@@ -1320,14 +1505,7 @@ fn draw_drivers(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action
                 egui::pos2(mx(o, l::DRIVER_NAME_X), row_b(2) - 8.0),
                 vec2(mx(o, l::DRIVER_ROW_RIGHT_X) - mx(o, l::DRIVER_NAME_X), 10.0),
             );
-            paint::progress_bar(
-                &p,
-                bar,
-                BAR_STAGE,
-                None,
-                c::BLUE_STAGE,
-                if vm.animate { Some(vm.time) } else { None },
-            );
+            crate::ui::spectrum::paint(ui, bar, vm.drivers_fraction, c::BLUE_STAGE);
         }
         DriversVm::Unavailable(_) | DriversVm::NotRun => {
             let (title, note) = match &vm.drivers {
@@ -1358,15 +1536,24 @@ fn draw_drivers(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action
             more,
             alert,
             ok_line,
+            audit_summary,
             ..
         } => {
-            let max_rows = if *more > 0 {
-                l::DRIVER_ROWS_MAX - 1
-            } else {
-                l::DRIVER_ROWS_MAX
-            };
+            let offset = usize::from(audit_summary.is_some());
+            if let Some(summary) = audit_summary {
+                paint::text_clipped(
+                    &p,
+                    mx(o, l::DRIVER_ROW_LEFT_X + 11.0),
+                    row_b(0),
+                    l::DRIVER_ROW_RIGHT_X - l::DRIVER_ROW_LEFT_X - 15.0,
+                    summary,
+                    t::CAPTION,
+                    c::TEXT_SECONDARY,
+                );
+            }
+            let max_rows = l::DRIVER_ROWS_MAX - offset - usize::from(*more > 0);
             for (k, row) in rows.iter().take(max_rows).enumerate() {
-                let b = row_b(k);
+                let b = row_b(k + offset);
                 let cy = b - 5.5;
                 paint::icon_device(
                     &p,
@@ -1430,7 +1617,7 @@ fn draw_drivers(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action
                     .on_hover_text(&row.tooltip);
             }
             if *more > 0 {
-                let b = row_b(max_rows);
+                let b = row_b(max_rows + offset);
                 paint::text(
                     &p,
                     mx(o, l::DRIVER_NAME_X),
@@ -1675,14 +1862,19 @@ fn draw_result(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>
     }
 }
 
-fn draw_start(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>) {
+fn draw_start_at(
+    ui: &mut Ui,
+    full: Rect,
+    vm: &DashboardVm,
+    actions: &mut Vec<Action>,
+    measured: bool,
+) {
     let d = i18n::t(vm.lang);
-    let tabs = super::pages::page_tab_rects(o, d);
-    let old = r(o, l::START_BUTTON);
-    let full = Rect::from_min_max(
-        egui::pos2(tabs[0].left(), old.top()),
-        egui::pos2(tabs[2].right(), old.bottom()),
-    );
+    let style = if measured {
+        crate::repair_layout::style((full.width() / 25.).clamp(12., 20.), t::Weight::Regular)
+    } else {
+        t::BUTTON_TEXT_LARGE
+    };
     // While EXPC runs, a compact square Stop button takes the right end of
     // the start button's own slot (no other element moves).
     let rect = if vm.stop_enabled {
@@ -1713,18 +1905,28 @@ fn draw_start(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>)
     };
     match vm.start {
         StartVm::Start { enabled } => {
-            if paint::button(
+            let button = super::satin::button(
                 ui,
                 rect,
-                "start",
+                ui.id().with("start"),
                 d.start_button,
-                ButtonKind::Primary,
+                Some(super::satin::Icon::Play),
                 enabled,
-                ButtonIcon::Play,
-                t::BUTTON_TEXT_LARGE,
-            )
-            .clicked()
-            {
+                super::satin::BLUE,
+                style.size.clamp(14., 23.),
+            );
+            if measured {
+                crate::repair_layout::record(
+                    ui,
+                    "header.diagnose",
+                    button.rect,
+                    Some("app.start_diagnostic"),
+                    Some(d.start_button),
+                    Some(enabled),
+                    None,
+                );
+            }
+            if button.clicked() {
                 actions.push(Action::Start);
             }
         }
@@ -1737,7 +1939,7 @@ fn draw_start(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>)
                 ButtonKind::Primary,
                 false,
                 ButtonIcon::None,
-                t::BUTTON_TEXT_LARGE,
+                style,
             );
         }
         StartVm::NewDiagnostic => {
@@ -1749,7 +1951,7 @@ fn draw_start(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>)
                 ButtonKind::Primary,
                 true,
                 ButtonIcon::Play,
-                t::BUTTON_TEXT_LARGE,
+                style,
             )
             .clicked()
             {
@@ -2412,7 +2614,27 @@ fn draw_ssd(
         mx(o, l::SSD_SUBTITLE_X),
         my(o, l::SSD_SUBTITLE_BASELINE),
         mx(o, l::SSD_CARD[0] + l::SSD_CARD[2]) - 16.0 - mx(o, l::SSD_SUBTITLE_X),
-        if disk_count == 0 {
+        if disk_count == 0
+            && vm
+                .drives
+                .rows
+                .iter()
+                .any(|row| matches!(row.media, "SSD" | "M.2"))
+        {
+            if vm.lang == crate::i18n::Language::Ru {
+                "Нет доступных томов для теста SSD / NVMe."
+            } else {
+                "No available test volumes for the detected SSDs."
+            }
+        } else if disk_count == 0 && vm.drives.error {
+            vm.drives.status
+        } else if disk_count == 0 && (vm.drives.loading || !vm.drives.has_snapshot) {
+            if vm.lang == crate::i18n::Language::Ru {
+                "Ожидаем инвентарь накопителей."
+            } else {
+                "Waiting for drive inventory."
+            }
+        } else if disk_count == 0 {
             d.ssd_none_detected
         } else {
             d.ssd_subtitle
@@ -2435,7 +2657,17 @@ fn draw_ssd(
                 vm.ssd_controls_enabled,
                 actions,
             ),
-            None => draw_empty_slot(&p, *rect, d.ssd_empty_slot),
+            None if disk_count == 0
+                && vm.drives.has_snapshot
+                && !vm
+                    .drives
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.media, "SSD" | "M.2")) =>
+            {
+                draw_empty_slot(&p, *rect, d.ssd_empty_slot)
+            }
+            None => {}
         }
     }
     if disk_count > 4 {
@@ -2481,7 +2713,24 @@ fn draw_ssd(
     let selected_disk = vm.ssd_disks.get(vm.ssd_selected);
     let rc = mpos(o, l::READ_RING_CENTER[0], l::READ_RING_CENTER[1]);
     let wc = mpos(o, l::WRITE_RING_CENTER[0], l::WRITE_RING_CENTER[1]);
-    let temp_note = [d.ssd_temp_note_line1, d.ssd_temp_note_line2];
+    let free_note = selected_disk.and_then(|disk| {
+        disk.free_bytes.map(|free| {
+            let gib = free as f64 / (1024_f64 * 1024. * 1024.);
+            if vm.lang == i18n::Language::Ru {
+                format!("Том {} · свободно {:.1} ГиБ", disk.drive_letter, gib).replace('.', ",")
+            } else {
+                format!("Volume {} · {:.1} GiB free", disk.drive_letter, gib)
+            }
+        })
+    });
+    let temp_note = [
+        free_note.as_deref().unwrap_or(d.ssd_temp_note_line1),
+        match (free_note.is_some(), vm.lang) {
+            (true, i18n::Language::Ru) => "Тестовый файл удаляется после проверки.",
+            (true, i18n::Language::En) => "The test file is removed after completion.",
+            _ => d.ssd_temp_note_line2,
+        },
+    ];
     let placeholder_rings = |p: &Painter| {
         dual_ring(
             p,
@@ -2515,7 +2764,10 @@ fn draw_ssd(
     // The disk is ready for (another) test unless it has no writable volume.
     let ready_state = || -> (String, Color32) {
         match selected_disk {
-            Some(sd) if !sd.has_target => (d.ssd_state_no_target.into(), c::YELLOW_WARNING),
+            Some(sd) if !sd.has_target => (
+                sd.block_reason.unwrap_or(d.ssd_state_no_target).into(),
+                c::YELLOW_WARNING,
+            ),
             Some(_) => (d.ssd_state_ready.into(), c::GREEN_SUCCESS),
             None => (d.ssd_state_unavailable.into(), c::TEXT_MUTED),
         }

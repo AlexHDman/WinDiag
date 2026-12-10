@@ -330,7 +330,9 @@ pub fn run(
             }
         }
     });
-    control.write_all(b"go\n").map_err(|e| e.to_string())?;
+    let ticket = crate::access::issue_worker("powerlab")
+        .map_err(|_| "WinDiag owner authorization required")?;
+    writeln!(control, "go {ticket}").map_err(|e| e.to_string())?;
     let mut sent_stop = false;
     let mut stopped_at = None;
     let mut heard = Instant::now();
@@ -461,10 +463,12 @@ fn broker_transport(
             }
         }
     });
-    if cmdrx
+    let proof = cmdrx
         .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "No owner authorization")?
-        != "go"
+        .map_err(|_| "No owner authorization")?;
+    if !proof
+        .strip_prefix("go ")
+        .is_some_and(|ticket| crate::access::validate_worker(ticket, "powerlab", Some(parent)))
     {
         return Err("Owner authorization refused".into());
     }
@@ -481,7 +485,7 @@ fn broker_transport(
             .root
             .join("PowerLab/powerlab-sampler.exe"),
     };
-    let _runtime = verify_runtime(&program).map_err(|e| {
+    let _runtime = verify_runtime(&program, prepared.as_ref()).map_err(|e| {
         let _ = writeln!(
             pipe,
             "{}",

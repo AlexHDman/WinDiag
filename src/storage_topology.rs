@@ -229,6 +229,38 @@ pub fn benchmark_target_dir(candidate: &DiskCandidate) -> Result<PathBuf, String
     }
 }
 
+pub(crate) enum TargetCheck {
+    Unverified,
+    Changed,
+    SpaceUnavailable,
+    InsufficientSpace,
+    NotWritable,
+    Cancelled,
+}
+
+impl TargetCheck {
+    pub(crate) fn text(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::Unverified, true) => "Не удалось подтвердить выбранный SSD и том",
+            (Self::Unverified, false) => "The selected SSD and volume could not be verified",
+            (Self::Changed, true) => "Выбранный том или физический накопитель изменился",
+            (Self::Changed, false) => "The selected volume or physical drive has changed",
+            (Self::SpaceUnavailable, true) => {
+                "Не удалось проверить свободное место на выбранном томе"
+            }
+            (Self::SpaceUnavailable, false) => {
+                "Free space on the selected volume could not be checked"
+            }
+            (Self::InsufficientSpace, true) => "Недостаточно места для тестового файла и резерва",
+            (Self::InsufficientSpace, false) => "Insufficient space for the test file and reserve",
+            (Self::NotWritable, true) => "Выбранный том недоступен для записи",
+            (Self::NotWritable, false) => "The selected volume is not writable",
+            (Self::Cancelled, true) => "Проверка тома отменена",
+            (Self::Cancelled, false) => "Volume verification was cancelled",
+        }
+    }
+}
+
 /// Real, read-only enumeration of physical disks and writable volumes.
 /// Kept behind a trait so the selection logic above never depends on
 /// Windows being present; a `Fake` implementation drives the unit tests.
@@ -609,7 +641,10 @@ pub mod windows_source {
             )
         };
         unsafe { CloseHandle(handle) };
-        if ok != 0 && extents.number_of_disk_extents > 0 {
+        if ok != 0
+            && returned as usize >= std::mem::size_of::<VolumeDiskExtents>()
+            && extents.number_of_disk_extents == 1
+        {
             Some(extents.extents[0].disk_number)
         } else {
             None
@@ -617,14 +652,83 @@ pub mod windows_source {
     }
 
     fn probe_writable(mount_point: &str) -> bool {
-        let probe = Path::new(mount_point).join(".wsd_write_probe.tmp");
-        match std::fs::write(&probe, b"wsd") {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&probe);
-                true
-            }
-            Err(_) => false,
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+        let probe = Path::new(mount_point).join(format!(
+            ".windiag-write-probe-{}-{n}.tmp",
+            std::process::id()
+        ));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        else {
+            return false;
+        };
+        drop(file);
+        std::fs::remove_file(probe).is_ok()
+    }
+
+    pub(crate) fn verify_benchmark_target(
+        candidate: &super::DiskCandidate,
+        target: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), super::TargetCheck> {
+        use super::TargetCheck;
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(TargetCheck::Cancelled);
         }
+        let volume = candidate
+            .volume
+            .as_ref()
+            .filter(|v| v.writable)
+            .ok_or(TargetCheck::Unverified)?;
+        let path = volume.mount_point.as_str();
+        let expected = &candidate.disk;
+        if !matches!(path.as_bytes(), [b'A'..=b'Z', b':', b'\\'])
+            || target != Path::new(path)
+            || expected.serial.trim().is_empty()
+        {
+            return Err(TargetCheck::Unverified);
+        }
+        let same_extent = || {
+            (unsafe { GetDriveTypeW(wide(path).as_ptr()) == DRIVE_FIXED })
+                && physical_index_for_volume(path) == Some(expected.index)
+        };
+        let same_disk = || {
+            query_physical_disk(expected.index).is_some_and(|disk| {
+                disk.serial
+                    .trim()
+                    .eq_ignore_ascii_case(expected.serial.trim())
+                    && (expected.size_bytes == 0
+                        || disk.size_bytes == 0
+                        || expected.size_bytes == disk.size_bytes)
+                    && (expected.bus_type.eq_ignore_ascii_case(&disk.bus_type)
+                        || disk.is_ssd_like && expected.is_ssd_like)
+            })
+        };
+        if !same_extent() || !same_disk() {
+            return Err(TargetCheck::Changed);
+        }
+        let info = crate::storage_benchmark::inspect_drive(target)
+            .map_err(|_| TargetCheck::SpaceUnavailable)?;
+        if info.available_bytes < crate::storage_benchmark::DIAGNOSTIC_REQUIRED_BYTES {
+            return Err(TargetCheck::InsufficientSpace);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(TargetCheck::Cancelled);
+        }
+        if !probe_writable(path) {
+            return Err(TargetCheck::NotWritable);
+        }
+        if !same_extent() || !same_disk() {
+            return Err(TargetCheck::Changed);
+        }
+        Ok(())
     }
 
     /// The real, live `TopologySource` used outside tests.

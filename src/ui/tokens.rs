@@ -89,7 +89,7 @@ pub mod layout {
     /// down by this amount, the header is not: the full approved logo keeps
     /// its exact proportions and gets vertical breathing room instead of
     /// being shrunk to the old header height.
-    pub const BODY_SHIFT: f32 = 32.0;
+    pub const BODY_SHIFT: f32 = 88.0;
     pub const HEADER_ICON: R = [27.0, 63.0, 54.0, 49.0];
     pub const APP_TITLE_X: f32 = 110.0;
     pub const APP_TITLE_BASELINE: f32 = 87.0;
@@ -189,7 +189,7 @@ pub mod layout {
     pub const DRIVERS_CARD: R = [19.0, 697.0, 539.0, 274.0];
     pub const DRIVERS_STATE_ICON_CENTER: [f32; 2] = [51.5, 720.5];
     pub const DRIVERS_STATE_ICON_DIAMETER: f32 = 22.0;
-    pub const DRIVERS_TITLE_X: f32 = 90.0;
+    pub const DRIVERS_TITLE_X: f32 = 79.0;
     pub const DRIVERS_TITLE_BASELINE: f32 = 724.5;
     pub const DRIVERS_BUTTON: R = [420.0, 703.0, 118.0, 32.0];
     /// v1.1 «Проверка» (manual re-check) left of «Подробнее».
@@ -650,6 +650,12 @@ pub mod color {
         border: hex(0x975363),
         selected_fill: hex(0x842c3c),
         selected_border: hex(0xff8e95),
+    };
+    pub const MAINTENANCE_TAB: TabPalette = TabPalette {
+        fill: hex(0x291947),
+        border: hex(0x683da5),
+        selected_fill: hex(0x7750a6),
+        selected_border: hex(0xac82f4),
     };
     // Purple tokens used by the separate PowerLab action.
     pub const PAGE_TAB_ACTIVE_FILL: Color32 = hex(0x4a1f94);

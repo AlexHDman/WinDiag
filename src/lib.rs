@@ -7,6 +7,7 @@
 
 mod about;
 mod about_release;
+mod access;
 mod ai_analysis;
 mod ai_export;
 mod app;
@@ -22,7 +23,10 @@ mod crash_report;
 mod cryptopro;
 mod deep_checks;
 mod details;
+mod diagnostic_markdown;
+mod drive_optimizer;
 mod driver_audit;
+mod dump_manager;
 mod engine;
 mod events;
 mod gpo_admx;
@@ -32,7 +36,9 @@ mod hardware_support;
 pub mod i18n;
 mod incidents;
 mod locale;
+mod maintenance;
 mod manifest;
+mod microsoft_tool;
 mod nvme_health;
 mod passport;
 mod passport2;
@@ -42,14 +48,19 @@ mod poster;
 mod power;
 mod powerlab;
 mod print_report;
+mod privacy;
 mod ps_exec;
+mod ram_details;
 mod repair;
 mod repair_center;
+mod repair_geometry;
 mod repair_history;
+mod repair_layout;
 mod report_facts;
 mod report_package;
 mod report_v3;
 mod sensors;
+mod shell_ps;
 mod space_analysis;
 pub mod ssd_history;
 pub mod storage_benchmark;
@@ -83,9 +94,38 @@ fn window_icon() -> std::sync::Arc<egui::IconData> {
     std::sync::Arc::new(icon)
 }
 
-/// Process entry, called by the `win_state_diag` binary.
+fn needs_cli_authorization(argument: &str) -> bool {
+    matches!(
+        argument,
+        "--portable-live-check"
+            | "--portable-check"
+            | "--sensor-probe"
+            | "--incident-probe"
+            | "--evidence-probe"
+            | "--dump-probe"
+            | "--consistency-probe"
+            | "--smart-probe"
+    )
+}
+
+/// Process entry, called by the win_state_diag binary.
 pub fn run() -> ! {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let stdin_auth = args.first().is_some_and(|arg| arg == "--auth-stdin");
+    if stdin_auth {
+        args.remove(0);
+    }
+    if args.as_slice() == ["--version"] {
+        println!("WinDiag {APP_VERSION}");
+        std::process::exit(0);
+    }
+    if args.first().is_some_and(|arg| needs_cli_authorization(arg)) {
+        if !access::cli_gate(stdin_auth) {
+            eprintln!("WinDiag: owner authorization required.");
+            std::process::exit(access::DENIED);
+        }
+        access::mark_authorized();
+    }
     if args.first().map(String::as_str) == Some("--ai-analysis-worker") {
         std::process::exit(ai_analysis::transport_worker());
     }
@@ -163,12 +203,29 @@ pub fn run() -> ! {
     let code = match graphics_startup::parse_role(&args, handshake.as_deref()) {
         // Safe Graphics Startup: the bootstrap only supervises renderer
         // children (normal, then safe) and never renders itself.
-        Ok(Role::Bootstrap) => graphics_startup::run_bootstrap(&args),
-        Ok(Role::Renderer { mode, supervised }) => run_renderer(
-            &args,
-            mode,
-            handshake.filter(|_| supervised).map(PathBuf::from),
-        ),
+        Ok(Role::Bootstrap) => {
+            lifecycle::begin("bootstrap", false);
+            let code = graphics_startup::run_bootstrap(&args);
+            lifecycle::mark(lifecycle::Log::Shutdown, "bootstrap-exit");
+            lifecycle::finish(code == 0);
+            code
+        }
+        Ok(Role::Renderer { mode, supervised }) => {
+            lifecycle::begin(mode.name(), true);
+            let code = run_renderer(
+                &args,
+                mode,
+                handshake.filter(|_| supervised).map(PathBuf::from),
+            );
+            lifecycle::event(
+                lifecycle::Log::Shutdown,
+                "renderer-exit",
+                if code == 0 { "normal" } else { "error" },
+                None,
+            );
+            lifecycle::finish(code == 0 && lifecycle::shutdown_complete());
+            code
+        }
         Err(err) => {
             let log = StartupLog::open("startup");
             log.line(&format!("invalid arguments: {err}"));
@@ -272,6 +329,10 @@ fn dump_probe(dump: Option<PathBuf>, dir: Option<PathBuf>) -> i32 {
     let crash_dump::DebuggerStatus::Installed { cdb } = &inv.debugger else {
         return 4;
     };
+    let Some(debugger) = dump_manager::verified_debugger(cdb) else {
+        return 4;
+    };
+    let cdb = &debugger.program;
     let cache = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -645,6 +706,7 @@ fn install_panic_logger() {
 }
 
 fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>) -> i32 {
+    use lifecycle::Log;
     let log = StartupLog::open(&format!("renderer:{}", mode.name()));
     let _ = STAGE_LOG.set((log.clone(), std::time::Instant::now()));
     if handshake.is_none() {
@@ -668,11 +730,13 @@ fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>)
     }
     // Initial size = reference canvas at 80%; the first frame fits it to the
     // monitor and the canvas then scales uniformly with the window.
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title.clone())
-        .with_inner_size([ui::tokens::CANVAS_W * 0.8, ui::tokens::CANVAS_H * 0.8])
-        .with_min_inner_size([640.0_f32, 516.0_f32])
-        .with_icon(window_icon());
+    let mut viewport = lifecycle::measure(Log::Startup, "window-icon", || {
+        egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_inner_size([ui::tokens::CANVAS_W * 0.8, ui::tokens::CANVAS_H * 0.8])
+            .with_min_inner_size([640.0_f32, 516.0_f32])
+            .with_icon(window_icon())
+    });
     // v1.1 offscreen QA: a visual-reference capture renders in a window
     // placed outside the visible desktop that never takes focus and has no
     // taskbar button вЂ” the user's desktop is not occupied.
@@ -690,11 +754,23 @@ fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>)
 
     let supervised = handshake.is_some();
     let creator_log = log.clone();
+    let request_password = args
+        .iter()
+        .any(|argument| argument == "--ask-owner-password");
+    let graphics_started = std::time::Instant::now();
+    lifecycle::mark(Log::Startup, "native-window-and-graphics-begin");
+    lifecycle::checkpoint("graphics-init");
     let result = eframe::run_native(
         &title,
         options,
         Box::new(move |cc| {
-            ui::fonts::install(&cc.egui_ctx);
+            lifecycle::event(
+                Log::Startup,
+                "native-window-and-graphics",
+                "end",
+                Some(graphics_started.elapsed()),
+            );
+            lifecycle::measure(Log::Startup, "fonts", || ui::fonts::install(&cc.egui_ctx));
             let adapter = cc
                 .wgpu_render_state
                 .as_ref()
@@ -709,21 +785,20 @@ fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>)
                 creator_log.line(&format!("available DX12 adapters: {}", all.join("; ")));
             }
             creator_log.line(&format!("renderer initialised: adapter {adapter}"));
-            let mut inner = app::WinStateDiagApp::default();
-            if cc.storage.and_then(|s| s.get_string("window")).is_some() {
-                inner.preserve_restored_window_position();
-            }
-            if mode == GraphicsMode::Safe {
-                inner.push_notice(
-                    "WinDiag Р·Р°РїСѓС‰РµРЅ РІ Р±РµР·РѕРїР°СЃРЅРѕРј РіСЂР°С„РёС‡РµСЃРєРѕРј СЂРµР¶РёРјРµ. \
-                     РћР±РЅР°СЂСѓР¶РµРЅР° РїСЂРѕР±Р»РµРјР° РёРЅРёС†РёР°Р»РёР·Р°С†РёРё СЃС‚Р°РЅРґР°СЂС‚РЅРѕРіРѕ РіСЂР°С„РёС‡РµСЃРєРѕРіРѕ СЂРµР¶РёРјР°."
-                        .into(),
-                );
-            }
-            startup_stage("application state created (preflight started in background)");
+            let exe = std::env::current_exe().ok();
+            let directory = exe
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .unwrap_or_else(|| std::path::Path::new(""));
+            let language = i18n::load_at_startup(&app_paths::data_root(directory), directory);
+            let gate = access::ui::Gate::new(&cc.egui_ctx, language, request_password);
             Ok(Box::new(StartupGuard {
-                inner,
+                inner: None,
+                gate,
+                retain_window_position: cc.storage.and_then(|s| s.get_string("window")).is_some(),
+                safe_graphics: mode == GraphicsMode::Safe,
                 frames: 0,
+                dashboard_drawn: false,
                 handshake,
                 detail: format!("mode {}, adapter {adapter}", mode.name()),
                 log: creator_log,
@@ -755,8 +830,12 @@ fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>)
 
 /// Wraps the application to report "first frame painted" to the bootstrap.
 struct StartupGuard {
-    inner: app::WinStateDiagApp,
+    inner: Option<app::WinStateDiagApp>,
+    gate: access::ui::Gate,
+    retain_window_position: bool,
+    safe_graphics: bool,
     frames: u32,
+    dashboard_drawn: bool,
     handshake: Option<PathBuf>,
     detail: String,
     log: StartupLog,
@@ -773,8 +852,14 @@ const SLOW_FRAME_LOG_MAX: u32 = 40;
 
 impl eframe::App for StartupGuard {
     fn on_exit(&mut self) {
+        lifecycle::mark(lifecycle::Log::Shutdown, "eframe-exit-callback");
+        if self.inner.is_none() {
+            lifecycle::set_shutdown_complete();
+        }
         startup_stage(&format!("on_exit after {} frames", self.frames));
-        self.inner.on_exit();
+        if let Some(inner) = &mut self.inner {
+            inner.on_exit();
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -782,19 +867,54 @@ impl eframe::App for StartupGuard {
         // (WM_CLOSE, exit code 0) вЂ” as opposed to an abort (0xC0000409).
         if !self.close_logged && ctx.input(|i| i.viewport().close_requested()) {
             self.close_logged = true;
+            lifecycle::mark(lifecycle::Log::Shutdown, "window-close-request");
             startup_stage(&format!(
                 "close requested for the main window (frame {})",
                 self.frames
             ));
         }
         let t0 = std::time::Instant::now();
-        self.inner.logic(ctx, frame);
+        if self.inner.is_none() && self.gate.tick() {
+            access::mark_authorized();
+            lifecycle::mark(lifecycle::Log::Startup, "owner-authorized");
+            let mut inner =
+                lifecycle::measure(lifecycle::Log::Startup, "dashboard-construct", || {
+                    app::WinStateDiagApp::new(Some(ctx.clone()))
+                });
+            if self.retain_window_position {
+                inner.preserve_restored_window_position();
+            }
+            if self.safe_graphics {
+                inner.push_notice("WinDiag запущен в безопасном графическом режиме.".into());
+            }
+            if let Some(warning) = self.gate.warning() {
+                inner.push_notice(warning);
+            }
+            self.inner = Some(inner);
+            startup_stage("owner authorized; diagnostic interface ready");
+        }
+        if let Some(inner) = &mut self.inner {
+            if self.dashboard_drawn {
+                inner.enable_background_startup();
+            }
+            inner.logic(ctx, frame);
+        }
         self.logic_ms = t0.elapsed().as_millis();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let t0 = std::time::Instant::now();
-        self.inner.ui(ui, frame);
+        if let Some(inner) = &mut self.inner {
+            inner.ui(ui, frame);
+            if !self.dashboard_drawn && ui::fonts::ready(ui.ctx()) {
+                self.dashboard_drawn = true;
+                lifecycle::mark(lifecycle::Log::Startup, "dashboard-first-draw");
+                lifecycle::checkpoint("dashboard-ready");
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.gate.show(ui);
+        }
         let ui_ms = t0.elapsed().as_millis();
         self.frames = self.frames.saturating_add(1);
         if matches!(self.frames, 1 | 3 | 30 | 300) {
@@ -802,6 +922,18 @@ impl eframe::App for StartupGuard {
         }
         if (self.logic_ms + ui_ms) >= SLOW_FRAME_MS && self.slow_frames < SLOW_FRAME_LOG_MAX {
             self.slow_frames += 1;
+            lifecycle::event(
+                lifecycle::Log::Startup,
+                "slow-logic",
+                "observed",
+                Some(std::time::Duration::from_millis(self.logic_ms as u64)),
+            );
+            lifecycle::event(
+                lifecycle::Log::Startup,
+                "slow-draw",
+                "observed",
+                Some(t0.elapsed()),
+            );
             startup_stage(&format!(
                 "SLOW frame {}: logic {} ms, ui {} ms",
                 self.frames, self.logic_ms, ui_ms
@@ -809,6 +941,10 @@ impl eframe::App for StartupGuard {
         }
         // ui() of frame 2 runs after frame 1 was presented.
         if self.frames == 2 {
+            lifecycle::mark(lifecycle::Log::Startup, "first-frame-presented");
+            if !self.dashboard_drawn {
+                lifecycle::checkpoint("first-frame-presented");
+            }
             self.log
                 .line(&format!("first frame presented ({})", self.detail));
             if let Some(path) = self.handshake.take() {
@@ -832,8 +968,14 @@ mod consistency_probe_tests {
         let out = dir.join("c.txt");
         let code = super::consistency_probe(Some(out.clone()));
         let text = std::fs::read_to_string(&out).unwrap();
-        assert!(text.contains("TITLE=EXPC WinDiag — v1.27"), "{text}");
-        assert!(text.contains("PRODUCER_VERSION=1.27"), "{text}");
+        assert!(
+            text.contains(&format!("TITLE=EXPC WinDiag — v{}", crate::APP_VERSION)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("PRODUCER_VERSION={}", crate::APP_VERSION)),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "STORAGE_ATA health_status=OK correlation_state=OK correlation_health=OK -> PASS"
@@ -855,6 +997,7 @@ pub mod diag_state;
 #[cfg(test)]
 mod rc9_tests;
 
+mod lifecycle;
 mod user_log;
 
 #[cfg(test)]

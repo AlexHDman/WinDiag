@@ -102,8 +102,16 @@ fn v127_a9_colors_only_started_rows_keeps_results_and_resets_on_start() {
 }
 
 #[test]
-fn v127_tabs_use_page_colors_for_both_border_and_fill() {
-    for selection in [Page::Diagnostics, Page::Hardware, Page::Repair] {
+fn satin_tabs_have_colored_numbers_separate_from_centered_titles() {
+    use crate::ui::{pages, satin};
+    let labels = ["Диагностика", "Оборудование", "Ремонт", "Обслуживание"];
+    let pages = [
+        Page::Diagnostics,
+        Page::Hardware,
+        Page::Repair,
+        Page::Maintenance,
+    ];
+    for selection in pages {
         let ctx = egui::Context::default();
         crate::ui::fonts::install(&ctx);
         let mut vm = crate::ui::fixture::master_vm();
@@ -113,30 +121,25 @@ fn v127_tabs_use_page_colors_for_both_border_and_fill() {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400., 500.))),
                 ..Default::default()
             },
-            |ui| crate::ui::pages::draw_tabs(ui, egui::Pos2::ZERO, &vm, &mut vec![]),
+            |ui| pages::draw_tabs(ui, egui::Pos2::ZERO, &vm, &mut vec![]),
         );
         output.textures_delta.clear();
-        let rects = crate::ui::pages::page_tab_rects(egui::Pos2::ZERO, &i18n::RU);
-        for (i, (page, palette)) in [
-            (Page::Diagnostics, c::DIAGNOSTICS_TAB),
-            (Page::Hardware, c::HARDWARE_TAB),
-            (Page::Repair, c::REPAIR_TAB),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (fill, stroke) = if selection == page {
-                (palette.selected_fill, palette.selected_border)
+        let rects = pages::page_tab_rects(egui::Pos2::ZERO, &i18n::RU);
+        for (i, page) in pages.into_iter().enumerate() {
+            let rect = rects[i];
+            let (idle, accent) = pages::tab_colors(page);
+            let expected = if selection != page {
+                idle.border
+            } else if page == Page::Maintenance {
+                satin::VIOLET.border
             } else {
-                (palette.fill, palette.border)
+                accent
             };
-            assert!(
-                output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rects[i]
-                    && r.fill == fill && r.stroke.color == stroke)
-                }),
-                "missing page palette for tab {i}"
-            );
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape, egui::Shape::Rect(r) if r.rect==rect&&r.stroke.color==expected)));
+            let num = (i + 1).to_string();
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==num&&t.pos.x<rect.center().x&&t.fallback_color==accent)));
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                if t.galley.text()==labels[i]&&(t.pos.x+t.galley.size().x*0.5-rect.center().x).abs()<1.)));
         }
     }
 }

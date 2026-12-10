@@ -49,7 +49,7 @@ impl Runner for MockProcess {
                     );
                 }
                 let script = format!(
-                    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);[Console]::WriteLine('37%');Start-Sleep -Milliseconds 250;[Console]::Error.WriteLine('mock stderr');[Console]::WriteLine('{}');exit {}",
+                    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);[Console]::WriteLine('37%');Start-Sleep -Milliseconds 650;[Console]::Error.WriteLine('mock stderr');[Console]::WriteLine('{}');exit {}",
                     next.text.replace('\'', "''"),
                     next.code
                 );
@@ -434,7 +434,7 @@ fn single_click_process_pipeline_and_failures() {
     }
 }
 #[test]
-fn v127_c1_repair_click_runs_real_process_plumbing_from_an_empty_session() {
+fn c1_repair_details_run_real_process_plumbing_from_an_empty_session() {
     let _serial = repair::TEST_REPAIR_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -481,7 +481,38 @@ fn v127_c1_repair_click_runs_real_process_plumbing_from_an_empty_session() {
         crate::ui::fonts::install(&ctx);
         assert!(app.deep_check_results.is_empty());
         assert!(app.repair_ui.reports.is_empty());
-        click(&mut app, &ctx, label);
+        ctx.set_embed_viewports(true);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("repair-trace-enabled"), true));
+        click(&mut app, &ctx, check.key());
+        frame(&mut app, &ctx, vec![]);
+        let trace = deep_checks::json::parse(&rl::trace_json(&ctx, "{}", [1500, 1600])).unwrap();
+        let node = format!("c1.{}.options", check.key().to_ascii_lowercase());
+        let bounds = crate::repair_center::rows(
+            trace.get("nodes").unwrap().get(&node).unwrap(),
+            "client_rect_px",
+        );
+        let coord = |i| match &bounds[i] {
+            CenterJson::Num(x) => *x as f32,
+            _ => panic!("invalid trace coordinate"),
+        };
+        let at = egui::pos2((coord(0) + coord(2)) * 0.5, (coord(1) + coord(3)) * 0.5);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+        assert_eq!(app.repair_center.detail, Some(RepairDetail::Windows(check)));
+        assert!(!app.repair_busy() && app.repair_center.plan.is_none());
+        app.repair_center.detail = None;
+        app.request_center_windows_repair(check, false, false);
         assert!(app.repair_busy(), "{label}");
         assert!(!app.repair_ui.open && app.repair_ui.pending.is_none());
         assert_eq!(app.repair_ui.elevation_requests, usize::from(!elevated));
@@ -493,22 +524,30 @@ fn v127_c1_repair_click_runs_real_process_plumbing_from_an_empty_session() {
         );
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut observed = false;
+        let mut painted = false;
         while app.repair_busy() {
             if app.repair_ui.progress.lock().unwrap().percent == Some(37.) {
-                let labels = frame(&mut app, &ctx, vec![]);
-                if check == DeepCheck::Dism {
-                    assert!(
-                        labels.iter().filter(|(text, _)| text == "37 %").count() >= 2,
-                        "both C1 and C6 must paint the instrument's percent"
-                    );
-                }
                 observed = true;
+                if check == DeepCheck::Dism && !painted {
+                    // The worker may have advanced after the first observation.
+                    // Require an actual rendered 37% frame, not every frame
+                    // captured during the hand-off between two phases.
+                    painted = frame(&mut app, &ctx, vec![])
+                        .iter()
+                        .any(|(text, bounds)| text == "37,0 %" && bounds.top() > 1400.);
+                }
             }
             app.poll_repair();
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(observed);
+        if check == DeepCheck::Dism {
+            assert!(
+                painted,
+                "the viewport-fixed C6 must paint the instrument's percent"
+            );
+        }
         let r = &app.repair_ui.reports[0];
         assert_eq!(r.status, "SUCCESS_VERIFIED");
         assert_eq!(

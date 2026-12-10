@@ -224,9 +224,7 @@ fn day(iso: &str) -> String {
 }
 
 fn minutes(iso: &str) -> Option<i64> {
-    let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
-    let days = n(0..4)? * 372 + n(5..7)? * 31 + n(8..10)?;
-    Some((days * 24 + n(11..13)?) * 60 + n(14..16)?)
+    crate::dump_manager::epoch_of_evidence(iso).map(|t| t.div_euclid(60))
 }
 
 /// A third-party driver named by a completed analysis with at least
@@ -928,6 +926,7 @@ mod tests {
         i.unexpected_shutdowns = 2;
         i.bugchecks = vec![BugcheckEvent {
             time: "2026-10-02T08:00:00".into(),
+            boot: String::new(),
             source: BugcheckSource::Wer1001,
             code: 0x139,
             params: vec![3],

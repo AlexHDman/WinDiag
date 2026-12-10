@@ -1722,11 +1722,12 @@ foreach($log in @($queries|ForEach-Object {$_.LogName}|Sort-Object -Unique)){
 }
 foreach ($q in $queries) {
     $q.StartTime = $since
+    $q.EndTime = Get-Date
     $queryOk=$true
     try { $queried=@(Get-WinEvent -FilterHashtable $q -MaxEvents 1500 -ErrorAction Stop) }
     catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $queryOk=$false; 'WSD_EV_ERROR ' + $q.ProviderName + ': ' + $_.Exception.Message }; $queried=@() }
     $oldest=$logRanges[$q.LogName]
-    $coverage=[ordered]@{Log=$q.LogName;Provider=$q.ProviderName;RequestedFrom=$since.ToString('s');RequestedTo=(Get-Date).ToString('s');OldestAvailable=$(if($oldest){$oldest.ToString('s')}else{$null});FirstReturned=$(if($queried.Count){($queried|Sort-Object TimeCreated|Select-Object -First 1).TimeCreated.ToString('s')}else{$null});LastReturned=$(if($queried.Count){$queried[0].TimeCreated.ToString('s')}else{$null});Returned=$queried.Count;QuerySucceeded=$queryOk;PossiblyTruncated=($queried.Count -ge 1500);Complete=($queryOk -and $null -ne $oldest -and $oldest -le $since -and $queried.Count -lt 1500);AbsenceDoesNotProveResolution=$true}
+    $coverage=[ordered]@{Log=$q.LogName;Provider=$q.ProviderName;RequestedFrom=$since.ToString('s');RequestedTo=$q.EndTime.ToString('s');OldestAvailable=$(if($oldest){$oldest.ToString('s')}else{$null});FirstReturned=$(if($queried.Count){($queried|Sort-Object TimeCreated|Select-Object -First 1).TimeCreated.ToString('s')}else{$null});LastReturned=$(if($queried.Count){$queried[0].TimeCreated.ToString('s')}else{$null});Returned=$queried.Count;QuerySucceeded=$queryOk;PossiblyTruncated=($queried.Count -ge 1500);Complete=($queryOk -and $null -ne $oldest -and $oldest -le $since -and $queried.Count -lt 1500);AbsenceDoesNotProveResolution=$true}
     'WSD_EV '+([ordered]@{log='Coverage';p='WinStateDiag.HistoryCoverage';id=0;t=(Get-Date).ToString('s');lvl=4;corr='';m=($coverage|ConvertTo-Json -Compress);d=@([pscustomobject]@{k='Query';v=($q.LogName+'/'+$q.ProviderName)})}|ConvertTo-Json -Compress -Depth 5)
     foreach ($e in $queried) {
         $data = @()
@@ -1763,6 +1764,9 @@ foreach ($q in $queries) {
             $explicit = $data | Where-Object k -eq 'ServiceName' | Select-Object -First 1
             [void]$svcNames.Add($(if ($explicit) { [string]$explicit.v } else { [string]$namedData[$si].v }))
         }
+        $data += [PSCustomObject]@{k='RecordId';v=[string]$e.RecordId}
+        $data += [PSCustomObject]@{k='Computer';v=[string]$e.MachineName}
+        $data += [PSCustomObject]@{k='Utc';v=$e.TimeCreated.ToUniversalTime().ToString('o')}
         $o = [ordered]@{ log = [string]$e.LogName; p = [string]$e.ProviderName; id = [int]$e.Id; t = $e.TimeCreated.ToString('s'); lvl = $lvl; corr = $corr; m = $msg; d = @($data) }
         'WSD_EV ' + ($o | ConvertTo-Json -Compress -Depth 4)
     }

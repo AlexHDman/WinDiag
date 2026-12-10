@@ -279,12 +279,16 @@ fn sata_disks_from_ata_smart_join_the_matrix_as_separate_rows() {
     };
     app.ata_scan = Some(vec![
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 0,
             model: "TOSHIBA DT02ABA400".into(),
             bus: "SATA".into(),
             smart: smart(28),
         },
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 1,
             model: "TOSHIBA DT02ABA400".into(),
             bus: "SATA".into(),
@@ -362,7 +366,10 @@ fn every_details_window_is_a_large_resizable_viewport_with_the_action_bar() {
     let helper = &src[src.find("pub(crate) fn detail_window<R>(").unwrap()..];
     let helper = &helper[..helper.find("\n}\n").unwrap()];
     assert!(helper.contains(".with_resizable(true)"));
-    assert!(helper.contains("show_viewport_immediate"));
+    assert!(helper.contains("detail_window_configured(ctx"));
+    let configured = &src[src.find("fn detail_window_configured<R>(").unwrap()..];
+    let configured = &configured[..configured.find("\n}\n").unwrap()];
+    assert!(configured.contains("show_viewport_immediate"));
     // Every Details window uses it with a noticeably larger default.
     for key in [
         "wsd_driver_details",
@@ -572,51 +579,49 @@ fn bsod_analysis_shows_real_stages_elapsed_and_no_percentage() {
 
 #[test]
 fn installer_states_success_failure_and_redetection() {
+    use crate::{dump_manager::analyzer::AnalyzerCheck, ui::vm::AnalyzerButtonVm as Button};
+
     let (mut app, exe) = app_in("install");
-    app.crash.inventory = Some(Ok(crash_dump::Inventory {
-        bugchecks: Vec::new(),
-        dumps: Vec::new(),
-        debugger: crash_dump::DebuggerStatus::NotInstalled,
-        notes: Vec::new(),
-        unexpected_shutdowns: 0,
-        incidents: Vec::new(),
-        live_kernel_reports: Vec::new(),
-    }));
-    // Nothing happens without the explicit click.
+    app.dump_manager
+        .apply_analyzer_check(AnalyzerCheck::Missing);
     assert_eq!(app.crash.install, InstallState::Idle);
+    assert_eq!(app.crash_vm().analyzer, Button::Missing);
+
     app.apply(Action::InstallAnalyzer);
-    app.accept_install_msg(InstallMsg::Line("Found WinDbg [Microsoft.WinDbg]".into()));
     app.accept_install_msg(InstallMsg::Line("  1.0 MB / 4.0 MB".into()));
     let inst = app.crash_vm().install.unwrap();
-    assert_eq!(inst.percent, Some(25), "real percentage only when printed");
-    assert!(inst.lines.iter().any(|(_, m)| *m == StageMark::Active));
-    // Failure → retry + details journal.
+    assert_eq!(inst.percent, Some(25));
+    assert!(matches!(
+        app.crash_vm().analyzer,
+        Button::Progress {
+            percent: Some(25),
+            ..
+        }
+    ));
+    app.apply(Action::InstallAnalyzer);
+    assert_eq!(app.crash_vm().install.unwrap().percent, Some(25));
+
     app.accept_install_msg(InstallMsg::Done(crash_dump::InstallResult {
         success: false,
         exit_text: "0x8a150014".into(),
         log: String::new(),
     }));
-    // v1.0 item 41: never decided by the exit text — re-detection first.
     assert_eq!(app.crash.install, InstallState::Verifying);
-    app.accept_crash_msg(CrashMsg::Inventory(Ok(crash_dump::Inventory {
-        bugchecks: Vec::new(),
-        dumps: Vec::new(),
-        debugger: crash_dump::DebuggerStatus::NotInstalled,
-        notes: Vec::new(),
-        unexpected_shutdowns: 0,
-        incidents: Vec::new(),
-        live_kernel_reports: Vec::new(),
-    })));
-    let inst = app.crash_vm().install.unwrap();
-    assert!(inst.failed && inst.status.contains(i18n::RU.install_failed));
-    assert!(inst.status.contains("не установлен"), "{}", inst.status);
-    assert!(
-        app.crash
-            .install_log
-            .iter()
-            .any(|l| l.contains("0x8a150014"))
-    );
-    // Success → re-detection → "АНАЛИЗАТОР УСТАНОВЛЕН".
+    let mut stale_inventory = qa_scenes::qa_inventory();
+    stale_inventory.debugger = crash_dump::DebuggerStatus::Installed {
+        cdb: "cdbX64.exe".into(),
+    };
+    app.accept_crash_msg(CrashMsg::Inventory(Ok(stale_inventory)));
+    assert!(matches!(
+        app.crash_vm().analyzer,
+        Button::Progress { percent: None, .. }
+    ));
+    app.accept_install_msg(InstallMsg::Verified(AnalyzerCheck::Missing));
+    let Button::Failed(status) = app.crash_vm().analyzer else {
+        panic!("failed install should be shown");
+    };
+    assert!(status.contains("0x8a150014") && status.contains(i18n::RU.windbg_not_found));
+
     app.apply(Action::InstallAnalyzer);
     app.accept_install_msg(InstallMsg::Done(crash_dump::InstallResult {
         success: true,
@@ -624,21 +629,22 @@ fn installer_states_success_failure_and_redetection() {
         log: String::new(),
     }));
     assert_eq!(app.crash.install, InstallState::Verifying);
-    app.accept_crash_msg(CrashMsg::Inventory(Ok(crash_dump::Inventory {
-        bugchecks: Vec::new(),
-        dumps: Vec::new(),
-        debugger: crash_dump::DebuggerStatus::Installed {
-            cdb: "cdbX64.exe".into(),
-        },
-        notes: Vec::new(),
-        unexpected_shutdowns: 0,
-        incidents: Vec::new(),
-        live_kernel_reports: Vec::new(),
-    })));
+    let proof = AnalyzerCheck::Ready {
+        path: "cdbX64.exe".into(),
+        version: "10.0.1.2".into(),
+    };
+    app.accept_install_msg(InstallMsg::Verified(proof.clone()));
     assert_eq!(app.crash.install, InstallState::Succeeded);
-    let inst = app.crash_vm().install.unwrap();
-    assert!(inst.succeeded && inst.status == i18n::RU.install_installed);
-    assert!(!app.crash_vm().debugger_missing, "button becomes Analyze");
+    assert_eq!(app.crash_vm().analyzer, Button::Ready);
+    assert_eq!(app.dump_manager.analyzer_check(), Some(&proof));
+    assert!(
+        app.crash
+            .install_log
+            .iter()
+            .any(|line| line.contains("10.0.1.2 (exit 0)"))
+    );
+    app.apply(Action::ShowAnalyzerLog);
+    assert!(app.dump_manager.open);
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
@@ -722,57 +728,43 @@ fn release_script_names_v1_0_and_never_touches_older_releases() {
 /// versions are available" (non-success exit text) → independent re-detect
 /// decides: the analyzer is shown as INSTALLED, not "install failed".
 #[test]
-fn windbg_installed_but_winget_has_nothing_to_upgrade_is_installed() {
-    let (mut app, dir) = app_in("windbg_noupgrade");
-    let inv = |dbg: crash_dump::DebuggerStatus| crash_dump::Inventory {
-        bugchecks: Vec::new(),
-        dumps: Vec::new(),
-        debugger: dbg,
-        notes: Vec::new(),
-        unexpected_shutdowns: 0,
-        incidents: Vec::new(),
-        live_kernel_reports: Vec::new(),
-    };
-    app.crash.install = InstallState::Running {
-        stage: crash_dump::InstallStage::Preparing,
-        percent: None,
-    };
+fn verified_cdb_is_ready_even_if_winget_reports_no_upgrade() {
+    use crate::dump_manager::analyzer::AnalyzerCheck;
+
+    let (mut app, exe) = app_in("windbg_noupgrade");
     app.accept_install_msg(InstallMsg::Done(crash_dump::InstallResult {
         success: false,
         exit_text: "No newer package versions are available from the configured sources.".into(),
         log: String::new(),
     }));
-    assert_eq!(
-        app.crash.install,
-        InstallState::Verifying,
-        "re-detect, not FAILED"
-    );
-    app.accept_crash_msg(CrashMsg::Inventory(Ok(inv(
-        crash_dump::DebuggerStatus::Installed {
-            cdb: "C:\\Program Files\\WindowsApps\\Microsoft.WinDbg_1.2506.12002.0_x64__8wekyb3d8bbwe\\amd64\\cdb.exe".into(),
-        },
-    ))));
+    assert_eq!(app.crash.install, InstallState::Verifying);
+    app.accept_install_msg(InstallMsg::Verified(AnalyzerCheck::Ready {
+        path: "cdb.exe".into(),
+        version: "10.0.29708.1000".into(),
+    }));
     assert_eq!(app.crash.install, InstallState::Succeeded);
-    let vm = app.install_vm().expect("vm");
-    assert!(vm.succeeded && !vm.failed);
 
-    // Package installed, backend missing → truthful, not "installed".
-    app.crash.install = InstallState::Verifying;
-    app.accept_crash_msg(CrashMsg::Inventory(Ok(inv(
-        crash_dump::DebuggerStatus::PackageOnly {
-            package: "Microsoft.WinDbg 1.2506.12002.0".into(),
-        },
-    ))));
-    match &app.crash.install {
-        InstallState::Failed(t) => assert!(t.contains("cdb не найден"), "{t}"),
-        other => panic!("{other:?}"),
-    }
-    // A stale failure never hides a usable analyzer.
-    app.crash.inventory = Some(Ok(inv(crash_dump::DebuggerStatus::Installed {
-        cdb: "cdbX64.exe".into(),
-    })));
-    assert!(app.install_vm().unwrap().succeeded);
-    let _ = std::fs::remove_dir_all(dir);
+    app.dump_manager
+        .apply_analyzer_check(AnalyzerCheck::Damaged {
+            reason: "cdb.exe not found".into(),
+            registered_package: true,
+        });
+    app.apply(Action::RestoreAnalyzer);
+    assert!(matches!(app.crash.install, InstallState::Running { .. }));
+    assert!(app.crash.install_log[0].starts_with("winget repair --id Microsoft.WinDbg"));
+    app.accept_install_msg(InstallMsg::Done(crash_dump::InstallResult {
+        success: true,
+        exit_text: "0".into(),
+        log: String::new(),
+    }));
+    app.accept_install_msg(InstallMsg::Verified(AnalyzerCheck::Damaged {
+        reason: "cdb.exe not found".into(),
+        registered_package: true,
+    }));
+    assert!(
+        matches!(&app.crash.install, InstallState::Failed(reason) if reason == "cdb.exe not found")
+    );
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
 #[test]
@@ -868,18 +860,24 @@ fn smart_block_lists_physical_disks_never_a_category_row() {
     };
     app.ata_scan = Some(vec![
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 2,
             model: "TOSHIBA DT01ACA100".into(),
             bus: "SATA".into(),
             smart: ok.clone(),
         },
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 3,
             model: "TOSHIBA DT01ACA100".into(),
             bus: "SATA".into(),
             smart: ok.clone(),
         },
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 4,
             model: "ST2000DM008-2FR102".into(),
             bus: "SATA".into(),
@@ -1053,6 +1051,8 @@ fn phase04_sensor_worker_failure_is_exported_not_just_displayed() {
         ..Default::default()
     });
     app.ata_scan = Some(vec![AtaDisk {
+        physical_identity: String::new(),
+        captured_at: String::new(),
         index: 0,
         model: "Fixture SATA".into(),
         bus: "SATA".into(),
@@ -1243,6 +1243,7 @@ fn rc9_old_bsod_is_history_and_missing_temperature_is_not_ok() {
     let mut inv = clean_inventory(Vec::new());
     inv.bugchecks.push(crash_dump::BugcheckEvent {
         time: "2020-01-01T00:00:00".into(),
+        boot: String::new(),
         code: 0x139,
         params: Vec::new(),
         dump_path: None,

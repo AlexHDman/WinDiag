@@ -6,6 +6,12 @@
 
 **[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
 
+## Исходный код 1.44 · Source code 1.44
+
+В `main` находятся актуальные исходники WinDiag 1.44. Четыре вкладки объединяют диагностику Windows, проверку оборудования, ремонт по команде пользователя и обслуживание. IntelliBSOD проверяет доступность Microsoft CDB. Подробности в [журнале изменений](CHANGELOG.md).
+
+The `main` branch contains the current WinDiag 1.44 sources. Four tabs cover Windows diagnostics, hardware, user-initiated repair, and maintenance. IntelliBSOD checks Microsoft CDB availability. See the [changelog](CHANGELOG.md).
+
 ## WinDiag 1.31 · EXPC Satin
 
 Предпросмотр локальной сборки. Нажми на миниатюру, чтобы открыть снимок в полном размере.

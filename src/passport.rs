@@ -19,6 +19,9 @@ pub struct Passport {
     /// v1.0 item 34: on-board (soldered) LPDDR — the number of SMBIOS
     /// memory devices (channels/packages), never shown as "N×module".
     pub ram_onboard_devices: Option<usize>,
+    pub dimms: Vec<crate::ram_details::Dimm>,
+    pub ram_slots: Option<crate::ram_details::Slots>,
+    pub ram_visible_bytes: Option<u64>,
 }
 
 impl Passport {
@@ -61,10 +64,11 @@ impl Passport {
     }
     /// RAM line with the localised on-board LPDDR topology suffix.
     pub fn ram_text(&self, ru: bool) -> String {
-        match (self.ram.is_empty(), self.ram_onboard_devices) {
-            (false, Some(n)) if ru => format!("{} · распаянная, SMBIOS: {n} устр.", self.ram),
-            (false, Some(n)) => format!("{} · on-board, SMBIOS: {n} devices", self.ram),
-            _ => self.ram.clone(),
+        let line = crate::ram_details::caption(&self.dimms, &self.ram, ru);
+        match (line.is_empty(), self.ram_onboard_devices) {
+            (false, Some(n)) if ru => format!("{line} · распаянная, SMBIOS: {n} устр."),
+            (false, Some(n)) => format!("{line} · on-board, SMBIOS: {n} devices"),
+            _ => line,
         }
     }
 }
@@ -82,9 +86,11 @@ $bb = Get-CimInstance Win32_BaseBoard -OperationTimeoutSec 3
 $bios = Get-CimInstance Win32_BIOS -OperationTimeoutSec 3 | Select-Object -First 1
 $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 | Select-Object -First 1
 $biosDate = ''
-# Raw DMTF keeps the BIOS calendar date; never round-trip through local/UTC time.
-try { $biosDate = [string](Get-WmiObject Win32_BIOS -ErrorAction Stop | Select-Object -First 1).ReleaseDate } catch { }
-if (!$biosDate) { try { $biosDate = [string](Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction Stop).BIOSReleaseDate } catch { } }
+# Both sources preserve the local BIOS calendar date without a UTC conversion.
+try { $biosDate = [string](Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction Stop).BIOSReleaseDate } catch { }
+if ($biosDate -notmatch '^(?:\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})$') {
+    try { $biosDate = [string](Get-WmiObject Win32_BIOS -ErrorAction Stop | Select-Object -First 1).ReleaseDate } catch { }
+}
 $biosFull = (@([string]$bios.Version) + @($bios.BIOSVersion) | Where-Object { $_ }) -join ' | '
 
 $mods = New-Object System.Collections.Generic.List[object]
@@ -94,6 +100,12 @@ foreach ($m in $mem) {
     type = [int]$m.SMBIOSMemoryType
     speed = [int]$m.ConfiguredClockSpeed
     rated = [int]$m.Speed
+    form = [int]$m.FormFactor
+    width = [int]$m.DataWidth
+    total_width = [int]$m.TotalWidth
+    manufacturer = [string]$m.Manufacturer
+    slot = [string]$m.DeviceLocator
+    part = [string]$m.PartNumber
   })
 }
 $o = [ordered]@{
@@ -330,6 +342,12 @@ pub fn parse_output(stdout: &str) -> Option<Passport> {
         board,
         bios,
         ram_onboard_devices,
+        dimms: crate::ram_details::from_cim(v.get("mem")),
+        ram_slots: None,
+        ram_visible_bytes: {
+            let kib = n(v.get("total"));
+            (kib > 0. && kib <= (1u64 << 40) as f64).then_some(kib as u64 * 1024)
+        },
         bios_identity: crate::bios::Identity::from_passport(&v),
     })
 }
@@ -342,7 +360,9 @@ pub const COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 pub fn collect(host: &str) -> Result<Passport, String> {
     let out = crate::ps_exec::run_powershell(host, COLLECTOR_PS1, COLLECT_TIMEOUT)
         .map_err(|e| e.to_string())?;
-    parse_output(&out).ok_or_else(|| "passport collector produced no result".into())
+    let mut passport = parse_output(&out).ok_or("passport collector produced no result")?;
+    passport.ram_slots = crate::ram_details::add_native_identity(&mut passport.dimms);
+    Ok(passport)
 }
 
 /// The "Клиент: X\nКомпьютер: Y" clipboard text of the copy button; only

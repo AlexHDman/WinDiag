@@ -19,6 +19,18 @@ if($logs.Count -ne 2){throw 'Raw stdout/stderr not retained'}
 if((Decode-NativeBytes ([Text.Encoding]::Unicode.GetBytes('Стабильный результат'))) -ne 'Стабильный результат'){throw 'UTF16 decode'}
 $ru='Защита ресурсов Windows';if((Decode-NativeBytes ([Text.Encoding]::GetEncoding(866).GetBytes($ru))) -ne $ru){throw 'OEM decode'}
 'PASS native process fixture: launch, exit7, UTF8/UTF16/OEM, stdout+stderr durable logs; real repair NOT RUN'
+$cleanRu='Windows проверила файловую систему и не обнаружила проблем.'
+$oldCulture=[Globalization.CultureInfo]::CurrentCulture
+try {
+ foreach($culture in @('ru-RU','en-US')){
+  [Globalization.CultureInfo]::CurrentCulture=[Globalization.CultureInfo]::GetCultureInfo($culture)
+  foreach($page in @(1251,866)){
+   $bytes=[Text.Encoding]::GetEncoding($page).GetBytes($cleanRu)
+   if((Decode-NativeBytes $bytes) -ne $cleanRu){throw "CHKDSK $page in $culture"}
+  }
+ }
+} finally {[Globalization.CultureInfo]::CurrentCulture=$oldCulture}
+'PASS localized CHKDSK ANSI/OEM under RU and EN cultures'
 
 if((Find-SchedulePrompt 'Would you like to schedule this volume to be checked the next time the system restarts? (Y/N)') -ne 89){throw 'Exact schedule confirmation'}
 if($null -ne (Find-SchedulePrompt 'Would you like to force a dismount on this volume? (Y/N)')){throw 'Dismount must not be authorized'}

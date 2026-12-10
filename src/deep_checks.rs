@@ -148,6 +148,14 @@ impl DeepCheckOutcome {
         if self.check != DeepCheck::Chkdsk {
             return None;
         }
+        if let Some(finding) = self
+            .detail
+            .rsplit_once("[FindingClass=")
+            .and_then(|(_, value)| value.split(';').next())
+            .and_then(ChkdskFinding::from_current_code)
+        {
+            return Some(finding);
+        }
         match self.result {
             CheckResult::Ok => {
                 // An old engine may have said OK for an online repair: the
@@ -169,10 +177,17 @@ impl DeepCheckOutcome {
     /// v1.0: the result as shown — a CHKDSK online repair is ATTENTION even
     /// if older evidence said OK.
     pub fn effective_result(&self) -> CheckResult {
-        if self.finding_class() == Some(ChkdskFinding::Repaired) {
-            CheckResult::Attention
-        } else {
-            self.result
+        match self.finding_class() {
+            Some(
+                ChkdskFinding::Repaired
+                | ChkdskFinding::RepairedOnline
+                | ChkdskFinding::RepairRequired
+                | ChkdskFinding::OfflineRepairRequired,
+            ) => CheckResult::Attention,
+            Some(ChkdskFinding::Inconclusive) => CheckResult::Unknown,
+            Some(ChkdskFinding::ScanFailed) => CheckResult::Error,
+            Some(ChkdskFinding::Unsupported | ChkdskFinding::Skipped) => CheckResult::Skipped,
+            _ => self.result,
         }
     }
 }
@@ -197,15 +212,61 @@ pub enum ChkdskFinding {
     ProblemsFound,
     /// CHKDSK could not check the volume.
     Failed,
+    RepairedOnline,
+    RepairRequired,
+    OfflineRepairRequired,
+    Inconclusive,
+    ScanFailed,
+    Unsupported,
+    Skipped,
 }
 
 impl ChkdskFinding {
+    fn from_current_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "CLEAN" => Self::Clean,
+            "REPAIRED_ONLINE" => Self::RepairedOnline,
+            "REPAIR_REQUIRED" => Self::RepairRequired,
+            "OFFLINE_REPAIR_REQUIRED" => Self::OfflineRepairRequired,
+            "INCONCLUSIVE" => Self::Inconclusive,
+            "SCAN_FAILED" => Self::ScanFailed,
+            "UNSUPPORTED" => Self::Unsupported,
+            "SKIPPED" => Self::Skipped,
+            _ => return None,
+        })
+    }
+
+    pub fn current_label(self, ru: bool) -> Option<&'static str> {
+        Some(match (self, ru) {
+            (Self::RepairedOnline, true) => "Исправлено онлайн",
+            (Self::RepairedOnline, false) => "Repaired online",
+            (Self::RepairRequired, true) => "Требуется исправление",
+            (Self::RepairRequired, false) => "Repair required",
+            (Self::OfflineRepairRequired, true) => "Требуется автономное исправление",
+            (Self::OfflineRepairRequired, false) => "Offline repair required",
+            (Self::Inconclusive, true) => "Результат не подтверждён",
+            (Self::Inconclusive, false) => "Result unconfirmed",
+            (Self::ScanFailed, true) => "Ошибка выполнения CHKDSK",
+            (Self::ScanFailed, false) => "CHKDSK execution failed",
+            (Self::Unsupported, true) => "Не поддерживается",
+            (Self::Unsupported, false) => "Unsupported",
+            _ => return None,
+        })
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             ChkdskFinding::Clean => "CLEAN",
             ChkdskFinding::Repaired => "REPAIRED",
             ChkdskFinding::ProblemsFound => "PROBLEMS_FOUND",
             ChkdskFinding::Failed => "FAILED",
+            ChkdskFinding::RepairedOnline => "REPAIRED_ONLINE",
+            ChkdskFinding::RepairRequired => "REPAIR_REQUIRED",
+            ChkdskFinding::OfflineRepairRequired => "OFFLINE_REPAIR_REQUIRED",
+            ChkdskFinding::Inconclusive => "INCONCLUSIVE",
+            ChkdskFinding::ScanFailed => "SCAN_FAILED",
+            ChkdskFinding::Unsupported => "UNSUPPORTED",
+            ChkdskFinding::Skipped => "SKIPPED",
         }
     }
 }
@@ -428,7 +489,7 @@ pub fn classify_output(check: DeepCheck, text: &str, exit_code: Option<i32>) -> 
             // chkdsk exit codes other than 0 are not failures by themselves
             // (1 = errors fixed, 2 = cleanup, 3 = could not check); without
             // the sentence the result stays UNKNOWN.
-            None => CheckResult::Unknown,
+            _ => CheckResult::Unknown,
         },
     }
 }
@@ -469,7 +530,12 @@ pub fn from_expc_json(bytes: &[u8]) -> Vec<DeepCheckOutcome> {
         out.retain(|o| o.check != check);
         out.push(DeepCheckOutcome {
             check,
-            result: if check == DeepCheck::Dism
+            result: if check == DeepCheck::Chkdsk
+                && status.eq_ignore_ascii_case("OK")
+                && detail.starts_with("CHKDSK завершился успешно; автоматических маркеров ошибки")
+            {
+                CheckResult::Unknown
+            } else if check == DeepCheck::Dism
                 && status.eq_ignore_ascii_case("INFO")
                 && detail
                     .trim()
@@ -1387,13 +1453,15 @@ mod tests {
         };
         assert_eq!(ok.finding_class(), Some(ChkdskFinding::Clean));
         assert_eq!(ok.effective_result(), CheckResult::Ok);
-        // The PowerShell engine checks REPAIRED before generic problems.
         let ps = include_str!("../embedded/EXPC-Diagnostic/EXPC-Diagnostic.ps1");
-        let a = ps.find("$repaired = (").expect("repaired detection");
-        let b = ps.find("if ($repaired) {").expect("repaired branch");
-        let c = ps.find("} elseif ($problem) {").expect("problem branch");
-        assert!(a < b && b < c);
-        assert!(ps.contains("FindingClass=REPAIRED"));
+        assert!(ps.contains("New-WinDiagChkdskResult $plan"));
+        let output = br#"{"Checks":[{"Check":"CHKDSK","Status":"ATTENTION","Detail":"[FindingClass=REPAIRED_ONLINE; Execution=COMPLETED; Mode=NTFS_ONLINE; Volume=E:]"}]}"#;
+        let outcomes = from_expc_json(output);
+        assert_eq!(
+            outcomes[0].finding_class(),
+            Some(ChkdskFinding::RepairedOnline)
+        );
+        assert_eq!(outcomes[0].effective_result(), CheckResult::Attention);
     }
 }
 

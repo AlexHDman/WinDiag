@@ -8,7 +8,7 @@ use crate::details;
 use crate::driver_audit::{self, AuditReport, Category, Severity};
 use crate::engine::{
     self, DeepChecks, DiagnosticMode, EXPC_DEEP_FLAGS, EXPC_STEP_COUNT, EXPC_STEP_LABELS,
-    EXPC_WEIGHTS, EngineEvent, HardwareEvent, HardwareViewRequest, SessionRequest, Stage,
+    EngineEvent, HardwareEvent, HardwareViewRequest, SessionRequest, Stage,
 };
 use crate::events;
 use crate::i18n::{self, Language};
@@ -344,7 +344,7 @@ pub(crate) fn detail_window<R>(
     title: &str,
     size: [f32; 2],
     open: &mut bool,
-    mut add: impl FnMut(&mut egui::Ui) -> R,
+    add: impl FnMut(&mut egui::Ui) -> R,
 ) -> Option<R> {
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
@@ -355,6 +355,16 @@ pub(crate) fn detail_window<R>(
             [420.0, 300.0]
         })
         .with_resizable(true);
+    detail_window_configured(ctx, key, builder, open, add)
+}
+
+fn detail_window_configured<R>(
+    ctx: &egui::Context,
+    key: &str,
+    builder: egui::ViewportBuilder,
+    open: &mut bool,
+    mut add: impl FnMut(&mut egui::Ui) -> R,
+) -> Option<R> {
     let (out, close) =
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(key), builder, |ui, class| {
             // Native viewports may run multiple layout passes (e.g. a
@@ -761,17 +771,6 @@ fn hms(total_secs: u64) -> String {
     )
 }
 
-/// Exponential glide of an on-screen value toward the real backend target
-/// (presentation only; never fed back into telemetry).
-fn smooth_toward(current: &mut f32, target: f32, dt: f32) {
-    let speed = 6.0_f32;
-    let k = 1.0 - (-speed * dt).exp();
-    *current += (target - *current) * k;
-    if (*current - target).abs() < 0.0005 {
-        *current = target;
-    }
-}
-
 // ---------------------------------------------------------------------
 // SSD / NVMe presentation helpers
 // ---------------------------------------------------------------------
@@ -948,9 +947,20 @@ enum SubStageStatus {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionDriverStage {
+    Queued,
+    Running,
+    Complete,
+    Partial,
+    Failed,
+}
+
 /// Tracks the state of each of the 14 EXPC pipeline steps, their internal
 /// progress (for SFC/DISM/CHKDSK), and computes weighted aggregate credit.
 struct ExpcSubStageTracker {
+    /// The last row includes the firmware step and the subsequent in-session A5 worker.
+    session_drivers: Option<SessionDriverStage>,
     /// Per-step status
     status: [SubStageStatus; 14],
     /// Internal percent for determinate steps (SFC/DISM/CHKDSK), 0..100
@@ -963,17 +973,22 @@ struct ExpcSubStageTracker {
     /// v0.4.4: when each step started and how long it took.
     started: [Option<Instant>; 14],
     durations: [Option<Duration>; 14],
+    chkdsk_label: Option<String>,
+    chkdsk_phase: Option<u8>,
 }
 
 impl Default for ExpcSubStageTracker {
     fn default() -> Self {
         Self {
+            session_drivers: None,
             status: [SubStageStatus::Pending; 14],
             internal_pct: [0; 14],
             active_index: None,
             last_message: String::new(),
             started: [None; 14],
             durations: [None; 14],
+            chkdsk_label: None,
+            chkdsk_phase: None,
         }
     }
 }
@@ -1018,6 +1033,29 @@ impl ExpcSubStageTracker {
             return;
         };
 
+        if idx == 12 {
+            let label = message.split(" — ").next().unwrap_or(message);
+            let (label, phase) = label
+                .rsplit_once(" [")
+                .and_then(|(label, phase)| phase.strip_suffix(']').map(|phase| (label, phase)))
+                .map_or((label, None), |(label, phase)| {
+                    (label, phase.parse::<u8>().ok())
+                });
+            if phase.is_some() {
+                self.chkdsk_phase = phase;
+            }
+            if let Some(drive) = label.split_whitespace().last().filter(|s| {
+                let bytes = s.as_bytes();
+                bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+            }) {
+                self.chkdsk_label = Some(if label.contains("/scan") {
+                    format!("CHKDSK /scan {drive}")
+                } else {
+                    format!("CHKDSK {drive}")
+                });
+            }
+        }
+
         let terminal = if message.ends_with(" — пропущено") {
             // Older collectors also announced a start immediately before a skip.
             self.started[idx] = None;
@@ -1050,50 +1088,6 @@ impl ExpcSubStageTracker {
                 .min(100);
             self.active_index = Some(idx);
         }
-    }
-
-    /// Total weighted credit earned so far.
-    /// Pending = 0, Running indeterminate = 10% of weight,
-    /// Running determinate = 10% + 80% × (pct/100) of weight,
-    /// Done/Skipped = 100% of weight.
-    fn total_credit(&self) -> f32 {
-        let mut credit = 0.0_f32;
-        for i in 0..14 {
-            let w = EXPC_WEIGHTS[i];
-            credit += match self.status[i] {
-                SubStageStatus::Pending => 0.0,
-                SubStageStatus::Running => {
-                    if self.internal_pct[i] > 0 {
-                        // Determinate: 10% base + 80% × internal progress
-                        w * (0.1 + 0.8 * (self.internal_pct[i] as f32 / 100.0))
-                    } else {
-                        // Indeterminate: just 10% of weight
-                        w * 0.1
-                    }
-                }
-                SubStageStatus::Done => w,
-                SubStageStatus::Skipped => {
-                    // Skipped deep checks get minimal weight so progress advances
-                    if EXPC_DEEP_FLAGS[i] { 0.1 } else { w }
-                }
-                SubStageStatus::Error => w * 0.5,
-            };
-        }
-        credit
-    }
-
-    /// Total weight (denominator for progress fraction).
-    /// Adjusts for skipped deep checks.
-    fn total_weight(&self) -> f32 {
-        let mut weight = 0.0_f32;
-        for i in 0..14 {
-            if self.status[i] == SubStageStatus::Skipped && EXPC_DEEP_FLAGS[i] {
-                weight += 0.1; // Minimal weight for skipped deep check
-            } else {
-                weight += EXPC_WEIGHTS[i];
-            }
-        }
-        weight
     }
 
     fn reset(&mut self) {
@@ -1342,14 +1336,14 @@ fn driver_verdict_label(d: &i18n::Dict, report: &AuditReport) -> &'static str {
     if report.is_incomplete_ok() {
         d.driver_status_incomplete
     } else {
-        driver_status_label(d, report.overall)
+        driver_status_label(d, report.combined_severity())
     }
 }
 
 /// Dashboard card content from a real audit report (never invented).
 fn drivers_vm(report: &AuditReport, d: &i18n::Dict) -> DriversVm {
     let (items, more) =
-        driver_audit::summary_rows(report, crate::ui::tokens::layout::DRIVER_ROWS_MAX);
+        driver_audit::summary_rows(report, crate::ui::tokens::layout::DRIVER_ROWS_MAX - 1);
     let rows = items
         .iter()
         .map(|it| {
@@ -1409,7 +1403,24 @@ fn drivers_vm(report: &AuditReport, d: &i18n::Dict) -> DriversVm {
         .collect();
     let problems = report.count(Severity::Problem);
     let warnings = report.count(Severity::Warning);
-    let alert = match report.overall {
+    let software = report.analysis.software_count();
+    let software_alert = (software > 0 && report.combined_severity() > report.overall).then(|| {
+        let ru = std::ptr::eq(d, &i18n::RU);
+        (
+            severity_tone(report.combined_severity()),
+            if ru {
+                format!("Программные конфликты: {software}")
+            } else {
+                format!("Software conflicts: {software}")
+            },
+            if ru {
+                "Доказательства в подробностях A5".into()
+            } else {
+                "See evidence in A5 Details".into()
+            },
+        )
+    });
+    let alert = software_alert.or_else(|| match report.overall {
         Severity::Problem => Some((
             Tone::Error,
             if warnings > 0 {
@@ -1435,16 +1446,17 @@ fn drivers_vm(report: &AuditReport, d: &i18n::Dict) -> DriversVm {
             d.driver_alert_incomplete_note.to_string(),
         )),
         Severity::Ok | Severity::Incomplete => None,
-    };
+    });
     DriversVm::Done {
         overall: if report.is_incomplete_ok() {
             Tone::Warning
         } else {
-            severity_tone(report.overall)
+            severity_tone(report.combined_severity())
         },
         rows,
         more,
         alert,
+        audit_summary: Some(driver_v2_window::counts(report, std::ptr::eq(d, &i18n::RU))),
         ok_line: d
             .driver_ok_line_fmt
             .replace("{devices}", &report.devices_scanned.to_string()),
@@ -1465,10 +1477,12 @@ fn start_driver_audit(cancel: Arc<AtomicBool>, progress: Arc<Mutex<String>>) -> 
             .join(format!("driver-audit-{}-{run}", std::process::id()));
         let sink = Arc::new(move |text: String| {
             if let Ok(mut p) = progress.lock() {
-                *p = crate::user_log::progress(&text);
+                *p = text;
             }
         });
-        let result = driver_audit::run_audit_with_progress(&work, &cancel, Some(sink));
+        let result = lifecycle::measure(Log::Startup, "driver-audit", || {
+            driver_audit::run_audit_with_progress(&work, &cancel, Some(sink))
+        });
         let _ = std::fs::remove_dir_all(&work);
         let _ = tx.send(result);
     });
@@ -1962,6 +1976,7 @@ struct CrashState {
     progress: Option<AnalysisProgress>,
     /// v1.0 embedded installer.
     install: InstallState,
+    install_error: Option<String>,
     /// v1.0 local install journal (Details).
     install_log: Vec<String>,
     install_log_open: bool,
@@ -2011,7 +2026,6 @@ struct AnalyzedDump {
     bugcheck: Option<crash_dump::BugcheckEvent>,
     status: crash_dump::AnalysisStatus,
     raw: String,
-    bytes: Option<Vec<u8>>,
     /// v1.0 `lmvm` + installed-driver resolution of the implicated module.
     module_info: Option<crash_dump::ModuleInfo>,
     resolution: Option<crash_dump::DriverResolution>,
@@ -2032,6 +2046,8 @@ enum CrashMsg {
 #[derive(Clone, Debug)]
 struct AtaDisk {
     index: u32,
+    physical_identity: String,
+    captured_at: String,
     model: String,
     bus: String,
     smart: crate::ata_smart::AtaSmart,
@@ -2056,6 +2072,7 @@ fn collect_automatic_nvme(
 enum InstallMsg {
     Line(String),
     Done(crash_dump::InstallResult),
+    Verified(crate::dump_manager::analyzer::AnalyzerCheck),
 }
 
 /// PowerShell host used by the Windows collectors.
@@ -2253,6 +2270,10 @@ enum BenchmarkUiState {
 pub struct WinStateDiagApp {
     /// v1.0: crisp multi-size resource icon on every native window.
     window_icons: crate::win_icon::WindowIcons,
+    startup_started: Option<Instant>,
+    startup_files: Option<Receiver<std::io::Result<()>>>,
+    exit_request: Option<ExitRequest>,
+    package_status: PackageDisplay,
     client_name: String,
     saved_client_name: String,
     computer_name: String,
@@ -2263,12 +2284,25 @@ pub struct WinStateDiagApp {
     journal: SessionJournal,
     /// v0.3.7 full-journal viewer window.
     journal_viewer_open: bool,
+    markdown_view: Option<(PathBuf, String)>,
     journal_viewer_status: Option<JournalViewerStatus>,
     /// v0.4.0: SFC / DISM / CHKDSK results of the last EXPC run.
     deep_check_results: Vec<DeepCheckOutcome>,
     repair_ui: repair_ui::RepairUi,
     repair_center: RepairCenterState,
     about: crate::about::AboutUi,
+    maintenance: crate::maintenance::Maintenance,
+    smart_clean: crate::maintenance::Maintenance,
+    dump_manager: crate::dump_manager::Manager,
+    privacy_ui: crate::privacy::Window,
+    shell_rx: Option<Receiver<Result<(), crate::shell_ps::LaunchError>>>,
+    shell_catalog: Option<Result<Vec<crate::shell_ps::Shell>, crate::shell_ps::LaunchError>>,
+    shell_catalog_rx:
+        Option<Receiver<Result<Vec<crate::shell_ps::Shell>, crate::shell_ps::LaunchError>>>,
+    shell_selected: Option<PathBuf>,
+    shell_options_open: bool,
+    header_settings: bool,
+    ram_details_open: bool,
     reliability_ui: reliability_ui::ReliabilityUi,
     /// v0.4.1: every EXPC check of the last run (details window).
     expc_checks: Vec<deep_checks::ExpcCheck>,
@@ -2295,14 +2329,13 @@ pub struct WinStateDiagApp {
     /// Elapsed seconds frozen when the user stopped the run.
     stopped_elapsed: Option<u64>,
     /// Smooth UI contract: on-screen values glide toward the real target.
-    ring_smoothed: f32,
-    deep_check_smoothed: [f32; 14],
     /// Windows edition + build for the status bar (read once).
     os_label: String,
     raw_passes_open: bool,
     /// The user opened the current report once (stops its attention pulse).
     report_opened: bool,
     ai_export: AiExportState,
+    session_zip_job: Option<SessionZipJob>,
     ai_analysis: AiAnalysisState,
     client_report: ClientReportUi,
     powerlab_started: bool,
@@ -2364,6 +2397,7 @@ pub struct WinStateDiagApp {
     passport2_open: bool,
     passport2_status: Option<ExportStatus>,
     drivers_open: bool,
+    driver_ui: driver_v2_window::State,
     /// v0.4.4: active page (Diagnostics / Hardware).
     page: Page,
     /// Crash Dump / BSOD analyzer state.
@@ -2371,6 +2405,9 @@ pub struct WinStateDiagApp {
     crash_rx: Option<Receiver<CrashMsg>>,
     /// v1.0 read-only ATA SMART of every physical disk (HDDs included).
     ata_scan: Option<Vec<AtaDisk>>,
+    drive_optimizer: crate::drive_optimizer::Window,
+    drive_inventory_applied: Option<u64>,
+    drive_inventory_receipts: Vec<SharedPackage>,
     ata_rx: Option<Receiver<(Vec<AtaDisk>, Vec<nvme_health::NvmeHealth>)>>,
     automatic_nvme: Vec<nvme_health::NvmeHealth>,
     ata_evidence_pending: bool,
@@ -2397,6 +2434,7 @@ pub struct WinStateDiagApp {
     /// v0.4.5 compact computer passport (read-only CIM collector).
     passport: Option<Result<passport::Passport, String>>,
     passport_rx: Option<Receiver<Result<passport::Passport, String>>>,
+    repaint: Option<egui::Context>,
     /// v0.4.5 text queued for the clipboard (copied on the next frame).
     clipboard_out: Option<String>,
     /// v0.4.5 per-stage Details window (0-based EXPC stage index).
@@ -2415,7 +2453,6 @@ pub struct WinStateDiagApp {
     /// Index into `ssd_candidates` currently targeted by the benchmark.
     ssd_selected: usize,
     /// v1.0: the background launch enumeration of the disk selector.
-    ssd_enum_rx: Option<Receiver<Vec<DiskCandidate>>>,
     /// v0.3.6 §10 regression guard: per-physical-disk cache of this
     /// session's own last completed benchmark, keyed by the same
     /// `disk_identity` string used for on-disk history. Selecting a
@@ -2461,11 +2498,9 @@ pub struct WinStateDiagApp {
     /// v1.0 Client Identity: the session package each UI-thread module
     /// (sensors, gpo, ata, crash, events, drivers, storage) was started in.
     op_packages: std::collections::HashMap<&'static str, SharedPackage>,
-    /// v1.1 RC: (package, system, hardware) last written into the current
-    /// session package, and whether its ZIP still needs a manifest rebuild.
-    manifest_states: Option<(usize, String, String)>,
+    /// Last diagnostic input accepted by the report (package, evidence, execution).
+    manifest_states: Option<(usize, u64, &'static str)>,
     manifest_states_dirty: bool,
-    manifest_states_checked: Option<Instant>,
     /// Test seam: every diagnostic collector start request, in order (unit
     /// tests never start the real collectors / subprocesses).
     #[cfg(test)]
@@ -2504,6 +2539,12 @@ fn load_client_name(dir: &Path) -> String {
 
 impl Default for WinStateDiagApp {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl WinStateDiagApp {
+    pub(crate) fn new(repaint: Option<egui::Context>) -> Self {
         let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "UNKNOWN-PC".into());
         // v0.4.0: full build with the update revision (26200.xxxx) when
         // Windows reports it; the footer text is right-aligned and the left
@@ -2514,12 +2555,16 @@ impl Default for WinStateDiagApp {
         } else {
             format!("{product}   {build}")
         };
-        let preference_dir = crate::app_paths::data_root(&exe_dir());
-        #[cfg(not(test))]
-        let migration_error = crate::app_paths::migrate_legacy(&exe_dir()).err();
+        let executable_dir = exe_dir();
+        let preference_dir = crate::app_paths::data_root(&executable_dir);
+        let saved_client_name = load_client_name(&preference_dir);
         let mut app = Self {
-            client_name: load_client_name(&preference_dir),
-            saved_client_name: load_client_name(&preference_dir),
+            startup_started: None,
+            startup_files: None,
+            exit_request: None,
+            package_status: PackageDisplay::default(),
+            client_name: saved_client_name.clone(),
+            saved_client_name,
             computer_name,
             mode: DiagnosticMode::Standard,
             deep_checks: DeepChecks::default(),
@@ -2527,11 +2572,23 @@ impl Default for WinStateDiagApp {
             state: RunState::Idle,
             journal: SessionJournal::default(),
             journal_viewer_open: false,
+            markdown_view: None,
             journal_viewer_status: None,
             deep_check_results: Vec::new(),
             repair_ui: repair_ui::RepairUi::default(),
             repair_center: RepairCenterState::default(),
             about: crate::about::AboutUi::default(),
+            maintenance: Default::default(),
+            smart_clean: crate::maintenance::Maintenance::new_smart(),
+            dump_manager: Default::default(),
+            privacy_ui: Default::default(),
+            shell_rx: None,
+            shell_catalog: None,
+            shell_catalog_rx: None,
+            shell_selected: None,
+            shell_options_open: false,
+            header_settings: false,
+            ram_details_open: false,
             reliability_ui: reliability_ui::ReliabilityUi::default(),
             expc_checks: Vec::new(),
             expc_details_open: false,
@@ -2550,12 +2607,11 @@ impl Default for WinStateDiagApp {
             expc_tracker: ExpcSubStageTracker::default(),
             session_started: None,
             stopped_elapsed: None,
-            ring_smoothed: 0.0,
-            deep_check_smoothed: [0.0; 14],
             os_label,
             raw_passes_open: false,
             report_opened: false,
             ai_export: AiExportState::default(),
+            session_zip_job: None,
             ai_analysis: AiAnalysisState::default(),
             client_report: ClientReportUi::default(),
             powerlab_started: false,
@@ -2601,10 +2657,14 @@ impl Default for WinStateDiagApp {
             passport2_open: false,
             passport2_status: None,
             drivers_open: false,
+            driver_ui: Default::default(),
             page: Page::Diagnostics,
             crash: CrashState::default(),
             crash_rx: None,
             ata_scan: None,
+            drive_optimizer: crate::drive_optimizer::Window::default(),
+            drive_inventory_applied: None,
+            drive_inventory_receipts: Vec::new(),
             ata_rx: None,
             automatic_nvme: Vec::new(),
             ata_evidence_pending: false,
@@ -2622,6 +2682,7 @@ impl Default for WinStateDiagApp {
             powerlab: crate::powerlab::Monitor::default(),
             passport: None,
             passport_rx: None,
+            repaint,
             clipboard_out: None,
             stage_details: None,
             gpo: None,
@@ -2631,7 +2692,6 @@ impl Default for WinStateDiagApp {
             window_position_attempts: 0,
             ssd_candidates: Vec::new(),
             ssd_selected: 0,
-            ssd_enum_rx: None,
             ssd_results: std::collections::HashMap::new(),
             nvme_health: std::collections::HashMap::new(),
             nvme_rx: None,
@@ -2643,7 +2703,7 @@ impl Default for WinStateDiagApp {
             // Reading the preference is best-effort and must never block
             // startup: `i18n::load` itself falls back to `Language::Ru` on
             // any I/O error, missing file, or corrupted content.
-            language: i18n::load(&preference_dir),
+            language: i18n::load_at_startup(&preference_dir, &executable_dir),
             language_pref_dir: preference_dir,
             reference: ReferenceMode::from_args(),
             session_seq: 0,
@@ -2651,7 +2711,6 @@ impl Default for WinStateDiagApp {
             op_packages: std::collections::HashMap::new(),
             manifest_states: None,
             manifest_states_dirty: false,
-            manifest_states_checked: None,
             #[cfg(test)]
             collector_requests: Vec::new(),
             #[cfg(test)]
@@ -2665,24 +2724,6 @@ impl Default for WinStateDiagApp {
             Some("en") => app.language = Language::En,
             Some("ru") => app.language = Language::Ru,
             _ => {}
-        }
-        // v1.1 Startup Orchestration: a launch creates no report, session or
-        // ZIP and starts no EXPC diagnostic. In the background it fills the
-        // SSD/NVMe disk selector and runs the automatic read-only PREFLIGHT
-        // checks (Driver Audit, CryptoPro, WinDbg + crash / dump discovery —
-        // see `start_preflight`), including the compact hardware passport.
-        // Sensors, SMART, events, GPO and
-        // the EXPC stages still run only after an explicit user action.
-        // (Unit tests drive the preflight explicitly.)
-        #[cfg(not(test))]
-        if let Some(error) = migration_error {
-            app.push_notice(format!(
-                "[ERROR] Settings/history migration: {error}; originals retained"
-            ));
-        }
-        app.enumerate_disk_selector();
-        if !cfg!(test) {
-            app.start_preflight();
         }
         if app.reference.is_some() {
             app.client_name = fixture::CLIENT_NAME.into();
@@ -2794,33 +2835,6 @@ impl WinStateDiagApp {
     /// written (writability is not probed, see `LaunchTopologySource`).
     /// Windows-only, not in QA reference / not under test. On any other
     /// target this stays empty — never a fabricated single "C:" candidate.
-    fn enumerate_disk_selector(&mut self) {
-        #[cfg(windows)]
-        if self.reference.is_none() && !cfg!(test) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let source = storage_topology::windows_source::LaunchTopologySource;
-                let _ = tx.send(storage_topology::candidates_from(&source));
-            });
-            self.ssd_enum_rx = Some(rx);
-        }
-    }
-
-    fn poll_disk_selector(&mut self) {
-        let Some(rx) = &self.ssd_enum_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(candidates) => {
-                self.ssd_enum_rx = None;
-                crate::startup_stage(&format!("disk selector: {} disks", candidates.len()));
-                self.apply_disk_candidates(candidates);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ssd_enum_rx = None,
-        }
-    }
-
     /// Installs enumerated disks, keeping the selected physical disk when it
     /// is still present (otherwise the default candidate).
     fn apply_disk_candidates(&mut self, candidates: Vec<DiskCandidate>) {
@@ -2854,14 +2868,10 @@ impl WinStateDiagApp {
         // Benchmark, NVMe health, correlation and the automatic retest of
         // this run all belong to this session.
         self.claim_package("storage");
-        // The explicit start re-enumerates WITH the writability probe (the
-        // launch selector never wrote anything); the selection is kept.
-        #[cfg(windows)]
-        if self.reference.is_none() && !cfg!(test) {
-            self.ssd_enum_rx = None;
-            let source = storage_topology::windows_source::WindowsTopologySource;
-            let candidates = storage_topology::candidates_from(&source);
-            self.apply_disk_candidates(candidates);
+        if !cfg!(test) && self.selected_ssd_candidate().is_none() {
+            let message = i18n::t(self.language).journal_ssd_target_unavailable;
+            push_journal(&mut self.journal, message.to_owned());
+            return;
         }
         // A user-started run is always an initial run.
         self.retest_identity = None;
@@ -2913,6 +2923,8 @@ impl WinStateDiagApp {
         }
         let path = PathBuf::from(self.benchmark_path.trim());
         let test_dir = path.clone();
+        let selected = self.selected_ssd_candidate().cloned();
+        let russian = self.language == Language::Ru;
         self.request_collector("ssd_benchmark");
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2925,14 +2937,34 @@ impl WinStateDiagApp {
             let worker_cancel = Arc::clone(&cancel);
             std::thread::spawn(move || {
                 let progress_tx = tx.clone();
-                let result = storage_benchmark::run_diagnostic_summary_with_progress(
-                    path,
-                    &worker_cancel,
-                    move |progress| {
-                        let _ = progress_tx.send(BenchmarkEvent::Progress(progress));
+                #[cfg(windows)]
+                let verified = selected.as_ref().map_or_else(
+                    || Err(storage_topology::TargetCheck::Unverified),
+                    |candidate| {
+                        storage_topology::windows_source::verify_benchmark_target(
+                            candidate,
+                            &path,
+                            &worker_cancel,
+                        )
                     },
-                )
-                .map_err(|error| error.to_string());
+                );
+                #[cfg(not(windows))]
+                let verified = {
+                    let _ = selected;
+                    Ok(())
+                };
+                let result = verified
+                    .map_err(|reason| reason.text(russian).to_owned())
+                    .and_then(|()| {
+                        storage_benchmark::run_diagnostic_summary_with_progress(
+                            path,
+                            &worker_cancel,
+                            move |progress| {
+                                let _ = progress_tx.send(BenchmarkEvent::Progress(progress));
+                            },
+                        )
+                        .map_err(|error| error.to_string())
+                    });
                 let _ = tx.send(BenchmarkEvent::Finished(result));
             });
         }
@@ -3460,12 +3492,13 @@ impl WinStateDiagApp {
                         &disk,
                         &captured_at,
                     );
-                    // v0.4.4 SATA/ATA fallback: never the NVMe protocol;
-                    // Windows Storage Reliability counters (facts only).
+                    health.reliability = nvme_health::read_reliability(
+                        "powershell.exe",
+                        std::slice::from_ref(&disk),
+                    )
+                    .remove(&disk.index);
+                    // v1.0 read-only ATA SMART (READ DATA / THRESHOLDS).
                     if nvme_health::is_ata_bus(&disk.bus_type) {
-                        health.reliability =
-                            nvme_health::read_reliability("powershell.exe", disk.index);
-                        // v1.0 read-only ATA SMART (READ DATA / THRESHOLDS).
                         nvme_health::apply_ata(&mut health, crate::ata_smart::read(disk.index));
                     }
                     let _ = tx.send(ProbeMsg::Health(health));
@@ -3650,11 +3683,17 @@ impl WinStateDiagApp {
             pkg.set_state_reasons(self.state_reasons());
             pkg.set_states(&sys_state, &hw_state);
         }
-        let result = report_package::lock(&package).contribute_named(
+        let scope = match module {
+            "RepairHistory" => Some(crate::diagnostic_markdown::HISTORICAL_REPAIR.to_owned()),
+            "Repair" => Some(crate::diagnostic_markdown::CURRENT_OPERATION.to_owned()),
+            _ => None,
+        };
+        let result = report_package::lock(&package).contribute_with_markdown_scope(
             &self.client_name,
             &self.computer_name,
             &date,
             files,
+            scope,
         );
         match result {
             Ok((zip, stored)) => {
@@ -3688,12 +3727,11 @@ impl WinStateDiagApp {
         }
         // Only explicit input is persisted; neither reports nor hardware are
         // consulted. Persist clearing too, so an old client cannot reappear.
-        let result = std::fs::create_dir_all(&self.language_pref_dir).and_then(|_| {
-            std::fs::write(
-                self.language_pref_dir.join("WinStateDiag.client"),
-                value.as_bytes(),
-            )
-        });
+        let result = crate::lifecycle::measure(
+            crate::lifecycle::Log::Startup,
+            "save-client-setting",
+            || write_client_name(&self.language_pref_dir, &value),
+        );
         if result.is_ok() {
             self.saved_client_name = value;
         }
@@ -3708,9 +3746,26 @@ impl WinStateDiagApp {
     fn begin_operation(&mut self, full_diagnostic: bool) {
         #[cfg(not(test))]
         self.persist_client_name();
-        let unchanged = report_package::lock(&self.package)
-            .session()
-            .is_some_and(|s| s.same_identity(&self.client_name, &self.computer_name));
+        let (unchanged, has_markdown) = {
+            let package = report_package::lock(&self.package);
+            (
+                package
+                    .session()
+                    .is_some_and(|s| s.same_identity(&self.client_name, &self.computer_name)),
+                package.markdown_path().is_some(),
+            )
+        };
+        let mode = match self.mode {
+            DiagnosticMode::Standard => "STANDARD",
+            DiagnosticMode::CustomDeepChecks => "CUSTOM",
+            DiagnosticMode::Full => "FULL",
+        };
+        if unchanged && full_diagnostic && has_markdown {
+            self.seal_sensor_session();
+            report_package::lock(&self.package).begin_markdown_run(mode);
+            self.report_opened = false;
+            return;
+        }
         if !full_diagnostic && (self.is_running() || unchanged) {
             return;
         }
@@ -3749,6 +3804,17 @@ impl WinStateDiagApp {
             }
         }
         // Storage history / correlation records carry the same SessionId.
+        if crate::access::session() {
+            {
+                let mut package = report_package::lock(&self.package);
+                if let Err(error) = package.start_markdown(&identity_date(t)) {
+                    push_journal(&mut self.journal, format!("[ERROR] Markdown: {error}"));
+                } else if full_diagnostic {
+                    package.begin_markdown_run(mode);
+                }
+            }
+            self.record_passport_markdown();
+        }
         self.storage_session_id = session.session_id.clone();
         self.report_opened = false;
         let line = i18n::t(self.language)
@@ -3812,8 +3878,6 @@ impl WinStateDiagApp {
         self.deep_check_results.clear();
         self.expc_checks.clear();
         self.session_started = None;
-        self.ring_smoothed = 0.0;
-        self.deep_check_smoothed = [0.0; 14];
     }
 
     /// The identity of the current session (bound by `begin_operation`).
@@ -3822,7 +3886,10 @@ impl WinStateDiagApp {
     }
 
     fn start_diagnostics(&mut self) {
-        if self.repair_busy() || self.repair_center.rx.is_some() || self.reliability_ui.rx.is_some()
+        if self.repair_busy()
+            || self.repair_center.rx.is_some()
+            || self.reliability_ui.rx.is_some()
+            || self.session_zip_job.is_some()
         {
             return;
         }
@@ -3871,12 +3938,11 @@ impl WinStateDiagApp {
         }
 
         self.expc_tracker.reset();
+        self.expc_tracker.session_drivers = Some(SessionDriverStage::Queued);
         self.deep_check_results.clear();
         self.expc_checks.clear();
         self.session_started = Some(Instant::now());
         self.stopped_elapsed = None;
-        self.ring_smoothed = 0.0;
-        self.deep_check_smoothed = [0.0; 14];
         self.state = RunState::Running {
             stage: Stage::Preparing,
             step_done: 0,
@@ -4030,6 +4096,9 @@ impl WinStateDiagApp {
             while let Ok(event) = rx.try_recv() {
                 match event {
                     EngineEvent::Stage(s) => {
+                        if matches!(s, Stage::DriverAudit) {
+                            self.expc_tracker.session_drivers = Some(SessionDriverStage::Running);
+                        }
                         if let Ok(mut p) = self.driver_progress.lock() {
                             *p = match s {
                                 Stage::Preparing
@@ -4052,7 +4121,7 @@ impl WinStateDiagApp {
                     EngineEvent::Log(line) => {
                         if let Some(progress) = line.strip_prefix("A5_PROGRESS|") {
                             if let Ok(mut p) = self.driver_progress.lock() {
-                                *p = crate::user_log::progress(progress);
+                                *p = progress.to_owned();
                             }
                         }
                         push_journal(&mut self.journal, line);
@@ -4060,6 +4129,13 @@ impl WinStateDiagApp {
                     EngineEvent::DeepChecks(outcomes) => deep = Some(outcomes),
                     EngineEvent::ExpcChecks(checks) => self.expc_checks = checks,
                     EngineEvent::DriverAudit(result) => {
+                        self.expc_tracker.session_drivers = Some(match &result {
+                            Ok(report) if report.coverage_gaps().is_empty() => {
+                                SessionDriverStage::Complete
+                            }
+                            Ok(_) => SessionDriverStage::Partial,
+                            Err(_) => SessionDriverStage::Failed,
+                        });
                         // Keep the earlier result if the in-session run failed.
                         let d = i18n::t(self.language);
                         let stamp = CheckStamp::now(CheckOrigin::Session);
@@ -4089,6 +4165,7 @@ impl WinStateDiagApp {
                                     true,
                                 );
                                 self.driver_last_error = None;
+                                self.driver_ui.new_scan();
                                 self.driver_audit = DriverAuditState::Done(report);
                             }
                             Err(err) => {
@@ -4217,7 +4294,12 @@ impl WinStateDiagApp {
     /// rebuild is waiting. `finalize` itself re-verifies the ZIP and keeps
     /// every file on any doubt.
     fn report_work_busy(&self) -> bool {
-        self.repair_busy()
+        self.drive_optimizer.running() || self.other_report_work_busy()
+    }
+
+    fn other_report_work_busy(&self) -> bool {
+        self.session_zip_job.is_some()
+            || self.repair_busy()
             || self.repair_center.rx.is_some()
             || self.reliability_ui.rx.is_some()
             || self.is_running()
@@ -4233,50 +4315,70 @@ impl WinStateDiagApp {
     }
 
     fn report_busy(&self) -> bool {
-        self.report_work_busy() || self.sensor_reports.iter().any(|request| !request.saved)
+        self.report_work_busy()
+            || !self.drive_inventory_receipts.is_empty()
+            || self.sensor_reports.iter().any(|request| !request.saved)
     }
 
-    /// v1.1 RC: the manifest `state` block always follows the CURRENT
-    /// session's state codes (the same function the GUI uses). Engine and
-    /// Driver Audit writes no longer leave a stale or missing state, and an
-    /// earlier session's package never receives this session's states. A
-    /// change after the ZIP exists rebuilds it once the app is idle.
+    /// Refresh only on new diagnostic evidence or an execution transition.
+    /// B3 live frames and exporter notifications do not change either input.
     fn sync_manifest_states(&mut self) {
-        if self
-            .manifest_states_checked
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-            && !report_package::lock(&self.package).needs_finalize()
-            && !self.manifest_states_dirty
-        {
+        let Some(package) = report_package::try_lock(&self.package) else {
             return;
-        }
-        self.manifest_states_checked = Some(Instant::now());
-        let key = Arc::as_ptr(&self.package) as usize;
-        let (system, hardware) = self.state_codes();
-        let now = Some((key, system.clone(), hardware.clone()));
-        let reasons_changed =
-            report_package::lock(&self.package).set_state_reasons(self.state_reasons());
-        let execution_override = match &self.state {
-            RunState::Cancelled { .. } => Some("CANCELLED"),
-            RunState::Failed {
+        };
+        let execution = match &self.state {
+            RunState::Idle => "IDLE",
+            RunState::Running { .. } => "RUNNING",
+            RunState::Done { .. }
+            | RunState::Failed {
                 stage: Stage::Packaging,
                 ..
-            } => Some("COMPLETED"),
-            RunState::Failed { .. } => Some("ERROR"),
-            _ => None,
+            } => "COMPLETED",
+            RunState::Cancelled { .. } => "CANCELLED",
+            RunState::Failed { .. } => "ERROR",
         };
-        let execution_changed =
-            report_package::lock(&self.package).set_execution_override(execution_override);
-        if self.manifest_states != now || reasons_changed || execution_changed {
-            self.manifest_states = now;
-            self.manifest_states_dirty = true;
+        let now = Some((
+            Arc::as_ptr(&self.package) as usize,
+            package.evidence_revision(),
+            execution,
+        ));
+        if self.manifest_states == now && !self.manifest_states_dirty {
+            return;
         }
-        if self.manifest_states_dirty && !self.report_busy() {
-            self.manifest_states_dirty = false;
-            let result = report_package::lock(&self.package).refresh_states(&system, &hardware);
-            if let Err(err) = result {
-                push_journal(&mut self.journal, format!("[ERROR] manifest: {err}"));
-            }
+        // The aggregate may consult the package; do not hold its lock here.
+        let revision = package.evidence_revision();
+        drop(package);
+        if self.report_busy() {
+            self.manifest_states_dirty = true;
+            return;
+        }
+        let (system, hardware) = self.state_codes();
+        let reasons = self.state_reasons();
+        let Some(mut package) = report_package::try_lock(&self.package) else {
+            return;
+        };
+        // A contributor may have completed while state was being calculated.
+        if revision != package.evidence_revision() {
+            return;
+        }
+        self.manifest_states = now;
+        self.manifest_states_dirty = false;
+        package.set_state_reasons(reasons);
+        package.set_execution_override(match execution {
+            "ERROR" | "CANCELLED" => Some(execution),
+            "COMPLETED" if matches!(self.state, RunState::Failed { .. }) => Some(execution),
+            _ => None,
+        });
+        if !cfg!(test) && !package.is_fresh() {
+            drop(package);
+            self.queue_manifest_refresh(system, hardware, revision);
+            return;
+        }
+        let result = lifecycle::measure(Log::Startup, "report-manifest-refresh", || {
+            package.refresh_states(&system, &hardware)
+        });
+        if let Err(err) = result {
+            push_journal(&mut self.journal, format!("[ERROR] manifest: {err}"));
         }
     }
 
@@ -4301,8 +4403,15 @@ impl WinStateDiagApp {
                 sensor_packages.push(Arc::clone(&request.package));
             }
         }
+        let had_sensor_requests = !sensor_packages.is_empty();
         for package in sensor_packages {
             self.prepare_sensor_package(&package);
+        }
+        if had_sensor_requests {
+            self.sync_manifest_states();
+            if self.session_zip_job.is_some() {
+                return;
+            }
         }
         // v1.0: the current session and any earlier session a module still
         // completed into (each package once).
@@ -4323,33 +4432,38 @@ impl WinStateDiagApp {
             if (current && current_failed) || !self.prepare_sensor_package(&shared) {
                 continue;
             }
-            let mut package = report_package::lock(&shared);
+            let Some(mut package) = report_package::try_lock(&shared) else {
+                continue;
+            };
             if !package.needs_finalize() {
                 self.sensor_reports
                     .retain(|r| !Arc::ptr_eq(&r.package, &shared));
                 continue;
             }
             let finalize_started = std::time::Instant::now();
-            let journal_result = if current {
-                package.snapshot_session_journal(
-                    &self
-                        .journal
+            let journal = if current {
+                Some(
+                    self.journal
                         .entries
                         .iter()
                         .map(SessionJournal::technical_line)
-                        .collect::<Vec<_>>(),
+                        .collect(),
                 )
-            } else if let Some(journal) = self
-                .sensor_reports
-                .iter()
-                .find(|r| Arc::ptr_eq(&r.package, &shared))
-                .and_then(|r| r.sealed_journal.as_deref())
-            {
-                package.snapshot_session_journal(journal)
             } else {
-                Ok(())
+                self.sensor_reports
+                    .iter()
+                    .find(|r| Arc::ptr_eq(&r.package, &shared))
+                    .and_then(|r| r.sealed_journal.clone())
             };
-            let result = journal_result.and_then(|_| package.finalize());
+            if !cfg!(test) && package.markdown_path().is_some() {
+                drop(package);
+                self.queue_session_finalization(shared, journal);
+                return;
+            }
+            let Some(ticket) = package.reserve_finalization() else {
+                continue;
+            };
+            let result = package.run_finalization(ticket, journal.as_deref());
             drop(package);
             self.sensor_reports
                 .retain(|r| !Arc::ptr_eq(&r.package, &shared));
@@ -4366,10 +4480,8 @@ impl WinStateDiagApp {
             );
             let d = i18n::t(self.language);
             match result {
-                Ok(removed) if !removed.is_empty() => {
-                    push_journal(&mut self.journal, d.journal_report_finalized.to_string())
-                }
-                Ok(_) => {}
+                Ok(true) => push_journal(&mut self.journal, d.journal_report_finalized.to_string()),
+                Ok(false) => {}
                 Err(err) => {
                     let message = d
                         .journal_report_finalize_failed_fmt
@@ -4819,6 +4931,7 @@ impl WinStateDiagApp {
                 self.record_driver_check(stamp, summary, true);
                 self.driver_previous = None;
                 self.driver_last_error = None;
+                self.driver_ui.new_scan();
                 self.driver_audit = DriverAuditState::Done(Box::new(report));
             }
             Err(err) => {
@@ -4876,14 +4989,7 @@ impl WinStateDiagApp {
     fn overall_target(&self) -> f32 {
         match &self.state {
             RunState::Idle => 0.0,
-            RunState::Done { .. } => {
-                if report_package::lock(&self.package).needs_finalize() {
-                    let n = if self.include_hardware { 18.0 } else { 17.0 };
-                    (n - 1.0) / n
-                } else {
-                    1.0
-                }
-            }
+            RunState::Done { .. } => 1.0,
             RunState::Running { stage, .. }
             | RunState::Failed { stage, .. }
             | RunState::Cancelled { stage, .. } => engine::session_fraction(
@@ -4909,7 +5015,10 @@ impl WinStateDiagApp {
     }
 
     /// Builds the presentation view-model from real application state.
-    fn build_vm(&mut self, dt: f32, time: f64) -> DashboardVm {
+    fn build_vm(&mut self, _dt: f32, time: f64) -> DashboardVm {
+        if let Some(error) = self.refresh_package_display() {
+            push_journal(&mut self.journal, format!("[ERROR] Markdown: {error}"));
+        }
         let running = self.is_running();
         let bench_running = self.benchmark_is_running();
         let d = i18n::t(self.language);
@@ -4927,11 +5036,15 @@ impl WinStateDiagApp {
             },
         );
         let step_count = EXPC_STEP_COUNT as usize;
+        let ru = self.language == Language::Ru;
         let mut stages = Vec::with_capacity(step_count);
         for i in 0..step_count {
             let status = self.expc_tracker.status[i];
-            let ipct = self.expc_tracker.internal_pct[i];
-            let (state, fraction, right) = match (&self.state, status) {
+            let ipct = self.expc_tracker.internal_pct[i].min(99);
+            let driver_phase = (i == step_count - 1 && status == SubStageStatus::Done)
+                .then_some(self.expc_tracker.session_drivers)
+                .flatten();
+            let (mut state, mut fraction, mut right) = match (&self.state, status) {
                 (RunState::Idle, _) => (RowState::Pending, None, d.stage_waiting.to_string()),
                 (RunState::Cancelled { .. }, SubStageStatus::Running) => (
                     RowState::Pending,
@@ -4941,10 +5054,9 @@ impl WinStateDiagApp {
                 (_, SubStageStatus::Pending) => (RowState::Pending, None, d.stage_waiting.into()),
                 (_, SubStageStatus::Running) => {
                     if EXPC_DEEP_FLAGS[i] && ipct > 0 {
-                        smooth_toward(&mut self.deep_check_smoothed[i], ipct as f32 / 100.0, dt);
                         (
                             RowState::Running,
-                            Some(self.deep_check_smoothed[i]),
+                            Some(ipct as f32 / 100.0),
                             format!("{ipct}%"),
                         )
                     } else {
@@ -4953,8 +5065,33 @@ impl WinStateDiagApp {
                 }
                 (_, SubStageStatus::Done) => (RowState::Done, Some(1.0), "100%".into()),
                 (_, SubStageStatus::Skipped) => (RowState::Skipped, None, d.stage_skipped.into()),
-                (_, SubStageStatus::Error) => (RowState::Error, Some(1.0), d.stage_error.into()),
+                (_, SubStageStatus::Error) => (RowState::Error, None, d.stage_error.into()),
             };
+            if let Some(phase) = driver_phase {
+                (state, fraction, right) = match (&self.state, phase) {
+                    (_, SessionDriverStage::Complete) => (state, fraction, right),
+                    (_, SessionDriverStage::Partial) => {
+                        (RowState::Partial, None, d.state_partial.into())
+                    }
+                    (_, SessionDriverStage::Failed) => {
+                        (RowState::Error, None, d.stage_error.into())
+                    }
+                    (RunState::Cancelled { .. }, _) => {
+                        (RowState::Pending, None, d.overall_status_stopped.into())
+                    }
+                    (RunState::Failed { .. }, _) => (RowState::Error, None, d.stage_error.into()),
+                    (_, SessionDriverStage::Queued) => (
+                        RowState::Running,
+                        None,
+                        rpt(ru, "A5 в очереди", "A5 queued").into(),
+                    ),
+                    (_, SessionDriverStage::Running) => (
+                        RowState::Running,
+                        None,
+                        rpt(ru, "Проверка A5", "Checking A5").into(),
+                    ),
+                };
+            }
             // v0.4.0: a completed deep check also shows what it found
             // (icon + hover explanation); "100%" keeps meaning "completed".
             let outcome = (state == RowState::Done)
@@ -4971,7 +5108,7 @@ impl WinStateDiagApp {
             if let Some(o) = outcome {
                 full_label.push('\n');
                 full_label.push_str(&deep_checks::describe(o, &d.deep_check_findings));
-                if o.result == CheckResult::Attention {
+                if o.result == CheckResult::Attention && o.check != DeepCheck::Chkdsk {
                     full_label.push('\n');
                     full_label.push_str(
                         &d.deep_check_manual_command_fmt
@@ -4982,21 +5119,32 @@ impl WinStateDiagApp {
             }
             let detail = stage_details.get(i);
             let (sys_events, bugchecks) = consistency_inputs;
-            let result = detail.map(|e| e.state).filter(|st| {
-                !matches!(
-                    st,
-                    details::StageState::Waiting | details::StageState::Running
-                )
-            });
-            let repaired = self.deep_check_at(i).is_some_and(|o| {
-                o.finding_class() == Some(crate::deep_checks::ChkdskFinding::Repaired)
-            });
-            let result_text = if repaired && result.is_some() {
-                d.chkdsk_repaired_label.to_string()
-            } else {
-                result
-                    .map(|st| d.expc_state_labels[st.index()].to_string())
+            let result = match driver_phase {
+                Some(SessionDriverStage::Queued | SessionDriverStage::Running) => None,
+                Some(SessionDriverStage::Partial) => Some(details::StageState::Unknown),
+                Some(SessionDriverStage::Failed) => Some(details::StageState::Attention),
+                _ => detail.map(|e| e.state).filter(|st| {
+                    !matches!(
+                        st,
+                        details::StageState::Waiting | details::StageState::Running
+                    )
+                }),
+            };
+            let ntfs_finding = self.deep_check_at(i).and_then(|o| o.finding_class());
+            let result_text = if result.is_some() {
+                let ru = self.language == i18n::Language::Ru;
+                ntfs_finding
+                    .and_then(|f| {
+                        f.current_label(ru).or_else(|| {
+                            (f == crate::deep_checks::ChkdskFinding::Repaired)
+                                .then_some(d.chkdsk_repaired_label)
+                        })
+                    })
+                    .map(str::to_owned)
+                    .or_else(|| result.map(|st| d.expc_state_labels[st.index()].to_owned()))
                     .unwrap_or_default()
+            } else {
+                String::new()
             };
             let mut short_finding = detail
                 .and_then(|e| e.findings.first().cloned())
@@ -5012,6 +5160,11 @@ impl WinStateDiagApp {
                 short_finding = note;
             }
             let duration = self.expc_tracker.durations[i]
+                .or_else(|| {
+                    (i == 12 && state == RowState::Running)
+                        .then(|| self.expc_tracker.started[i].map(|t| t.elapsed()))
+                        .flatten()
+                })
                 .map(|t| {
                     let s = t.as_secs();
                     if s >= 60 {
@@ -5023,14 +5176,36 @@ impl WinStateDiagApp {
                 .unwrap_or_default();
             stages.push(StageRow {
                 number: i + 1,
-                label: d.stage_short[i].to_string(),
+                label: (i == 12)
+                    .then(|| self.expc_tracker.chkdsk_label.clone())
+                    .flatten()
+                    .unwrap_or_else(|| d.stage_short[i].to_string()),
                 full_label,
                 state,
                 fraction,
-                right_text: right,
+                right_text: if i == 12 && state == RowState::Running {
+                    let stage = if self.language == i18n::Language::Ru {
+                        "Этап"
+                    } else {
+                        "Stage"
+                    };
+                    self.expc_tracker.chkdsk_phase.map_or_else(
+                        || right.clone(),
+                        |phase| {
+                            if right.is_empty() {
+                                format!("{stage} {phase}")
+                            } else {
+                                format!("{stage} {phase} · {right}")
+                            }
+                        },
+                    )
+                } else {
+                    right
+                },
                 active: running
                     && state == RowState::Running
-                    && self.expc_tracker.active_index == Some(i),
+                    && (self.expc_tracker.active_index == Some(i)
+                        || driver_phase == Some(SessionDriverStage::Running)),
                 started: self.expc_tracker.started[i].is_some()
                     && !matches!(self.state, RunState::Idle),
                 finding,
@@ -5066,7 +5241,7 @@ impl WinStateDiagApp {
             {
                 row.state = RowState::Running;
                 row.active = true;
-                row.fraction = progress.percent.map(|v| v / 100.0);
+                row.fraction = progress.percent.map(|v| v.min(99.) / 100.);
                 row.right_text = "RUNNING".into();
                 row.short_finding = progress.phase;
                 row.repair_available = false;
@@ -5074,11 +5249,19 @@ impl WinStateDiagApp {
         }
         // ---- Overall ring + time ----
         let target = self.overall_target();
-        smooth_toward(&mut self.ring_smoothed, target, dt);
-        let displayed = if matches!(self.state, RunState::Idle | RunState::Done { .. }) {
+        let execution_incomplete = matches!(
+            self.expc_tracker.session_drivers,
+            Some(
+                SessionDriverStage::Queued
+                    | SessionDriverStage::Running
+                    | SessionDriverStage::Partial
+                    | SessionDriverStage::Failed
+            )
+        ) || self.expc_tracker.status.contains(&SubStageStatus::Error);
+        let displayed = if matches!(self.state, RunState::Done { .. }) && !execution_incomplete {
             target
         } else {
-            self.ring_smoothed
+            target.min(0.99)
         };
         let (status_text, tone) = match &self.state {
             RunState::Idle => (d.overall_status_waiting, Tone::Idle),
@@ -5101,7 +5284,7 @@ impl WinStateDiagApp {
         };
         let eta = match &self.state {
             RunState::Running { .. } if target > 0.05 && elapsed_secs > 5 => {
-                "Время завершения неизвестно".into()
+                rpt(ru, "Время завершения неизвестно", "Completion time unknown").into()
             }
             RunState::Running { .. } => d.overall_eta_calculating.to_string(),
             RunState::Done { .. } => "00:00:00".to_string(),
@@ -5128,9 +5311,7 @@ impl WinStateDiagApp {
             hw_row.state = ModuleState::NotSelected;
             hw_row.status_text = d.module_status_not_selected.into();
         }
-        let package_error = report_package::lock(&self.package)
-            .packaging_error()
-            .is_some();
+        let package_error = self.package_status.error;
         let finished = matches!(self.state, RunState::Done { .. });
         let checks = self.diag_checks();
         let failed_check = checks
@@ -5161,7 +5342,11 @@ impl WinStateDiagApp {
         };
         let overall = OverallVm {
             fraction: displayed,
-            percent_text: format!("{:.0}%", (displayed * 100.0).clamp(0.0, 100.0)),
+            percent_text: if execution_incomplete && finished {
+                "—".into()
+            } else {
+                format!("{:.0}%", (displayed * 100.0).clamp(0.0, 100.0))
+            },
             status_text: if package_error {
                 rpt(
                     self.language == Language::Ru,
@@ -5169,7 +5354,11 @@ impl WinStateDiagApp {
                     "Report creation error",
                 )
                 .into()
-            } else if finished {
+            } else if finished
+                && !execution_incomplete
+                && tone != Tone::Error
+                && status_text != d.overall_status_done_partial
+            {
                 d.curop_done_name.into()
             } else {
                 status_text.to_string()
@@ -5208,12 +5397,12 @@ impl WinStateDiagApp {
                 let active = self.expc_tracker.active_index;
                 match (stage, active) {
                     (Stage::SystemDiagnostics, Some(idx)) => {
-                        let ipct = self.expc_tracker.internal_pct[idx];
+                        let ipct = self.expc_tracker.internal_pct[idx].min(99);
                         let determinate = EXPC_DEEP_FLAGS[idx] && ipct > 0;
                         OperationVm {
                             name: d.stage_short[idx].into(),
                             subtitle: d.stage_description[idx].into(),
-                            fraction: determinate.then(|| self.deep_check_smoothed[idx]),
+                            fraction: determinate.then_some(ipct as f32 / 100.0),
                             percent_text: if determinate {
                                 format!("{ipct}%")
                             } else {
@@ -5244,8 +5433,14 @@ impl WinStateDiagApp {
                             name: name.into(),
                             subtitle: if matches!(stage, Stage::DriverAudit) {
                                 self.driver_progress
-                                    .lock()
-                                    .map(|p| p.clone())
+                                    .try_lock()
+                                    .map(|progress| {
+                                        if ru {
+                                            crate::user_log::progress(&progress)
+                                        } else {
+                                            progress.clone()
+                                        }
+                                    })
                                     .unwrap_or_else(|_| subtitle.into())
                             } else {
                                 subtitle.into()
@@ -5256,16 +5451,6 @@ impl WinStateDiagApp {
                             tone: Tone::Running,
                         }
                     }
-                }
-            }
-            RunState::Done { .. } if report_package::lock(&self.package).needs_finalize() => {
-                OperationVm {
-                    name: "Упаковка и проверка ZIP".into(),
-                    subtitle: "Финализация отчёта; завершение ещё не подтверждено".into(),
-                    fraction: None,
-                    percent_text: String::new(),
-                    indeterminate: true,
-                    tone: Tone::Running,
                 }
             }
             RunState::Done { zip_path } => OperationVm {
@@ -5287,8 +5472,12 @@ impl WinStateDiagApp {
                         )
                     }
                 },
-                fraction: Some(1.0),
-                percent_text: "100%".into(),
+                fraction: (!execution_incomplete).then_some(1.0),
+                percent_text: if execution_incomplete {
+                    String::new()
+                } else {
+                    "100%".into()
+                },
                 indeterminate: false,
                 tone: self.done_verdict(d).1,
             },
@@ -5515,23 +5704,33 @@ impl WinStateDiagApp {
         };
 
         // The session package is the report, whichever module created it.
-        let package_zip = report_package::lock(&self.package).final_zip();
-        let result = match (&self.state, package_zip) {
+        let (package_zip, markdown, unpacked_report, publishing) = self
+            .package
+            .try_lock()
+            .map(|package| {
+                (
+                    package.final_zip(),
+                    package.markdown_path().map(Path::to_path_buf),
+                    package.has_unpacked_report(),
+                    package.needs_finalize(),
+                )
+            })
+            .unwrap_or_default();
+        let result = match (&self.state, markdown.as_ref().or(package_zip.as_ref())) {
             (RunState::Running { .. }, _) => ResultVm::Running,
-            (RunState::Done { zip_path }, None)
-                if report_package::lock(&self.package).pending_publication(zip_path) =>
-            {
-                ResultVm::Running
-            }
-            (RunState::Done { zip_path }, _) => ResultVm::Done {
-                path_display: display_report_path(zip_path),
-                attention: report_attention(zip_path.is_file(), self.report_opened),
+            (RunState::Done { .. }, _) if publishing => ResultVm::Running,
+            (RunState::Done { zip_path }, display) => ResultVm::Done {
+                path_display: display_report_path(display.unwrap_or(zip_path)),
+                attention: report_attention(
+                    display.unwrap_or(zip_path).is_file(),
+                    self.report_opened,
+                ),
             },
             (RunState::Failed { message, .. }, _) => ResultVm::Failed {
                 message: message.clone(),
             },
             (RunState::Idle | RunState::Cancelled { .. }, Some(zip)) => ResultVm::Done {
-                path_display: display_report_path(&zip),
+                path_display: display_report_path(zip),
                 attention: report_attention(zip.is_file(), self.report_opened),
             },
             (RunState::Idle | RunState::Cancelled { .. }, None) => ResultVm::Idle,
@@ -5558,7 +5757,12 @@ impl WinStateDiagApp {
         // The status bar carries the compact Current Operation (the master
         // has no separate card for it): the running step with its detail
         // and percentage, otherwise the operation's final/idle state.
-        let status_left = current_operation_status_text(d, bench_running, &self.state, &operation);
+        let status_left = self
+            .startup_stage_caption()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                current_operation_status_text(d, bench_running, &self.state, &operation)
+            });
         let now = sysinfo::local_time();
         let drivers = match &self.driver_audit {
             _ if self.driver_last_error.is_some()
@@ -5591,11 +5795,25 @@ impl WinStateDiagApp {
         DashboardVm {
             bios: self.bios_view(),
             ai_export_enabled: !self.report_busy() && self.ai_export.rx.is_none(),
+            markdown_ready: markdown.is_some(),
+            session_zip_ready: !self.report_busy() && (unpacked_report || package_zip.is_some()),
+            session_zip_busy: self.session_zip_job.is_some(),
             ai_export_busy: self.ai_export.rx.is_some(),
+            drivers_fraction: self
+                .driver_progress
+                .lock()
+                .ok()
+                .and_then(|stage| driver_audit::progress_fraction(&stage)),
             drivers_progress: self
                 .driver_progress
                 .lock()
-                .map(|p| p.clone())
+                .map(|p| {
+                    if p.is_empty() || self.language != Language::Ru {
+                        p.clone()
+                    } else {
+                        crate::user_log::progress(&p)
+                    }
+                })
                 .unwrap_or_default(),
             controls_enabled: !running,
             stop_enabled: self.stop_enabled(),
@@ -5627,19 +5845,53 @@ impl WinStateDiagApp {
             ssd_disks: self
                 .ssd_candidates
                 .iter()
-                .map(|c| DiskEntryVm {
-                    drive_letter: storage_topology::drive_letter_text(c),
-                    model: if c.disk.model.trim().is_empty() {
-                        format!("PhysicalDrive{}", c.disk.index)
+                .map(|c| {
+                    use storage_topology::TargetCheck;
+                    let ru = self.language == Language::Ru;
+                    let letter = storage_topology::drive_letter_text(c);
+                    let free_bytes = self
+                        .drive_optimizer
+                        .benchmark_free_bytes(c.disk.index, &letter);
+                    let block_reason = if c.volume.is_none() {
+                        Some(d.ssd_state_no_target)
+                    } else if c.disk.serial.is_empty() {
+                        Some(TargetCheck::Unverified.text(ru))
+                    } else if c.volume.as_ref().is_some_and(|v| !v.writable) {
+                        Some(TargetCheck::NotWritable.text(ru))
+                    } else if free_bytes
+                        .is_some_and(|free| free < storage_benchmark::DIAGNOSTIC_REQUIRED_BYTES)
+                    {
+                        Some(TargetCheck::InsufficientSpace.text(ru))
                     } else {
-                        c.disk.model.trim().to_string()
-                    },
-                    volume_label: storage_topology::volume_label_text(c),
-                    capacity: storage_topology::capacity_text(&c.disk),
-                    interface: storage_topology::interface_text(&c.disk),
-                    serial: storage_topology::serial_text(&c.disk),
-                    is_system: c.is_system,
-                    has_target: c.volume.as_ref().is_some_and(|v| v.writable),
+                        None
+                    };
+                    DiskEntryVm {
+                        drive_letter: letter,
+                        model: if c.disk.model.trim().is_empty() {
+                            format!("PhysicalDrive{}", c.disk.index)
+                        } else {
+                            c.disk.model.trim().to_string()
+                        },
+                        volume_label: storage_topology::volume_label_text(c),
+                        capacity: storage_topology::capacity_text(&c.disk),
+                        interface: storage_topology::interface_text(&c.disk),
+                        serial: storage_topology::serial_text(&c.disk).map(|serial| {
+                            let len = serial.chars().count();
+                            let suffix = serial
+                                .chars()
+                                .skip(len.saturating_sub(4))
+                                .collect::<String>();
+                            if len > 4 {
+                                format!("••••{suffix}")
+                            } else {
+                                "••••".into()
+                            }
+                        }),
+                        free_bytes,
+                        block_reason,
+                        is_system: c.is_system,
+                        has_target: block_reason.is_none(),
+                    }
                 })
                 .collect(),
             ssd_selected: self.ssd_selected,
@@ -5658,16 +5910,254 @@ impl WinStateDiagApp {
             animate: true,
             lang: self.language,
             page: self.page,
+            shell_hint: self.shell_hint(),
             crash: self.crash_vm(),
             sensors: self.sensors_vm(),
             gpo: self.gpo_vm(),
             system_state: self.system_state_vm(),
             smart: self.smart_rows(),
+            drives: self.drive_optimizer.panel(self.language == Language::Ru),
             passport: self.passport_rows(),
         }
     }
 
+    fn open_admin_shell(&mut self) {
+        if cfg!(test) || self.shell_rx.is_some() || !crate::access::session() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = self.repaint.clone();
+        self.shell_rx = Some(rx);
+        let selected = self.shell_selected.clone();
+        let placement = crate::shell_ps::capture_placement();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::shell_ps::launch(selected.as_deref(), placement));
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn shell_hint(&self) -> Option<String> {
+        let ru = self.language == Language::Ru;
+        match self.shell_catalog.as_ref()? {
+            Ok(catalog) => Some(
+                crate::shell_ps::selected(catalog, self.shell_selected.as_deref())
+                    .map(|entry| format!("{}\n{}", entry.label, entry.path.display()))
+                    .unwrap_or_else(|| {
+                        crate::shell_ps::LaunchError::SelectionUnavailable.message(ru)
+                    }),
+            ),
+            Err(error) => Some(error.message(ru)),
+        }
+    }
+
+    fn request_shell_catalog(&mut self) {
+        if cfg!(test) || self.shell_catalog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = self.repaint.clone();
+        self.shell_catalog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::shell_ps::discover());
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn shell_options(&mut self, ctx: &egui::Context) {
+        if !self.shell_options_open {
+            return;
+        }
+        use crate::ui::satin as s;
+        let ru = self.language == Language::Ru;
+        let tr = |a, b| if ru { a } else { b };
+        let mut set = None;
+        let modal = egui::Modal::new(egui::Id::new("shell_version_options"))
+            .frame(
+                egui::Frame::new()
+                    .fill(s::ROOT)
+                    .stroke(egui::Stroke::new(1.5, s::INFO))
+                    .corner_radius(14)
+                    .inner_margin(16),
+            )
+            .backdrop_color(egui::Color32::from_black_alpha(155))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 56.).clamp(244., 610.));
+                ui.heading(
+                    egui::RichText::new(tr(
+                        "PowerShell от администратора",
+                        "Administrator PowerShell",
+                    ))
+                    .color(s::CYAN),
+                );
+                ui.add_space(8.);
+                if ui
+                    .selectable_label(self.shell_selected.is_none(), tr("Авто", "Auto"))
+                    .clicked()
+                {
+                    set = Some(None);
+                }
+                match self.shell_catalog.as_ref() {
+                    Some(Ok(list)) => {
+                        egui::ScrollArea::vertical()
+                            .max_height((ctx.content_rect().height() - 132.).max(80.))
+                            .show(ui, |ui| {
+                                for entry in list {
+                                    let current = self.shell_selected.as_ref() == Some(&entry.path);
+                                    let title = if entry.preview {
+                                        format!("{} · Preview", entry.label)
+                                    } else {
+                                        entry.label.clone()
+                                    };
+                                    if ui
+                                        .selectable_label(current, title)
+                                        .on_hover_text(entry.path.display().to_string())
+                                        .clicked()
+                                    {
+                                        set = Some(Some(entry.path.clone()));
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(entry.path.display().to_string())
+                                            .small()
+                                            .color(s::MUTED),
+                                    );
+                                }
+                            });
+                    }
+                    Some(Err(error)) => {
+                        ui.label(error.message(ru));
+                    }
+                    None => {
+                        ui.label(tr("Проверяются установки…", "Checking installations…"));
+                    }
+                }
+            });
+        let chosen = set.is_some();
+        if let Some(value) = set {
+            self.shell_selected = value;
+            self.open_admin_shell();
+        }
+        if modal.should_close() || chosen {
+            self.shell_options_open = false;
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("shell_version_button")));
+        }
+    }
+
+    fn poll_admin_shell(&mut self) {
+        if self.shell_catalog_rx.is_none() && self.shell_catalog.is_none() {
+            self.request_shell_catalog();
+        }
+        if let Some(rx) = &self.shell_catalog_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.shell_catalog = Some(result);
+                    self.shell_catalog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.shell_catalog = Some(Err(crate::shell_ps::LaunchError::Missing));
+                    self.shell_catalog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.shell_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.shell_rx = None;
+                    if let Err(error) = result {
+                        self.push_notice(error.message(self.language == Language::Ru));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.shell_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn cleanup_mutating(&self) -> bool {
+        self.maintenance.mutating() || self.smart_clean.mutating()
+    }
+
+    fn maintenance_page(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let root = self.language_pref_dir.clone();
+        self.maintenance
+            .launch(root.clone(), self.reports_root.clone(), ui.ctx());
+        let conflicts = self.is_running()
+            || self.report_busy()
+            || self.repair_busy()
+            || self.repair_center.rx.is_some()
+            || self.repair_center.plan.is_some()
+            || self.reliability_ui.rx.is_some()
+            || self.crash_rx.is_some()
+            || self.dump_manager.busy()
+            || self.benchmark_is_running();
+        let has_incidents = self
+            .crash
+            .inventory
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .is_some_and(|v| !v.bugchecks.is_empty() || !v.incidents.is_empty());
+        let rect = Rect::from_min_max(
+            full.min + vec2(12., ui::satin::HEADER_HEIGHT + 14.),
+            full.max - vec2(12., 8.),
+        );
+        let native = self.maintenance.view(
+            ui,
+            rect,
+            self.language == Language::Ru,
+            &root,
+            conflicts,
+            has_incidents,
+        );
+        if let Some(operation) = native
+            && !conflicts
+        {
+            self.page = Page::Repair;
+            if operation.mutating() {
+                self.stage_center_plan(operation);
+            } else {
+                self.start_repair_center(operation);
+            }
+        }
+        if let Some(files) = self.maintenance.take_evidence()
+            && !files.is_empty()
+        {
+            self.begin_operation(false);
+            self.claim_package("maintenance");
+            self.contribute_evidence("maintenance", "Обслуживание", files);
+        }
+    }
+
     fn apply(&mut self, action: Action) {
+        if (self.drive_optimizer.running() || self.drive_optimizer.observing())
+            && matches!(
+                action,
+                Action::Start
+                    | Action::Reset
+                    | Action::BenchmarkStart
+                    | Action::RequestRepair(_)
+                    | Action::RequestWindowsRepair
+            )
+        {
+            return;
+        }
+        if self.cleanup_mutating()
+            && matches!(
+                action,
+                Action::Start
+                    | Action::Reset
+                    | Action::AnalyzeDumps
+                    | Action::ManageDumps
+                    | Action::RequestRepair(_)
+                    | Action::RequestWindowsRepair
+                    | Action::BenchmarkStart
+            )
+        {
+            return;
+        }
         if self.repair_center.rx.is_some()
             && !matches!(
                 action,
@@ -5708,6 +6198,40 @@ impl WinStateDiagApp {
         }
         match action {
             Action::About => self.about.open = true,
+            Action::OpenSettings => self.header_settings = true,
+            Action::OpenAccess => self.about.open_access(),
+            Action::OpenPowerShell => self.open_admin_shell(),
+            Action::OpenPowerShellOptions => {
+                if crate::access::session() {
+                    self.shell_options_open = true;
+                    self.request_shell_catalog();
+                }
+            }
+            Action::ShowRamDetails => self.ram_details_open = true,
+            Action::OpenDriveOptimizer => {
+                self.drive_optimizer.open(&self.language_pref_dir);
+            }
+            Action::OpenDrive(index) => self
+                .drive_optimizer
+                .open_device(&self.language_pref_dir, index),
+            Action::RefreshDrives => {
+                self.drive_optimizer
+                    .ensure_inventory(&self.language_pref_dir);
+                self.drive_optimizer.refresh(true);
+            }
+            Action::ManageDumps => self.dump_manager.open = true,
+            Action::OpenCrashIncident(id) => self.dump_manager.open_incident(&id),
+            Action::RefreshCrashOverview => {
+                if !cfg!(test)
+                    && !matches!(
+                        self.crash.install,
+                        InstallState::Running { .. } | InstallState::Verifying
+                    )
+                    && let Some(ctx) = self.repaint.as_ref()
+                {
+                    self.dump_manager.scan_overview(ctx, None, true);
+                }
+            }
             Action::RequestRepair(index) => self.request_repair(index),
             Action::RequestWindowsRepair => self.request_windows_repair(),
             Action::Start => self.start_diagnostics(),
@@ -5771,8 +6295,69 @@ impl WinStateDiagApp {
                     self.clipboard_out = Some(row.value.clone());
                 }
             }
+            Action::OpenReport
+                if self
+                    .package
+                    .try_lock()
+                    .is_ok_and(|p| p.markdown_path().is_some()) =>
+            {
+                self.apply(Action::OpenMarkdown);
+            }
             Action::OpenReport => self.open_final_report(&engine::open_report),
-            Action::OpenFolder => self.open_final_report_folder(&engine::open_report_folder),
+            Action::ExportReportZip => self.export_current_zip(),
+            Action::SnapshotMarkdown => self.request_markdown_snapshot(None),
+            Action::OpenFolder => {
+                let md = self
+                    .package
+                    .try_lock()
+                    .ok()
+                    .and_then(|package| package.markdown_path().map(Path::to_path_buf));
+                if let Some(md) = md {
+                    if let Err(error) = engine::open_containing_folder(&md) {
+                        self.push_notice(error);
+                    }
+                } else {
+                    self.open_final_report_folder(&engine::open_report_folder);
+                }
+            }
+            Action::OpenMarkdown | Action::SaveMarkdown => {
+                let md = self
+                    .package
+                    .try_lock()
+                    .ok()
+                    .and_then(|package| package.markdown_path().map(Path::to_path_buf));
+                if let Some(md) = md {
+                    if matches!(action, Action::OpenMarkdown) {
+                        if std::fs::metadata(&md).is_ok_and(|meta| meta.len() > 4 * 1024 * 1024)
+                            && !cfg!(test)
+                        {
+                            if let Err(error) = engine::open_report(&md) {
+                                self.push_notice(error);
+                            }
+                            return;
+                        }
+                        match Self::read_markdown_view(&md) {
+                            Ok(text) => self.markdown_view = Some((md, text)),
+                            Err(error) => self.push_notice(error.to_string()),
+                        }
+                    } else {
+                        let title = if self.language == Language::Ru {
+                            "Сохранить копию Markdown"
+                        } else {
+                            "Save a Markdown copy"
+                        };
+                        let name = md
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("WinDiag.AI.md");
+                        if let crate::win_dialog::SavePick::Path(target) =
+                            crate::win_dialog::save_as(&self.reports_root, name, title)
+                        {
+                            self.request_markdown_snapshot(Some(target));
+                        }
+                    }
+                }
+            }
             Action::BenchmarkStart => self.start_benchmark(),
             Action::BenchmarkCancel => {
                 if let BenchmarkUiState::Running { cancel, .. } = &self.benchmark_state {
@@ -5834,11 +6419,18 @@ impl WinStateDiagApp {
                 self.page = page;
             }
             Action::AnalyzeDumps => self.start_crash_analysis(),
-            Action::ShowCrashDetails => self.crash_details_open = true,
-            Action::ShowAnalyzerLog => self.crash.install_log_open = true,
+            Action::ShowCrashDetails => self.dump_manager.open = true,
+            Action::ShowAnalyzerLog => self.dump_manager.open_center_analyzer(),
             // v1.0: the hidden install is observed to its end and re-detects
             // the analyzer itself (no blind periodic re-scans).
-            Action::InstallAnalyzer => self.install_analyzer(),
+            Action::InstallAnalyzer => {
+                self.install_analyzer();
+                self.dump_manager.open_center_analyzer();
+            }
+            Action::RestoreAnalyzer => {
+                self.restore_analyzer();
+                self.dump_manager.open_center_analyzer();
+            }
             // v1.0: an explicit module run (its own session when Client /
             // Computer changed, see `begin_operation`).
             Action::InstallPawnIo => self.request_pawnio_install(),
@@ -5862,7 +6454,7 @@ impl WinStateDiagApp {
             Action::ConnectAida => {
                 self.connect_powerlab_aida(true);
                 if self.reference.is_none() {
-                    self.powerlab.sample_immediately();
+                    self.powerlab.begin_aida_refresh();
                 }
             }
             Action::ChooseAidaExecutable => self.choose_aida_executable(),
@@ -5967,7 +6559,11 @@ impl WinStateDiagApp {
         let physical = ctx.content_rect().size() * ctx.pixels_per_point();
         let target_ppp =
             ui::fit_pixels_per_point(physical.x, physical.y).max(ui::MIN_PIXELS_PER_POINT);
-        let zoom = target_ppp / native;
+        let zoom = if matches!(self.page, Page::Repair | Page::Maintenance) {
+            1.
+        } else {
+            target_ppp / native
+        };
         if (ctx.zoom_factor() - zoom).abs() > 0.002 {
             ctx.set_zoom_factor(zoom);
             ctx.request_repaint();
@@ -5981,6 +6577,9 @@ impl WinStateDiagApp {
             return;
         }
         let mut open = self.drivers_open;
+        let mut driver_ui = std::mem::take(&mut self.driver_ui);
+        let ru = self.language == Language::Ru;
+        let mut cancel_local = false;
         let mut rerun = false;
         let mut close_drivers = false;
         let mut export: Option<ExportAction> = None;
@@ -6028,6 +6627,38 @@ impl WinStateDiagApp {
                     }
                     DriverAuditState::Running(_) => {
                         ui.label(d.driver_popup_running);
+                        let stage = self
+                            .driver_progress
+                            .lock()
+                            .map(|p| p.clone())
+                            .unwrap_or_default();
+                        if !stage.is_empty() {
+                            ui.label(if ru {
+                                crate::user_log::progress(&stage)
+                            } else {
+                                stage.clone()
+                            });
+                        }
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 8.0),
+                            egui::Sense::hover(),
+                        );
+                        crate::ui::spectrum::paint(
+                            ui,
+                            rect,
+                            driver_audit::progress_fraction(&stage),
+                            c::BLUE_ACCENT,
+                        );
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(120));
+                        cancel_local |= details::secondary_button(
+                            ui,
+                            if ru { "Остановить" } else { "Stop" },
+                            self.driver_cancel
+                                .as_ref()
+                                .is_some_and(|flag| !flag.load(Ordering::Relaxed)),
+                        )
+                        .clicked();
                         history_act =
                             v11::driver_history_section(ui, d, &history, confirm_clear, has_report)
                                 .or(history_act);
@@ -6041,6 +6672,93 @@ impl WinStateDiagApp {
                     }
                     DriverAuditState::Done(base) => {
                         let report: &AuditReport = view.as_deref().unwrap_or(base);
+                        if !report.analysis.devices.is_empty()
+                            || !report.analysis.observations.coverage.is_empty()
+                            || !report.analysis.findings.is_empty()
+                        {
+                            driver_v2_window::tabs(ui, &mut driver_ui.section, ru);
+                            let max_height = (ui.available_height() - 82.0).max(110.0);
+                            if driver_ui.section == driver_v2_window::Section::Devices {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), max_height),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        if driver_ui.card_open() {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("wsd_a5_device_card")
+                                                .auto_shrink([false, false])
+                                                .max_height(max_height)
+                                                .show(ui, |ui| {
+                                                    driver_v2_window::content(
+                                                        ui,
+                                                        &mut driver_ui,
+                                                        report,
+                                                        ru,
+                                                    )
+                                                });
+                                        } else {
+                                            driver_v2_window::content(
+                                                ui,
+                                                &mut driver_ui,
+                                                report,
+                                                ru,
+                                            );
+                                        }
+                                    },
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("wsd_a5_sections")
+                                    .auto_shrink([false, false])
+                                    .max_height(max_height)
+                                    .show(ui, |ui| {
+                                        driver_v2_window::content(ui, &mut driver_ui, report, ru);
+                                        if driver_ui.section == driver_v2_window::Section::Journal {
+                                            history_act = v11::driver_history_section(
+                                                ui,
+                                                d,
+                                                &history,
+                                                confirm_clear,
+                                                has_report,
+                                            )
+                                            .or(history_act);
+                                        }
+                                    });
+                            }
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                if details::secondary_button(
+                                    ui,
+                                    if ru { "Журнал" } else { "Journal" },
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    driver_ui.section = driver_v2_window::Section::Journal;
+                                }
+                                rerun |= details::secondary_button(
+                                    ui,
+                                    d.driver_popup_retry,
+                                    !self.is_running() && self.driver_draining.is_none(),
+                                )
+                                .clicked();
+                                if details::primary_button(
+                                    ui,
+                                    if ru { "Сохранить" } else { "Save" },
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    history_act = Some(v11::HistoryAct::SaveReport);
+                                }
+                                close_drivers |=
+                                    details::secondary_button(ui, d.pp_close, true).clicked();
+                            });
+                            if let Some((text, color)) = &export_status {
+                                ui.colored_label(*color, text);
+                            }
+                            return;
+                        }
                         // v0.4.1 summary header: application UI, not a log line
                         // (no date/time); the rule text lives in the Info tip.
                         let (header_rerun, header_export) =
@@ -6242,6 +6960,10 @@ impl WinStateDiagApp {
             open = false;
         }
         self.drivers_open = open;
+        self.driver_ui = driver_ui;
+        if cancel_local && let Some(flag) = &self.driver_cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(act) = history_act {
             self.apply_history_act(ctx, act);
         }
@@ -6266,6 +6988,7 @@ impl WinStateDiagApp {
             return;
         }
         self.driver_export_status = None;
+        self.driver_ui.new_scan();
         self.driver_progress = Arc::new(Mutex::new(String::new()));
         self.begin_operation(false);
         self.claim_package("drivers");
@@ -6473,11 +7196,7 @@ impl WinStateDiagApp {
             ));
             // v1.0: CHKDSK execution vs finding are separate facts.
             if let Some(f) = o.finding_class() {
-                out.push(format!(
-                    "{} · execution_status=completed · finding_class={}",
-                    o.check.key(),
-                    f.code()
-                ));
+                out.push(format!("{} · finding_class={}", o.check.key(), f.code()));
             }
         }
         // v1.0 cross-module consistency note of this stage.
@@ -7454,24 +8173,52 @@ impl WinStateDiagApp {
         if self.ata_rx.is_none() {
             self.claim_package("ata");
         }
+        if !cfg!(test) && self.reference.is_none() {
+            let package = self.package_of("ata");
+            if !self
+                .drive_inventory_receipts
+                .iter()
+                .any(|pending| Arc::ptr_eq(pending, &package))
+            {
+                self.drive_inventory_receipts.push(package);
+            }
+            self.drive_optimizer
+                .ensure_inventory(&self.language_pref_dir);
+        }
         #[cfg(windows)]
         if self.reference.is_none() && !cfg!(test) && self.ata_rx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 use storage_topology::TopologySource;
                 let src = storage_topology::windows_source::WindowsTopologySource;
-                let disks = src.physical_disks();
+                let disks =
+                    lifecycle::measure(Log::Startup, "storage-wmi", || src.physical_disks());
                 let captured_at = local_iso(sysinfo::local_time());
-                let nvme = collect_automatic_nvme(
-                    &disks,
-                    &nvme_health::windows_source::WindowsNvmeReader,
-                    &captured_at,
-                );
+                let mut nvme = lifecycle::measure(Log::Startup, "nvme-smart", || {
+                    collect_automatic_nvme(
+                        &disks,
+                        &nvme_health::windows_source::WindowsNvmeReader,
+                        &captured_at,
+                    )
+                });
+                let requested = disks
+                    .iter()
+                    .filter(|d| d.bus_type == "NVMe")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut windows = nvme_health::read_reliability("powershell.exe", &requested);
+                for health in &mut nvme {
+                    health.reliability = windows.remove(&health.disk_index);
+                }
                 let list: Vec<AtaDisk> = disks
                     .into_iter()
                     .filter(|d| nvme_health::is_ata_bus(&d.bus_type))
                     .map(|d| AtaDisk {
-                        smart: crate::ata_smart::read(d.index),
+                        physical_identity: storage_topology::physical_disk_identity(&d),
+                        captured_at: captured_at.clone(),
+                        smart: lifecycle::measure(Log::Startup, "ata-smart", || {
+                            crate::ata_smart::read(d.index)
+                        }),
                         index: d.index,
                         model: d.model.trim().to_string(),
                         bus: d.bus_type.clone(),
@@ -7491,6 +8238,15 @@ impl WinStateDiagApp {
             Ok((list, nvme)) => {
                 self.ata_rx = None;
                 for health in &nvme {
+                    if let Some((windows, direct)) = nvme_health::wear_disagreement(health) {
+                        push_journal(
+                            &mut self.journal,
+                            format!(
+                                "Storage · Disk {} · MSFT wear reported {windows}% · NVMe SMART {direct}%",
+                                health.disk_index
+                            ),
+                        );
+                    }
                     self.nvme_health
                         .insert(health.physical_identity.clone(), health.clone());
                 }
@@ -7557,10 +8313,96 @@ impl WinStateDiagApp {
         #[cfg(windows)]
         if self.reference.is_none() && !cfg!(test) && self.passport_rx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = self.repaint.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(passport::collect(PS_HOST));
+                let result = lifecycle::measure(Log::Startup, "passport-powershell-cim", || {
+                    passport::collect(PS_HOST)
+                });
+                crate::startup_stage("passport: background result ready");
+                if tx.send(result).is_ok()
+                    && let Some(ctx) = repaint
+                {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             });
             self.passport_rx = Some(rx);
+        }
+    }
+
+    fn read_markdown_view(path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn draw_markdown_view(&mut self, ctx: &egui::Context) {
+        let Some((path, text)) = &self.markdown_view else {
+            return;
+        };
+        let ru = self.language == Language::Ru;
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new(if ru {
+            "Диагностический Markdown"
+        } else {
+            "Diagnostic Markdown"
+        })
+        .id(egui::Id::new("md_report_view"))
+        .open(&mut open)
+        .default_width(800.)
+        .default_height(590.)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .stroke(crate::ui::tokens::ACTIVE_DIAGNOSTICS_STROKE),
+        )
+        .show(ctx, |ui| {
+            let file = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("WinDiag.AI.md");
+            ui.heading(file);
+            ui.horizontal(|ui| {
+                refresh = ui.button(if ru { "Обновить" } else { "Refresh" }).clicked();
+                if ui
+                    .button(if ru {
+                        "Открыть файл"
+                    } else {
+                        "Open file"
+                    })
+                    .clicked()
+                    && !cfg!(test)
+                {
+                    let _ = engine::open_report(path);
+                }
+            });
+            let lines: Vec<_> = text.lines().collect();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show_rows(ui, 22., lines.len(), |ui, range| {
+                    for i in range {
+                        let line = lines[i];
+                        if let Some(heading) =
+                            line.strip_prefix("## ").or_else(|| line.strip_prefix("# "))
+                        {
+                            ui.label(egui::RichText::new(heading).strong().color(ui::satin::CYAN));
+                        } else {
+                            ui.monospace(line);
+                        }
+                    }
+                });
+        });
+        if !open {
+            self.markdown_view = None;
+        } else if refresh {
+            let path = path.clone();
+            match Self::read_markdown_view(&path) {
+                Ok(text) => self.markdown_view = Some((path, text)),
+                Err(error) => self.push_notice(error.to_string()),
+            }
+        }
+    }
+
+    fn record_passport_markdown(&mut self) {
+        if let Some(Ok(passport)) = &self.passport {
+            report_package::lock(&self.package).record_passport_markdown(passport);
         }
     }
 
@@ -7572,6 +8414,8 @@ impl WinStateDiagApp {
             Ok(res) => {
                 self.passport_rx = None;
                 self.passport = Some(res);
+                crate::startup_stage("passport: result applied");
+                self.record_passport_markdown();
                 self.persist_bios_to(Arc::clone(&self.package));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -7713,7 +8557,11 @@ impl WinStateDiagApp {
     /// read at launch), scans first and the analysis follows the scan in
     /// that same session.
     fn start_crash_analysis(&mut self) {
-        if self.crash.busy != CrashBusy::Idle || self.crash_rx.is_some() {
+        if self.crash.busy != CrashBusy::Idle
+            || self.crash_rx.is_some()
+            || self.dump_manager.busy()
+            || self.cleanup_mutating()
+        {
             return;
         }
         self.begin_operation(false);
@@ -7740,8 +8588,15 @@ impl WinStateDiagApp {
         let Some(Ok(inv)) = &self.crash.inventory else {
             return;
         };
-        let crash_dump::DebuggerStatus::Installed { cdb } = &inv.debugger else {
-            return;
+        let cdb = match self.dump_manager.analyzer_check() {
+            Some(crate::dump_manager::analyzer::AnalyzerCheck::Ready { path, .. }) => path,
+            Some(_) => return,
+            None => {
+                let crash_dump::DebuggerStatus::Installed { cdb } = &inv.debugger else {
+                    return;
+                };
+                cdb
+            }
         };
         if self.crash_rx.is_some() {
             return;
@@ -7768,12 +8623,29 @@ impl WinStateDiagApp {
         #[cfg(not(test))]
         std::thread::spawn(move || {
             let cache = symbol_cache_dir();
+            let Some(debugger) = crate::dump_manager::verified_debugger(&cdb) else {
+                let list = queue
+                    .into_iter()
+                    .map(|(dump, bugcheck)| AnalyzedDump {
+                        dump,
+                        bugcheck,
+                        status: crash_dump::AnalysisStatus::Failed(
+                            "Microsoft CDB signature or path could not be verified".into(),
+                        ),
+                        raw: String::new(),
+                        module_info: None,
+                        resolution: None,
+                    })
+                    .collect();
+                let _ = tx.send(CrashMsg::Analyzed(list));
+                return;
+            };
+            let cdb = debugger.program;
             let mut out: Vec<AnalyzedDump> = Vec::new();
             for (i, (dmp, bc)) in queue.into_iter().enumerate() {
                 let stage = |s| CrashMsg::Stage(s, i, total, dmp.name.clone());
                 let _ = tx.send(stage(crash_dump::AnalysisStage::PrepareDump));
-                // The original dump is only READ (copied into the report).
-                let bytes = std::fs::read(&dmp.path).ok();
+                // The debugger reads the original in place. ZIP contains analysis only.
                 // Symbol download watcher: the cache growing = Microsoft
                 // symbols are being downloaded right now (real signal).
                 let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -7835,12 +8707,12 @@ impl WinStateDiagApp {
                     None => (None, None),
                 };
                 let _ = tx.send(stage(crash_dump::AnalysisStage::BuildReport));
+                let _ = crate::dump_manager::preserve_transcript(&raw, module_info.as_ref());
                 out.push(AnalyzedDump {
                     dump: dmp,
                     bugcheck: bc,
                     status,
                     raw,
-                    bytes,
                     module_info,
                     resolution,
                 });
@@ -7949,34 +8821,6 @@ impl WinStateDiagApp {
                     self.crash.rescan_for_session = true;
                     self.crash.rescan_package = Some(Arc::clone(&self.package));
                 }
-                // v1.0 installer: winget said "installed" → the re-scan
-                // confirms the analyzer (or reports what is still missing).
-                if self.crash.install == InstallState::Verifying {
-                    let found = matches!(
-                        &self.crash.inventory,
-                        Some(Ok(crash_dump::Inventory {
-                            debugger: crash_dump::DebuggerStatus::Installed { .. },
-                            ..
-                        }))
-                    );
-                    // v1.0 item 41: package present ≠ analysis available.
-                    let state = match &self.crash.inventory {
-                        Some(Ok(inv)) => inv.debugger.clone(),
-                        Some(Err(e)) => crash_dump::DebuggerStatus::Error(e.clone()),
-                        None => crash_dump::DebuggerStatus::NotInstalled,
-                    };
-                    self.crash.install = if found {
-                        InstallState::Succeeded
-                    } else {
-                        InstallState::Failed(crate::crash_report::debugger_line(
-                            &state,
-                            self.language == Language::Ru,
-                        ))
-                    };
-                    self.crash
-                        .install_log
-                        .push(format!("re-detect: {}", state.code()));
-                }
                 // The scan started with a diagnostic run joins its report
                 // (also when it finishes after the run); a preflight listing
                 // never does.
@@ -8032,13 +8876,6 @@ impl WinStateDiagApp {
     /// adds the original dumps, raw outputs and summaries to the report.
     fn accept_crash_analyses(&mut self, list: Vec<AnalyzedDump>) {
         let stamp = evidence_stamp(sysinfo::local_time());
-        let cdb = match &self.crash.inventory {
-            Some(Ok(crash_dump::Inventory {
-                debugger: crash_dump::DebuggerStatus::Installed { cdb },
-                ..
-            })) => Some(cdb.clone()),
-            _ => None,
-        };
         let mut files = Vec::new();
         let mut analyses = Vec::new();
         for (n, item) in list.into_iter().enumerate() {
@@ -8047,7 +8884,6 @@ impl WinStateDiagApp {
                 bugcheck: bc,
                 status,
                 raw,
-                bytes,
                 module_info,
                 resolution,
             } = item;
@@ -8056,18 +8892,29 @@ impl WinStateDiagApp {
             // v1.1: a preflight audit never corroborates report evidence.
             let a = crash_dump::DumpAnalysis::build(dmp, bc, status, raw, self.report_audit())
                 .with_module(module_info, resolution);
-            let (txt, js, dmp_name) = crash_dump::evidence_names(&stamp, n + 1, &a.dump.name);
-            let copied = bytes.map(|b| {
-                files.push(EvidenceFile::new(&dmp_name, b));
-                dmp_name.clone()
-            });
-            files.push(EvidenceFile::new(
+            let (txt, js, _) = crash_dump::evidence_names(&stamp, n + 1, &a.dump.name);
+            files.push(crate::dump_manager::protected_evidence(
                 &txt,
-                crash_dump::analysis_txt(&a, cdb.as_deref()),
+                {
+                    let details = a.explain(true);
+                    [
+                        details.happened,
+                        details.cause,
+                        details.confidence,
+                        details.next,
+                    ]
+                    .into_iter()
+                    .chain(details.facts)
+                    .chain(details.limits)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                },
+                false,
             ));
-            files.push(EvidenceFile::new(
+            files.push(crate::dump_manager::protected_evidence(
                 &js,
-                crash_dump::summary_json(&a, copied.as_deref(), &txt).into_bytes(),
+                crash_dump::summary_json(&a, None, &txt),
+                true,
             ));
             analyses.push(a);
         }
@@ -8096,10 +8943,33 @@ impl WinStateDiagApp {
     /// when Windows asks for it, is the normal system prompt (never hidden
     /// or bypassed).
     fn install_analyzer(&mut self) {
-        if matches!(
-            self.crash.install,
-            InstallState::Running { .. } | InstallState::Verifying
-        ) {
+        self.start_analyzer_installer(false);
+    }
+
+    fn restore_analyzer(&mut self) {
+        use crate::dump_manager::analyzer::AnalyzerCheck;
+        if let Some(AnalyzerCheck::Damaged {
+            registered_package, ..
+        }) = self.dump_manager.analyzer_check()
+        {
+            self.start_analyzer_installer(*registered_package);
+        }
+    }
+
+    fn start_analyzer_installer(&mut self, repair: bool) {
+        use crate::dump_manager::analyzer::AnalyzerCheck;
+        if self.cleanup_mutating()
+            || self.dump_manager.busy()
+            || self.crash.busy != CrashBusy::Idle
+            || matches!(
+                self.crash.install,
+                InstallState::Running { .. } | InstallState::Verifying
+            )
+            || matches!(
+                self.dump_manager.analyzer_check(),
+                Some(AnalyzerCheck::Ready { .. })
+            )
+        {
             return;
         }
         let d = i18n::t(self.language);
@@ -8107,21 +8977,38 @@ impl WinStateDiagApp {
             stage: crash_dump::InstallStage::Preparing,
             percent: None,
         };
+        self.crash.install_error = None;
         self.crash.install_log.clear();
         self.crash.install_log.push(format!(
             "winget {}",
-            crash_dump::winget_install_args().join(" ")
+            crash_dump::winget_install_args(repair).join(" ")
         ));
         push_journal(&mut self.journal, d.journal_crash_install.to_string());
         #[cfg(windows)]
         if !cfg!(test) {
             let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = self.repaint.clone();
             std::thread::spawn(move || {
                 let line_tx = tx.clone();
-                let result = crash_dump::run_debugger_install(move |l| {
-                    let _ = line_tx.send(InstallMsg::Line(l.to_string()));
+                let line_repaint = repaint.clone();
+                let result = crash_dump::run_debugger_install(repair, move |l| {
+                    if line_tx.send(InstallMsg::Line(l.to_string())).is_ok()
+                        && let Some(ctx) = &line_repaint
+                    {
+                        ctx.request_repaint();
+                    }
                 });
-                let _ = tx.send(InstallMsg::Done(result));
+                if tx.send(InstallMsg::Done(result)).is_ok() {
+                    if let Some(ctx) = &repaint {
+                        ctx.request_repaint();
+                    }
+                    let _ = tx.send(InstallMsg::Verified(
+                        crate::dump_manager::analyzer::reprobe(),
+                    ));
+                }
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
             });
             self.install_rx = Some(rx);
         }
@@ -8148,8 +9035,12 @@ impl WinStateDiagApp {
         }
         if gone {
             self.install_rx = None;
-            if matches!(self.crash.install, InstallState::Running { .. }) {
-                self.crash.install = InstallState::Failed("installer ended unexpectedly".into());
+            if matches!(
+                self.crash.install,
+                InstallState::Running { .. } | InstallState::Verifying
+            ) {
+                self.crash.install =
+                    InstallState::Failed("The installer or CDB check ended unexpectedly".into());
             }
         }
     }
@@ -8164,8 +9055,9 @@ impl WinStateDiagApp {
                         && st > *s
                     {
                         *s = st;
+                        *percent = None;
                     }
-                    if pct.is_some() {
+                    if *s == crash_dump::InstallStage::Downloading && pct.is_some() {
                         *percent = pct;
                     }
                 }
@@ -8174,23 +9066,54 @@ impl WinStateDiagApp {
                 }
             }
             InstallMsg::Done(result) => {
-                self.install_rx = None;
+                push_journal(
+                    &mut self.journal,
+                    format!(
+                        "Debugger · Microsoft.WinDbg · WinGet · {}",
+                        result.exit_text
+                    ),
+                );
                 self.crash
                     .install_log
                     .push(format!("result: {}", result.exit_text));
-                // v1.0 item 41: the final state is NEVER decided by the
-                // winget exit text ("no newer package" when WinDbg is
-                // already installed is not a failure) — always re-detect
-                // the package and its analysis backend independently.
-                if !result.success {
-                    push_journal(
-                        &mut self.journal,
-                        d.journal_crash_install_failed_fmt
-                            .replace("{error}", &result.exit_text),
-                    );
-                }
+                self.crash.install_error = (!result.success).then_some(result.exit_text);
                 self.crash.install = InstallState::Verifying;
-                self.start_crash_scan();
+            }
+            InstallMsg::Verified(check) => {
+                use crate::dump_manager::analyzer::AnalyzerCheck;
+                self.install_rx = None;
+                let problem = match &check {
+                    AnalyzerCheck::Ready { version, .. } => {
+                        push_journal(
+                            &mut self.journal,
+                            format!("Debugger · Microsoft CDB {version} · verified · exit 0"),
+                        );
+                        self.crash
+                            .install_log
+                            .push(format!("cdb -version: {version} (exit 0)"));
+                        None
+                    }
+                    AnalyzerCheck::Missing => Some(d.windbg_not_found.to_owned()),
+                    AnalyzerCheck::Damaged { reason, .. } | AnalyzerCheck::Unavailable(reason) => {
+                        Some(reason.clone())
+                    }
+                };
+                self.dump_manager.apply_analyzer_check(check);
+                let install_error = self.crash.install_error.take();
+                self.crash.install = match problem {
+                    None => InstallState::Succeeded,
+                    Some(problem) => {
+                        let reason = install_error
+                            .map_or_else(|| problem.clone(), |exit| format!("{exit} · {problem}"));
+                        push_journal(
+                            &mut self.journal,
+                            d.journal_crash_install_failed_fmt
+                                .replace("{error}", &reason),
+                        );
+                        self.crash.install_log.push(format!("CDB: {problem}"));
+                        InstallState::Failed(reason)
+                    }
+                };
             }
         }
     }
@@ -8453,7 +9376,12 @@ impl WinStateDiagApp {
     fn crash_vm(&self) -> CrashVm {
         let d = i18n::t(self.language);
         let ru = self.language == Language::Ru;
-        let busy = self.crash.busy != CrashBusy::Idle;
+        let busy = self.crash.busy != CrashBusy::Idle
+            || self.dump_manager.busy()
+            || matches!(
+                self.crash.install,
+                InstallState::Running { .. } | InstallState::Verifying
+            );
         let (headline, tone) = match (&self.crash.busy, &self.crash.inventory) {
             (CrashBusy::Scanning, _) => (d.crash_scanning.to_string(), Tone::Running),
             (CrashBusy::Analyzing, _) => (d.crash_analyzing.to_string(), Tone::Running),
@@ -8496,24 +9424,16 @@ impl WinStateDiagApp {
                 ),
             },
         };
-        let debugger = match &self.crash.inventory {
+        let mut debugger = match &self.crash.inventory {
             Some(Ok(inv)) => inv.debugger.clone(),
             Some(Err(e)) => crash_dump::DebuggerStatus::Error(e.clone()),
             None => crash_dump::DebuggerStatus::NotInstalled,
         };
         // v1.1 WinDbg status: installed + backend ready / not found / needs
         // a check — never "not installed" before any detection ran.
-        let (dbg_text, dbg_tone) = match (&self.crash.inventory, &debugger) {
-            (None, _) => (d.windbg_unknown, Tone::Idle),
-            (_, crash_dump::DebuggerStatus::Installed { .. }) => {
-                (d.windbg_backend_ready, Tone::Success)
-            }
-            (_, crash_dump::DebuggerStatus::PackageOnly { .. }) => {
-                (d.windbg_package_only, Tone::Warning)
-            }
-            (_, crash_dump::DebuggerStatus::NotInstalled) => (d.windbg_not_found, Tone::Warning),
-            (_, crash_dump::DebuggerStatus::Error(_)) => (d.windbg_unknown, Tone::Error),
-        };
+        if let Some(current) = self.dump_manager.debugger_status() {
+            debugger = current.clone();
+        }
         let inventory_known = matches!(self.crash.inventory, Some(Ok(_)));
         let mut rows = Vec::new();
         match self.crash.analyses.first() {
@@ -8584,31 +9504,12 @@ impl WinStateDiagApp {
             _ => String::new(),
         };
         CrashVm {
+            overview: self.dump_manager.counters(),
+            recent: self.dump_manager.recent_incidents(ru),
             headline,
             tone,
             counts,
-            debugger: if matches!(debugger, crash_dump::DebuggerStatus::Error(_)) {
-                crate::crash_report::debugger_line(&debugger, ru)
-            } else if matches!(debugger, crash_dump::DebuggerStatus::PackageOnly { .. }) {
-                hardware_ui_text(
-                    ru,
-                    "Анализ недоступен: cdb.exe не найден",
-                    "Analysis unavailable: cdb.exe missing",
-                )
-                .into()
-            } else if matches!(debugger, crash_dump::DebuggerStatus::Installed { .. }) {
-                hardware_ui_text(ru, "cdb готов к анализу", "cdb ready").into()
-            } else {
-                dbg_text.into()
-            },
-            debugger_tone: dbg_tone,
-            debugger_installed: matches!(
-                debugger,
-                crash_dump::DebuggerStatus::Installed { .. }
-                    | crash_dump::DebuggerStatus::PackageOnly { .. }
-            ),
-            debugger_missing: inventory_known
-                && !matches!(debugger, crash_dump::DebuggerStatus::Installed { .. }),
+            analyzer: self.analyzer_button_vm(),
             busy,
             // v1.0 Startup Idle: before any inventory the click scans first.
             can_analyze: self.crash.inventory.is_none()
@@ -8670,6 +9571,41 @@ impl WinStateDiagApp {
     }
 
     /// v1.0 embedded installer status (above the install button).
+    fn analyzer_button_vm(&self) -> crate::ui::vm::AnalyzerButtonVm {
+        use crate::{dump_manager::analyzer::AnalyzerCheck, ui::vm::AnalyzerButtonVm as Button};
+        let ru = self.language == Language::Ru;
+        match &self.crash.install {
+            InstallState::Running { stage, percent } => {
+                return Button::Progress {
+                    label: stage.text(ru).to_owned(),
+                    percent: *percent,
+                };
+            }
+            InstallState::Verifying => {
+                return Button::Progress {
+                    label: hardware_ui_text(ru, "Проверка CDB…", "Checking CDB…").into(),
+                    percent: None,
+                };
+            }
+            InstallState::Failed(reason)
+                if !matches!(
+                    self.dump_manager.analyzer_check(),
+                    Some(AnalyzerCheck::Ready { .. })
+                ) =>
+            {
+                return Button::Failed(reason.clone());
+            }
+            _ => {}
+        }
+        match self.dump_manager.analyzer_check() {
+            Some(AnalyzerCheck::Ready { .. }) => Button::Ready,
+            Some(AnalyzerCheck::Missing) => Button::Missing,
+            Some(AnalyzerCheck::Damaged { reason, .. }) => Button::Damaged(reason.clone()),
+            Some(AnalyzerCheck::Unavailable(reason)) => Button::Unavailable(reason.clone()),
+            None => Button::Check,
+        }
+    }
+
     fn install_vm(&self) -> Option<InstallVm> {
         let d = i18n::t(self.language);
         let ru = self.language == Language::Ru;
@@ -8706,7 +9642,10 @@ impl WinStateDiagApp {
         };
         // v1.0 item 41: an installed, usable analyzer is shown as such
         // whatever an earlier install attempt reported.
-        let usable = matches!(&self.crash.inventory, Some(Ok(inv)) if inv.debugger.usable());
+        let usable = matches!(
+            self.dump_manager.analyzer_check(),
+            Some(crate::dump_manager::analyzer::AnalyzerCheck::Ready { .. })
+        );
         if usable && matches!(self.crash.install, InstallState::Failed(_)) {
             return Some(vm(
                 lines(None, true),
@@ -8765,6 +9704,7 @@ impl WinStateDiagApp {
         let Some(snap) = self.sensors_with_storage() else {
             return SensorsVm {
                 aida,
+                highlights: self.powerlab.b3_highlights(),
                 cooling: Vec::new(),
                 board_voltages: Vec::new(),
                 dimm_temperatures: Vec::new(),
@@ -8924,6 +9864,7 @@ impl WinStateDiagApp {
         self.powerlab.append_stale_b3(&mut matrix, ru);
         SensorsVm {
             aida,
+            highlights: self.powerlab.b3_highlights(),
             board_voltages,
             dimm_temperatures,
             has_data: !sum.is_empty() || aida_b3 || !cooling.is_empty(),
@@ -9259,9 +10200,9 @@ impl WinStateDiagApp {
     /// (CRITICAL → red, ATTENTION → amber, PARTIAL / NO DATA → amber
     /// «неполные данные»; OK → green). Hardware counts only when selected.
     pub(crate) fn done_verdict(&self, d: &i18n::Dict) -> (&'static str, Tone) {
-        if report_package::lock(&self.package)
-            .packaging_error()
-            .is_some()
+        if self.package_status.error
+            || report_package::try_lock(&self.package)
+                .is_some_and(|p| p.packaging_error().is_some())
         {
             return (
                 if self.language == Language::Ru {
@@ -10320,15 +11261,15 @@ impl WinStateDiagApp {
     /// v1.0 item 42: the 4–6 line installer mini-journal; the debugger
     /// state is added only once the install was re-detected.
     fn install_journal_lines(&self) -> Vec<String> {
-        let after = match (&self.crash.install, &self.crash.inventory) {
-            (InstallState::Succeeded | InstallState::Failed(_), Some(Ok(inv))) => {
-                Some(inv.debugger.clone())
-            }
-            _ => None,
-        };
+        let after = matches!(
+            self.crash.install,
+            InstallState::Succeeded | InstallState::Failed(_)
+        )
+        .then(|| self.dump_manager.debugger_status())
+        .flatten();
         crate::crash_report::install_journal(
             &self.crash.install_log,
-            after.as_ref(),
+            after,
             self.language == Language::Ru,
         )
     }
@@ -11498,32 +12439,36 @@ impl WinStateDiagApp {
 
 impl eframe::App for WinStateDiagApp {
     fn on_exit(&mut self) {
-        self.powerlab.shutdown();
-        self.shutdown(&engine::SHUTDOWN);
+        self.finish_exit_callback();
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.powerlab.saving() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.advance_exit(ctx) {
+            return;
         }
+        self.poll_startup_files();
+        self.poll_reliability();
         let viewports = ctx.input(|i| i.raw.viewports.len());
         self.window_icons.update(viewports);
-        if (self.repair_busy() || self.repair_center.rx.is_some() || self.reliability_ui.mutating)
-            && ctx.input(|i| i.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.repair_ui.open = true;
-            self.repair_ui.message =
-                "Дождись безопасного завершения обслуживания Windows. Закрытие отложено.".into();
-        }
         self.poll_ai_export();
+        self.poll_session_zip();
         self.poll_ai_analysis();
         self.poll_client_report();
         self.poll_bios_check();
         self.poll_repair();
         self.poll_repair_center();
+        self.maintenance.pump();
+        self.smart_clean.pump();
+        if let Some(files) = self.smart_clean.take_evidence() {
+            self.contribute_evidence("smart_clean", "Smart Clean", files);
+        }
+        self.dump_manager.pump();
+        self.poll_admin_shell();
         self.poll_space_analysis();
-        if self.repair_center.space.rx.is_some() || self.repair_center.history_rx.is_some() {
+        if self.repair_center.space.rx.is_some()
+            || self.repair_center.history_rx.is_some()
+            || self.repair_center.rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         self.poll_engine();
@@ -11539,7 +12484,9 @@ impl eframe::App for WinStateDiagApp {
         self.powerlab.english = self.language == Language::En;
         self.powerlab.attach_ui(ctx);
         self.powerlab.pump();
-        if !cfg!(test) && self.reference.is_none() && !self.powerlab_started {
+        self.powerlab
+            .poll_aida_refresh(ctx, self.page == Page::Hardware);
+        if self.startup_started.is_some() && !self.powerlab_started {
             self.powerlab_started = true;
             self.powerlab.pending = true;
         }
@@ -11551,6 +12498,12 @@ impl eframe::App for WinStateDiagApp {
             self.powerlab.start();
         }
         if std::mem::take(&mut self.powerlab.dirty_b3) && self.powerlab.samples() > 0 {
+            if self.sensors.is_none() {
+                crate::lifecycle::mark(
+                    crate::lifecycle::Log::Startup,
+                    "first-sensor-frame-applied",
+                );
+            }
             self.accept_sensors(self.powerlab.b3_snapshot());
         }
         self.poll_hardware_support();
@@ -11563,7 +12516,7 @@ impl eframe::App for WinStateDiagApp {
         self.poll_crash_redetect();
         self.poll_events();
         self.poll_ata_scan();
-        self.poll_disk_selector();
+        self.poll_drive_optimizer(ctx);
         if self.reference.is_none() {
             self.sync_manifest_states();
             self.finalize_report_if_idle();
@@ -11634,6 +12587,7 @@ impl eframe::App for WinStateDiagApp {
             .as_ref()
             .map(|r| r.scene.clone())
             .unwrap_or_default();
+        let vm_started = Instant::now();
         let vm = if reference_mode {
             if qa_scenes::is_details_scene(&scene) {
                 // Details windows embedded into the captured framebuffer.
@@ -11644,6 +12598,7 @@ impl eframe::App for WinStateDiagApp {
             self.build_vm(dt, time)
         };
 
+        lifecycle::slow("build-dashboard", vm_started);
         let canvas_size = vec2(CANVAS_W, CANVAS_H);
         let mut actions: Vec<Action> = Vec::new();
         {
@@ -11654,23 +12609,35 @@ impl eframe::App for WinStateDiagApp {
                 include_hardware: &mut self.include_hardware,
                 benchmark_path: &mut self.benchmark_path,
             };
-            if full.width() + 0.5 >= canvas_size.x && full.height() + 0.5 >= canvas_size.y {
-                // Centre the canvas (letterbox with the root background).
-                let offset = ((full.size() - canvas_size) / 2.0).floor();
-                let origin = full.min + offset;
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(Rect::from_min_size(origin, canvas_size)),
-                    |ui| dashboard::draw(ui, origin, &vm, &mut controls, &mut actions),
-                );
-            } else {
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let (rect, _) = ui.allocate_exact_size(canvas_size, egui::Sense::hover());
-                        dashboard::draw(ui, rect.min, &vm, &mut controls, &mut actions);
-                    });
+            if reference_mode {
+                dashboard::draw(ui, full.min, &vm, &mut controls, &mut actions);
+            } else if !matches!(vm.page, Page::Repair | Page::Maintenance) {
+                let head = ui::satin::HEADER_HEIGHT;
+                let body = Rect::from_min_max(full.min + vec2(0., head), full.max);
+                let content = canvas_size - vec2(0., head);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                    ui.set_clip_rect(body);
+                    egui::ScrollArea::both()
+                        .id_salt("dashboard_body")
+                        .max_height(body.height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let origin = ui.cursor().min
+                                + vec2(((body.width() - content.x) / 2.).max(0.), -head);
+                            let _ = ui.allocate_exact_size(content, egui::Sense::hover());
+                            dashboard::draw_content(ui, origin, &vm, &mut controls, &mut actions);
+                        });
+                });
+            }
+            if !reference_mode {
+                dashboard::draw_satin_header(ui, full, &vm, &mut actions);
             }
         }
+        if self.exit_request.is_some() {
+            self.show_exit(&ctx);
+            return;
+        }
+        let actions_started = Instant::now();
         if !reference_mode {
             if vm.page == Page::Hardware && ctx.input(|i| i.viewport().minimized != Some(true)) {
                 self.powerlab.trace_view("b3_ui", vm.lang == Language::Ru);
@@ -11680,27 +12647,181 @@ impl eframe::App for WinStateDiagApp {
                 self.apply(action);
             }
         }
+        lifecycle::slow("dispatch-gui-actions", actions_started);
+        let dialogs_started = Instant::now();
         if let Some(text) = self.clipboard_out.take() {
             ctx.copy_text(text);
         }
         self.ai_analysis_window(&ctx);
         self.client_report_windows(&ctx);
         self.raw_passes_window(&ctx);
+        if self.drivers_open {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_black_alpha(42));
+        }
         self.drivers_window(&ctx);
         self.crypto_details_window(&ctx);
         self.crypto_rehash_confirm_window(&ctx);
         self.repair_window(&ctx);
         self.repair_center_page(&ctx);
         self.space_notice(&ctx, self.language == Language::Ru);
+        if vm.page == Page::Maintenance {
+            self.maintenance_page(ui, full);
+        }
+        self.draw_markdown_view(&ctx);
         self.about.show(&ctx, self.language == Language::Ru);
+        if self.header_settings {
+            let ru = self.language == Language::Ru;
+            let mut open = self.header_settings;
+            let mut lang = self.language;
+            let mut access = false;
+            egui::Window::new(if ru { "Настройки" } else { "Settings" })
+                .id(egui::Id::new("header_settings"))
+                .open(&mut open)
+                .collapsible(false)
+                .show(&ctx, |ui| {
+                    ui.label(if ru {
+                        "Язык интерфейса"
+                    } else {
+                        "Interface language"
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut lang, Language::Ru, "Русский");
+                        ui.selectable_value(&mut lang, Language::En, "English");
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(100., 34.), egui::Sense::hover());
+                        access = ui::satin::button(
+                            ui,
+                            rect,
+                            ui.id().with("settings_access"),
+                            if ru { "Вход" } else { "Access" },
+                            Some(ui::satin::Icon::Lock),
+                            true,
+                            ui::satin::GREEN,
+                            15.,
+                        )
+                        .clicked();
+                    });
+                });
+            self.header_settings = open && !access;
+            if lang != self.language {
+                self.apply(Action::SetLanguage(lang));
+            }
+            if access {
+                self.about.open_access();
+            }
+        }
+        self.smart_clean_window(&ctx);
+        let drive_ui_started = Instant::now();
+        self.drive_optimizer_window(&ctx);
+        lifecycle::slow("drive-optimizer-ui", drive_ui_started);
+        self.microsoft_tool_window(&ctx, self.language == Language::Ru);
+        let privacy_blocked = self.is_running() || self.repair_busy() || self.cleanup_mutating();
+        let privacy_ui_started = Instant::now();
+        self.privacy_ui
+            .show(&ctx, self.language == Language::Ru, privacy_blocked);
+        lifecycle::slow("privacy-ui", privacy_ui_started);
+        let manager_blocked = self.cleanup_mutating()
+            || self.crash_rx.is_some()
+            || matches!(
+                self.crash.install,
+                InstallState::Running { .. } | InstallState::Verifying
+            );
+        if let Some((_, files)) = self.dump_manager.take_evidence() {
+            self.contribute_evidence("dump_manager", "BSOD", files);
+        }
+        let package_unchanged = self.package_status.key == Arc::as_ptr(&self.package) as usize;
+        let session_id = self.package_status.session_id.as_deref();
+        let b6_session_bound = package_unchanged
+            && self
+                .dump_manager
+                .bind_session(&self.client_name, &self.computer_name, session_id);
+        if b6_session_bound {
+            if !cfg!(test)
+                && self.page == Page::Hardware
+                && self.reference.is_none()
+                && !manager_blocked
+            {
+                let inventory = self
+                    .crash
+                    .inventory
+                    .as_ref()
+                    .and_then(|state| state.as_ref().ok())
+                    .cloned();
+                self.dump_manager.scan_overview(&ctx, inventory, false);
+            }
+            let manager_audit = match &self.driver_audit {
+                DriverAuditState::Done(report)
+                    if !self
+                        .driver_checked
+                        .as_ref()
+                        .is_some_and(|s| s.origin == CheckOrigin::Preflight) =>
+                {
+                    Some(report.as_ref())
+                }
+                _ => None,
+            };
+            let dump_ui_started = Instant::now();
+            let installer = self.install_vm();
+            let installer_running = installer.as_ref().is_some_and(|state| state.running);
+            let notice = match &self.crash.install {
+                InstallState::Running { stage, percent } => {
+                    let title = stage.text(self.language == Language::Ru);
+                    Some(percent.map_or_else(|| title.to_owned(), |p| format!("{title} · {p} %")))
+                }
+                InstallState::Failed(error) => Some(error.clone()),
+                _ => installer.as_ref().map(|state| state.title.to_string()),
+            };
+            self.dump_manager.sync_installer(
+                installer_running,
+                installer.as_ref().is_some_and(|state| state.failed),
+                installer.and_then(|state| state.percent),
+                notice,
+            );
+            self.dump_manager.show(
+                &ctx,
+                self.language == Language::Ru,
+                self.crash
+                    .inventory
+                    .as_ref()
+                    .and_then(|state| state.as_ref().ok()),
+                &self.language_pref_dir,
+                manager_blocked,
+                manager_audit,
+            );
+            lifecycle::slow("dump-manager-ui", dump_ui_started);
+        }
+        if let Some(action) = self.dump_manager.take_dashboard_action() {
+            self.apply(action);
+        }
+        if self.dump_manager.take_analysis_started() {
+            self.begin_operation(false);
+            self.claim_package("dump_manager");
+            let id = self.current_session_id();
+            self.dump_manager.adopt_started_session(id);
+        }
+        if let Some((bound, files)) = self.dump_manager.take_evidence() {
+            if !bound {
+                self.begin_operation(false);
+                self.claim_package("dump_manager");
+                let id = self.current_session_id();
+                self.dump_manager.adopt_started_session(id);
+            }
+            self.contribute_evidence("dump_manager", "BSOD", files);
+        }
+        self.shell_options(&ctx);
+        crate::ram_details::show(
+            &ctx,
+            &mut self.ram_details_open,
+            self.passport.as_ref().and_then(|p| p.as_ref().ok()),
+            self.language == Language::Ru,
+        );
         self.reliability_window(&ctx);
         self.passport2_window(&ctx);
         self.journal_window(&ctx);
         self.expc_details_window(&ctx);
         self.stage_details_window(&ctx);
         self.hardware_progress_window(&ctx);
-        self.crash_details_window(&ctx);
-        self.analyzer_log_window(&ctx);
         self.hardware_support_windows(&ctx);
         self.gpo_details_window(&ctx);
         self.sensors_details_window(&ctx);
@@ -11713,6 +12834,7 @@ impl eframe::App for WinStateDiagApp {
                 || self.hardware_support.install_pending(),
             &self.client_name,
         );
+        lifecycle::slow("draw-dialogs", dialogs_started);
         match power_action {
             crate::powerlab::Action::Install => {
                 self.apply(Action::InstallPawnIo);
@@ -12840,6 +13962,7 @@ mod ssd_layout_geometry_tests {
 mod session_package_tests {
     use super::*;
     use crate::report_package::read_zip;
+    use std::sync::mpsc;
 
     fn app_with_exe(tag: &str) -> (WinStateDiagApp, PathBuf) {
         let exe = std::env::temp_dir()
@@ -12978,6 +14101,87 @@ mod session_package_tests {
         let dirs = std::fs::read_dir(exe.join("Reports")).unwrap().count();
         assert_eq!(dirs, 1, "no (2) folder within one session");
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+
+    #[test]
+    fn firmware_completion_waits_for_in_session_driver_results() {
+        let (mut app, _) = app_with_exe("firmware-a5");
+        let (tx, rx) = mpsc::channel();
+        app.expc_tracker.session_drivers = Some(SessionDriverStage::Queued);
+        app.state = RunState::Running {
+            stage: Stage::SystemDiagnostics,
+            step_done: 98,
+            step_total: 100,
+            stage_message: String::new(),
+            rx,
+        };
+        let notify = |suffix: &str| EngineEvent::ExpcProgress {
+            percent: 100,
+            message: format!("{}{}", EXPC_STEP_LABELS[13], suffix),
+        };
+        tx.send(notify("")).unwrap();
+        tx.send(notify(" — завершено")).unwrap();
+        app.poll_engine();
+        let queued = app.build_vm(0., 0.);
+        assert_eq!(queued.stages[13].state, RowState::Running);
+        assert_eq!(queued.stages[13].fraction, None);
+        tx.send(EngineEvent::Stage(Stage::DriverAudit)).unwrap();
+        tx.send(EngineEvent::Log(
+            "A5_PROGRESS|Native date fallback: 53/53".into(),
+        ))
+        .unwrap();
+        app.poll_engine();
+        let checking = app.build_vm(0., 0.);
+        assert_eq!(checking.stages[13].fraction, None);
+        assert!(checking.stages[13].active);
+        assert!(checking.overall.fraction < 1.);
+        let partial = crate::driver_audit::classify(&crate::driver_audit::RawAudit::default());
+        tx.send(EngineEvent::DriverAudit(Ok(Box::new(partial))))
+            .unwrap();
+        app.poll_engine();
+        let limited = app.build_vm(0., 0.);
+        assert_eq!(limited.stages[13].state, RowState::Partial);
+        assert_ne!(limited.stages[13].right_text, "100%");
+        tx.send(EngineEvent::DriverAudit(Err(
+            "fixture: acquisition failed".into()
+        )))
+        .unwrap();
+        app.poll_engine();
+        assert_eq!(app.build_vm(0., 0.).stages[13].state, RowState::Error);
+        app.expc_tracker.session_drivers = Some(SessionDriverStage::Complete);
+        assert_eq!(app.build_vm(0., 0.).stages[13].fraction, Some(1.));
+        app.expc_tracker.session_drivers = Some(SessionDriverStage::Running);
+        app.state = RunState::Cancelled {
+            stage: Stage::DriverAudit,
+            note: "test".into(),
+        };
+        let stopped = app.build_vm(0., 0.);
+        assert_eq!(stopped.stages[13].fraction, None);
+        assert_eq!(stopped.stages[13].state, RowState::Pending);
+    }
+
+    #[test]
+    fn display_completed_diagnostics_while_report_worker_holds_package() {
+        let (mut app, exe) = app_with_exe("nonblocking-zip");
+        let package = Arc::clone(&app.package);
+        let (locked, waiting) = mpsc::channel();
+        let (release, signal) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _write_in_flight = report_package::lock(&package);
+            locked.send(()).unwrap();
+            signal.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        waiting.recv().unwrap();
+        app.state = RunState::Done {
+            zip_path: exe.join("fixture.zip"),
+        };
+        let vm = app.build_vm(0., 0.);
+        let _ = release.send(());
+        assert!(
+            worker.join().unwrap(),
+            "the UI waited for the package worker"
+        );
+        assert_eq!(vm.stages.len(), 14);
     }
 
     /// Stop button: enabled only while running; after cancellation the UI
@@ -13274,11 +14478,11 @@ mod journal_viewer_tests {
             let ctx = egui::Context::default();
             fonts::install(&ctx);
             let vm = app.build_vm(0.0, 0.0);
-            let b = l::JOURNAL_COMPACT_REPORT_BUTTON;
+            let b = l::JOURNAL_COMPACT_CARD;
             let at = egui::pos2(
-                b[0] - CANVAS_ORIGIN_IN_MASTER[0] + b[2] / 2.0,
+                b[0] - CANVAS_ORIGIN_IN_MASTER[0] + b[2] / 2.,
                 b[1] - CANVAS_ORIGIN_IN_MASTER[1]
-                    + b[3] / 2.0
+                    + b[3] / 2.
                     + l::BODY_SHIFT
                     + l::DIAG_JOURNAL_SHIFT[1],
             );
@@ -13957,7 +15161,387 @@ mod v040_tests {
     }
 
     #[test]
-    fn v1214_final_states_bypass_throttle_before_single_publication() {
+    fn report_does_not_finalize_again_for_background_sensor_frames() {
+        let (mut app, exe) = app_in("v143-finalization-loop");
+        app.package = Arc::new(Mutex::new(SessionPackage::for_exe_dir(&exe)));
+        let session = SessionIdentity::new("v143-offline", "Fixture", "PC");
+        let zip = {
+            let mut p = report_package::lock(&app.package);
+            p.bind_session(session.clone());
+            p.start_markdown("08-12-26").unwrap();
+            p.begin_markdown_run("FULL");
+            p.contribute(
+                "",
+                "",
+                "08-12-26",
+                vec![EvidenceFile::new("EXPC_test.txt", b"session".to_vec())],
+            )
+            .unwrap()
+        };
+        completed_run(&mut app);
+        app.state = RunState::Done { zip_path: zip };
+        push_journal(&mut app.journal, format!("Session {}", session.session_id));
+        let mut finalizations = 0;
+        let mut reverse = 0;
+        let mut former = 0.0;
+        let mut first_md = None;
+        let mut lengths = Vec::new();
+        for frame in 0..12 {
+            let value = 10.1 + f64::from(frame) / 100.0;
+            app.accept_sensors(sensors::Snapshot {
+                sensors: vec![sensors::Sensor {
+                    provider: sensors::Provider::Win32VoltageProbe,
+                    hw_id: "fixture-board".into(),
+                    hw_name: "Fixture board".into(),
+                    category: sensors::HwCategory::Motherboard,
+                    sensor_id: "fixture-12v".into(),
+                    name: "+12V".into(),
+                    kind: sensors::SensorKind::Voltage,
+                    value,
+                    min: 10.1,
+                    max: value,
+                    samples: frame + 1,
+                    critical_consecutive: 0,
+                    confidence: sensors::Confidence::Low,
+                    timestamp: format!("t{frame}"),
+                }],
+                ..Default::default()
+            });
+            app.sync_manifest_states();
+            let fraction = app.build_vm(0.0, 0.0).overall.fraction;
+            reverse += usize::from(former == 1.0 && fraction < 1.0);
+            let unpublished = report_package::lock(&app.package).needs_finalize();
+            if unpublished {
+                let lines = app
+                    .journal
+                    .entries
+                    .iter()
+                    .map(SessionJournal::technical_line)
+                    .collect();
+                app.queue_session_finalization(Arc::clone(&app.package), Some(lines));
+                finalizations += 1;
+                let started = Instant::now();
+                while app.session_zip_job.is_some() && started.elapsed() < Duration::from_secs(10) {
+                    app.poll_session_zip();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(app.session_zip_job.is_none());
+            }
+            former = app.build_vm(0.0, 0.0).overall.fraction;
+            let path = report_package::lock(&app.package)
+                .markdown_path()
+                .unwrap()
+                .to_path_buf();
+            let markdown = std::fs::read(&path).unwrap();
+            lengths.push(markdown.len());
+            first_md.get_or_insert_with(|| markdown.clone());
+            eprintln!(
+                "tick={frame} source=continuous-sensor revision=unchanged rail={value:.2} queued={unpublished} progress={fraction:.4}->{former:.4} md_bytes={}",
+                markdown.len()
+            );
+        }
+        let count = app
+            .journal
+            .entries
+            .iter()
+            .filter(|entry| entry.message == i18n::RU.journal_report_finalized)
+            .count();
+        eprintln!(
+            "finalize={finalizations} completion_notices={count} reverse={reverse} markdown_sizes={lengths:?}"
+        );
+        assert_eq!(finalizations, 1);
+        assert_eq!(count, 1);
+        assert_eq!(reverse, 0);
+        assert!(
+            lengths
+                .iter()
+                .all(|bytes| *bytes == first_md.as_ref().unwrap().len())
+        );
+        report_package::lock(&app.package).finish_markdown(false);
+        std::fs::remove_dir_all(exe.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn report_completion_ignores_a_late_worker_after_another_operation_started() {
+        let (mut app, exe) = app_in("v143-stale-result");
+        app.package = Arc::new(Mutex::new(SessionPackage::for_exe_dir(&exe)));
+        let ticket = {
+            let mut package = report_package::lock(&app.package);
+            package.bind_session(SessionIdentity::new("v143-rollover", "Fixture", "PC"));
+            package.start_markdown("08-12-26").unwrap();
+            package.begin_markdown_run("FULL");
+            package
+                .contribute(
+                    "",
+                    "",
+                    "08-12-26",
+                    vec![EvidenceFile::new(
+                        "EXPC_test.txt",
+                        b"first operation".to_vec(),
+                    )],
+                )
+                .unwrap();
+            let ticket = package.reserve_finalization().unwrap();
+            assert_eq!(package.run_finalization(ticket, None), Ok(true));
+            package.begin_markdown_run("STANDARD");
+            ticket
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((PathBuf::from("old.ai.md"), None))).unwrap();
+        app.session_zip_job = Some(SessionZipJob {
+            package: Arc::clone(&app.package),
+            action: SessionZipAction::Finalize(ticket),
+            cancel_markdown: None,
+            rx,
+        });
+        app.poll_session_zip();
+        assert!(
+            app.journal.entries.is_empty(),
+            "the previous result reached the new operation"
+        );
+        let old = Arc::clone(&app.package);
+        let finish = {
+            let mut package = report_package::lock(&old);
+            package
+                .contribute(
+                    "",
+                    "",
+                    "08-12-26",
+                    vec![EvidenceFile::new(
+                        "EXPC_test.txt",
+                        b"second operation".to_vec(),
+                    )],
+                )
+                .unwrap();
+            let next = package.reserve_finalization().unwrap();
+            assert_eq!(package.run_finalization(next, None), Ok(true));
+            next
+        };
+        app.package = Arc::new(Mutex::new(SessionPackage::for_exe_dir(&exe)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((PathBuf::from("other.ai.md"), None))).unwrap();
+        app.session_zip_job = Some(SessionZipJob {
+            package: old,
+            action: SessionZipAction::Finalize(finish),
+            cancel_markdown: None,
+            rx,
+        });
+        app.poll_session_zip();
+        assert!(
+            app.journal.entries.is_empty(),
+            "a previous client reached the current journal"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "ten-minute report worker observation on synthetic sensor frames"]
+    fn v143_report_idle_observation() {
+        let (mut app, exe) = app_in("v143-timed-idle");
+        app.package = Arc::new(Mutex::new(SessionPackage::for_exe_dir(&exe)));
+        let root = PathBuf::from(std::env::var_os("WSD_FINALIZATION_OBSERVATION").unwrap());
+        let session = SessionIdentity::new("v143-idle-fixture", "Fixture", "PC");
+        let zip = {
+            let mut package = report_package::lock(&app.package);
+            package.bind_session(session.clone());
+            package.start_markdown("08-12-26").unwrap();
+            package.begin_markdown_run("FULL");
+            package
+                .contribute(
+                    "",
+                    "",
+                    "08-12-26",
+                    vec![EvidenceFile::new(
+                        "EXPC_idle_fixture.txt",
+                        b"Synthetic FULL completion".to_vec(),
+                    )],
+                )
+                .unwrap()
+        };
+        completed_run(&mut app);
+        app.state = RunState::Done { zip_path: zip };
+        push_journal(&mut app.journal, format!("Session {}", session.session_id));
+        app.sync_manifest_states();
+        let journal = app
+            .journal
+            .entries
+            .iter()
+            .map(SessionJournal::technical_line)
+            .collect();
+        app.queue_session_finalization(Arc::clone(&app.package), Some(journal));
+        let limit = Instant::now() + Duration::from_secs(12);
+        while app.session_zip_job.is_some() && Instant::now() < limit {
+            app.poll_session_zip();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.session_zip_job.is_none());
+        let (md, zip) = {
+            let mut package = report_package::lock(&app.package);
+            let zip = package.export_zip().unwrap();
+            let md = package.markdown_path().unwrap().to_path_buf();
+            (md, zip)
+        };
+        let trace =
+            report_package::logs_dir(&app.reports_root).join("Packaging/finalization.jsonl");
+        let fingerprint = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (
+                meta.len(),
+                meta.modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+                crate::content_hash::sha256(std::fs::File::open(path).unwrap()).unwrap(),
+            )
+        };
+        let read_events = || {
+            std::fs::read_to_string(&trace)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let events = read_events();
+        let count = |name: &str| events.iter().filter(|event| event["event"] == name).count();
+        let (initial_md, initial_zip) = (fingerprint(&md), fingerprint(&zip));
+        let text = std::fs::read_to_string(&md).unwrap();
+        let snapshot = text
+            .lines()
+            .find_map(|v| v.strip_prefix("| Snapshot ID | "))
+            .unwrap()
+            .trim_end_matches(" |")
+            .to_string();
+        let started = Instant::now();
+        let mut rows = std::fs::File::create(root.join("idle-observation.csv")).unwrap();
+        use std::io::Write as _;
+        writeln!(rows, "elapsed_s,progress,diagnostic_state,finalize,packaging,verify,snapshot_id,md_bytes,md_mtime_unix_ms,md_sha256,zip_bytes,zip_mtime_unix_ms,zip_sha256,journal_entries,process_cpu_ms,working_set_bytes,write_bytes,active_export_jobs,scheduled_probe_ticks").unwrap();
+        let mut probe = 0_u32;
+        for second in 0_u32..=600 {
+            std::thread::sleep(
+                (started + Duration::from_secs(second.into()))
+                    .saturating_duration_since(Instant::now()),
+            );
+            if second % 3 == 0 {
+                probe += 1;
+                let value = 10.1 + f64::from(probe % 50) / 100.0;
+                app.accept_sensors(sensors::Snapshot {
+                    sensors: vec![sensors::Sensor {
+                        provider: sensors::Provider::Win32VoltageProbe,
+                        hw_id: "fixture-board".into(),
+                        hw_name: "Fixture board".into(),
+                        category: sensors::HwCategory::Motherboard,
+                        sensor_id: "fixture-12v".into(),
+                        name: "+12V".into(),
+                        kind: sensors::SensorKind::Voltage,
+                        value,
+                        min: 10.1,
+                        max: 10.6,
+                        samples: probe,
+                        critical_consecutive: 0,
+                        confidence: sensors::Confidence::Low,
+                        timestamp: format!("t{second}"),
+                    }],
+                    ..Default::default()
+                });
+            }
+            app.poll_session_zip();
+            app.sync_manifest_states();
+            app.finalize_report_if_idle();
+            if second % 10 == 0 {
+                let vm = app.build_vm(0.0, second.into());
+                let md_now = fingerprint(&md);
+                let zip_now = fingerprint(&zip);
+                assert_eq!(md_now, initial_md);
+                assert_eq!(zip_now, initial_zip);
+                assert_eq!(read_events(), events);
+                assert_eq!(vm.overall.percent_text, "100%");
+                assert_eq!(count("finalize_started"), 1);
+                assert_eq!(
+                    app.journal
+                        .entries
+                        .iter()
+                        .filter(|e| e.message == i18n::RU.journal_report_finalized)
+                        .count(),
+                    1
+                );
+                let (cpu, memory, write) = observation_resources();
+                writeln!(
+                    rows,
+                    "{:.3},100,COMPLETED,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    started.elapsed().as_secs_f64(),
+                    count("finalize_started"),
+                    count("packaging_started"),
+                    count("verify_started"),
+                    snapshot,
+                    md_now.0,
+                    md_now.1,
+                    md_now.2,
+                    zip_now.0,
+                    zip_now.1,
+                    zip_now.2,
+                    app.journal.entries.len(),
+                    cpu,
+                    memory,
+                    write,
+                    usize::from(app.session_zip_job.is_some()),
+                    probe,
+                )
+                .unwrap();
+                rows.flush().unwrap();
+            }
+        }
+        drop(rows);
+        report_package::lock(&app.package).finish_markdown(false);
+        std::fs::copy(&trace, root.join("idle-finalization.jsonl")).unwrap();
+        std::fs::remove_dir_all(exe.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn observation_resources() -> (u64, usize, u64) {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::{
+                ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+                Threading::{
+                    GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
+                },
+            },
+        };
+        // Local test-process counters, including the measurement and exporter threads.
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            let mut io: IO_COUNTERS = std::mem::zeroed();
+            let mut created: FILETIME = std::mem::zeroed();
+            let mut exited: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            assert_ne!(
+                GetProcessMemoryInfo(
+                    process,
+                    &mut memory,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32
+                ),
+                0
+            );
+            assert_ne!(GetProcessIoCounters(process, &mut io), 0);
+            assert_ne!(
+                GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user),
+                0
+            );
+            let ticks =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            (
+                (ticks(kernel) + ticks(user)) / 10_000,
+                memory.WorkingSetSize,
+                io.WriteTransferCount,
+            )
+        }
+    }
+
+    #[test]
+    fn final_states_are_synchronized_before_single_publication() {
         let (mut app, exe) = app_in("v1214-finalize");
         app.package = Arc::new(Mutex::new(SessionPackage::for_exe_dir(&exe)));
         let zip = {
@@ -13974,15 +15558,13 @@ mod v040_tests {
         app.state = RunState::Done {
             zip_path: zip.clone(),
         };
-        app.manifest_states_checked = Some(Instant::now());
         app.sync_manifest_states();
         assert!(
             app.manifest_states.is_some(),
-            "must synchronize inside throttle before publication"
+            "must synchronize the operation before publication"
         );
         app.finalize_report_if_idle();
         let bytes = std::fs::read(&zip).unwrap();
-        app.manifest_states_checked = None;
         app.sync_manifest_states();
         assert!(!report_package::lock(&app.package).needs_finalize());
         app.finalize_report_if_idle();
@@ -14952,6 +16534,55 @@ mod v041_tests {
     }
 
     #[test]
+    fn a1_copy_and_bench_use_the_existing_exact_value_and_comparison_handlers() {
+        let (mut app, exe) = app_in("a1-128");
+        app.passport = Some(Ok(passport::Passport {
+            windows: "Windows test fixture".into(),
+            cpu: "Intel(R) Core(TM) i7-14700K · 20C/28T".into(),
+            ram: "32 GB DDR5-6000 (2×16 GB)".into(),
+            board: "Board Fixture X · Rev 2".into(),
+            bios: "Fixture BIOS".into(),
+            bios_identity: Default::default(),
+            ram_onboard_devices: None,
+            ram_slots: None,
+            ram_visible_bytes: None,
+            dimms: vec![],
+        }));
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let [x, y, width, height] = l::PASSPORT_CARD;
+        let card = crate::ui::tokens::mrect(
+            egui::pos2(
+                l::DIAG_PASSPORT_SHIFT[0],
+                l::DIAG_PASSPORT_SHIFT[1] + l::BODY_SHIFT,
+            ),
+            x,
+            y,
+            width,
+            height,
+        );
+        dashboard_frame(&mut app, &ctx, vec![]);
+        for row in 1..=3 {
+            let at = egui::pos2(card.right() - 24., card.top() + 50. + row as f32 * 21.);
+            let expected = app.passport_rows()[row].value.clone();
+            for events in click(at) {
+                for action in dashboard_frame(&mut app, &ctx, events).1 {
+                    app.apply(action);
+                }
+            }
+            assert_eq!(app.clipboard_out.take().as_deref(), Some(expected.as_str()));
+        }
+        let bench = egui::pos2(card.right() - 72., card.top() + 20.);
+        for events in click(bench) {
+            for action in dashboard_frame(&mut app, &ctx, events).1 {
+                app.apply(action);
+            }
+        }
+        assert!(app.client_report.benchmark_open);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+
+    #[test]
     fn passport_shows_windows_cpu_ram_board_only() {
         let (mut app, exe) = app_in("passport");
         app.passport = Some(Ok(passport::Passport {
@@ -14962,6 +16593,9 @@ mod v041_tests {
             bios: "7E06v1A (2025-03-14)".into(),
             bios_identity: Default::default(),
             ram_onboard_devices: None,
+            ram_slots: None,
+            ram_visible_bytes: None,
+            dimms: vec![],
         }));
         let rows = app.passport_rows();
         let d = &i18n::RU;
@@ -15979,18 +17613,26 @@ mod v13_reliability_guards {
 mod repair_e2e_tests;
 
 include!("app_ai_export.rs");
+include!("app_report_zip.rs");
+include!("app_driver_audit_v2.rs");
 include!("app_ai_analysis.rs");
+include!("app_lifecycle.rs");
 include!("app_client_report.rs");
 
 include!("app_bios.rs");
 
 include!("app_hardware_support.rs");
 include!("app_sensor_stream.rs");
+include!("app_drive_optimizer.rs");
 #[path = "app_crash_explanation.rs"]
 mod crash_explanation;
 
+include!("app_repair_satin.rs");
+include!("app_repair_settings.rs");
 include!("app_repair_center.rs");
 include!("app_repair_center_cards.rs");
+include!("app_repair_measured.rs");
+include!("app_repair_dock.rs");
 include!("app_repair_extensions.rs");
 
 #[cfg(test)]
@@ -16215,6 +17857,9 @@ mod powerlab_package_binding_test {
     }
 }
 
+#[cfg(test)]
+#[path = "app_repair_layout_tests.rs"]
+mod repair_layout_tests;
 #[cfg(test)]
 #[path = "repair_offscreen.rs"]
 mod repair_offscreen;

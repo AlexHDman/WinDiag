@@ -1,0 +1,827 @@
+{
+  "version": "IntelliBSOD-3.0.1",
+  "rules": [
+    {
+      "id": "APP.START_MENU_STOWED",
+      "version": 1,
+      "category": "APP",
+      "when": {
+        "kind": "APPLICATION_CRASH",
+        "exception": "C000027B",
+        "process": "startmenuexperiencehost.exe"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Сбой меню «Пуск» в Windows Runtime",
+        "Windows Runtime failure in Start"
+      ],
+      "description": [
+        "У процесса меню «Пуск» зарегистрировано отложенное исключение WinRT. Кадр завершения описывает место остановки. Первопричина пока не установлена.",
+        "A stowed WinRT exception was recorded in the Start menu process. The termination frame identifies where it stopped. The root cause remains undetermined."
+      ],
+      "symptoms": [
+        "Меню может не открываться, закрываться или временно не отвечать.",
+        "Start may fail to open, close unexpectedly, or stop responding."
+      ],
+      "check": [
+        "Сверь исходный HRESULT, если он сохранился, и события Windows для того же сбоя. Сравни дампы по модулю и коду.",
+        "Compare the original HRESULT when present and Windows records for the same crash. Compare the dumps by module and code."
+      ],
+      "source": "https://learn.microsoft.com/en-us/shows/inside/c000027b",
+      "action": "compare"
+    },
+    {
+      "id": "EXC.STOWED",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "C000027B"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Отложенное исключение WinRT",
+        "Stowed WinRT exception"
+      ],
+      "description": [
+        "Windows Runtime передал сведения об ошибке между потоками. Первопричина требует исходного HRESULT и контекста.",
+        "Windows Runtime transferred error details between threads. The original HRESULT and context are needed to establish the cause."
+      ],
+      "symptoms": [
+        "Действие в приложении могло прерваться.",
+        "An application operation may have been interrupted."
+      ],
+      "check": [
+        "Проверьте сохранность исходного кода и сведения Windows Error Reporting.",
+        "Check the original error and Windows Error Reporting evidence."
+      ],
+      "source": "https://learn.microsoft.com/en-us/shows/inside/c000027b",
+      "action": "sources"
+    },
+    {
+      "id": "EXC.ACCESS_VIOLATION",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "C0000005"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Нарушение доступа к памяти процесса",
+        "Process memory access violation"
+      ],
+      "description": [
+        "Зарегистрирован недопустимый доступ к виртуальной памяти процесса. Причина доступа требует проверки.",
+        "An invalid access to the process virtual memory was recorded. The reason for the access needs investigation."
+      ],
+      "symptoms": [
+        "Запущенное приложение может завершиться.",
+        "The running application may exit."
+      ],
+      "check": [
+        "Сверь тип обращения, адрес, исключающий поток и версию модуля в дампе.",
+        "Check the access type, address, exception thread and module version in the dump."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "EXC.IN_PAGE",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "C0000006"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "MEDIUM",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Не удалось прочитать страницу",
+        "Page could not be read"
+      ],
+      "description": [
+        "Зарегистрирована ошибка подкачки страницы. Причина зависит от вложенного статуса ввода-вывода.",
+        "A page-in failure was recorded. The reason depends on the underlying I/O status."
+      ],
+      "symptoms": [
+        "Процесс может завершиться во время работы с отображённым файлом.",
+        "A process may exit while accessing a mapped file."
+      ],
+      "check": [
+        "Сверь вложенный статус и ошибки накопителя или сетевого источника в тот же период.",
+        "Check the underlying status and storage or network errors in the same period."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "EXC.DLL_NOT_FOUND",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "C0000135"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Компонент загрузки не найден",
+        "Loader dependency unavailable"
+      ],
+      "description": [
+        "Исключение сообщает об отсутствующей динамической зависимости.",
+        "The exception reports an unavailable dynamic dependency."
+      ],
+      "symptoms": [
+        "Приложение может не запуститься.",
+        "The application may not start."
+      ],
+      "check": [
+        "Уточни имя зависимости и её архитектуру, проверь штатный установщик компонента.",
+        "Identify the dependency and architecture, then check the supported component installer."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "EXC.FAIL_FAST",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "C0000409"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "MEDIUM",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Защитное завершение процесса",
+        "Process fail-fast"
+      ],
+      "description": [
+        "Система зарегистрировала защитную остановку. Подкод уточняет механизм завершения.",
+        "Windows recorded fail-fast termination. Its subcode identifies the termination mechanism."
+      ],
+      "symptoms": [
+        "Процесс завершается сразу.",
+        "The process terminates immediately."
+      ],
+      "check": [
+        "Изучи первый параметр исключения и вызывающий кадр.",
+        "Inspect the first exception parameter and calling frame."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "EXC.BREAKPOINT",
+      "version": 1,
+      "category": "EXC",
+      "when": {
+        "exception": "80000003"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "info",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Программная точка останова",
+        "Software breakpoint"
+      ],
+      "description": [
+        "Запись содержит код точки останова. Контекст указывает, было ли это действие приложения или отладчика.",
+        "The record contains a breakpoint status. Context indicates whether the application or debugger raised it."
+      ],
+      "symptoms": [
+        "Процесс мог остановиться или завершиться.",
+        "The process may stop or exit."
+      ],
+      "check": [
+        "Сверь вызывающий поток, журнал приложений и условия воспроизведения.",
+        "Check the calling thread, application log and reproduction conditions."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "HR.ACCESS_DENIED",
+      "version": 1,
+      "category": "HR",
+      "when": {
+        "hresult": "80070005"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Исходный HRESULT: отказано в доступе",
+        "Original HRESULT: access denied"
+      ],
+      "description": [
+        "В исходном исключении сохранился код отказа доступа. Ресурс и контекст операции требуют уточнения.",
+        "The original exception retained an access denied code. The resource and operation context still need identification."
+      ],
+      "symptoms": [
+        "Операция приложения может быть прервана.",
+        "The application operation may stop."
+      ],
+      "check": [
+        "Определи ресурс и права учётной записи по связанным событиям.",
+        "Identify the resource and account permissions from associated events."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values",
+      "action": "sources"
+    },
+    {
+      "id": "HR.INVALID_ARGUMENT",
+      "version": 1,
+      "category": "HR",
+      "when": {
+        "hresult": "80070057"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Исходный HRESULT: неверный параметр",
+        "Original HRESULT: invalid argument"
+      ],
+      "description": [
+        "Компонент вернул код неверного аргумента. Значение параметра из одного кода установить нельзя.",
+        "A component returned an invalid argument code. The code alone does not identify the argument."
+      ],
+      "symptoms": [
+        "Вызванная операция могла завершиться отказом.",
+        "The requested operation may fail."
+      ],
+      "check": [
+        "Уточни вызов, версию компонента и контекст ошибки.",
+        "Identify the call, component version and error context."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values",
+      "action": "sources"
+    },
+    {
+      "id": "HR.CLASS_NOT_REGISTERED",
+      "version": 1,
+      "category": "HR",
+      "when": {
+        "hresult": "80040154"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Исходный HRESULT: класс не зарегистрирован",
+        "Original HRESULT: class not registered"
+      ],
+      "description": [
+        "Активация класса COM завершилась с REGDB_E_CLASSNOTREG.",
+        "COM activation returned REGDB_E_CLASSNOTREG."
+      ],
+      "symptoms": [
+        "Функция приложения может быть недоступна.",
+        "An application feature may be unavailable."
+      ],
+      "check": [
+        "Уточни CLSID, архитектуру и состояние соответствующего пакета.",
+        "Identify the CLSID, architecture and state of the relevant package."
+      ],
+      "source": "https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55",
+      "action": "sources"
+    },
+    {
+      "id": "STOP.WHEA",
+      "version": 1,
+      "category": "STOP",
+      "when": {
+        "kind": "BSOD",
+        "bugcheck": "124"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "critical",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Остановка Windows с записью WHEA",
+        "Windows stop with WHEA evidence"
+      ],
+      "description": [
+        "Код BugCheck 0x124 связан с неисправимой аппаратной ошибкой. Источник уточняется по записи WHEA.",
+        "Bugcheck 0x124 indicates an uncorrectable hardware error. Its source requires the WHEA record."
+      ],
+      "symptoms": [
+        "Windows может остановиться и перезагрузиться.",
+        "Windows may stop and restart."
+      ],
+      "check": [
+        "Сверь секции CPER, повторяемость и соответствующий узел оборудования.",
+        "Check CPER sections, recurrence and the corresponding device."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x124---whea-uncorrectable-error",
+      "action": "sources"
+    },
+    {
+      "id": "STOP.TDR",
+      "version": 1,
+      "category": "STOP",
+      "when": {
+        "kind": "BSOD",
+        "bugcheck": "116"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "critical",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Остановка Windows при восстановлении графики",
+        "Windows stop during graphics recovery"
+      ],
+      "description": [
+        "Windows не смогла восстановить графический стек после тайм-аута. Возможны разные причины на пути GPU и драйвера.",
+        "Windows could not recover the graphics stack after a timeout. Multiple causes are possible along the GPU and driver path."
+      ],
+      "symptoms": [
+        "Чёрный экран с последующей перезагрузкой.",
+        "Black screen followed by a restart."
+      ],
+      "check": [
+        "Сверь версию видеодрайвера, события Display и условия нагрузки.",
+        "Check display-driver version, Display events and workload."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-code-reference2",
+      "action": "sources"
+    },
+    {
+      "id": "STOP.DRIVER_POWER",
+      "version": 1,
+      "category": "STOP",
+      "when": {
+        "kind": "BSOD",
+        "bugcheck": "9F"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "critical",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Тайм-аут перехода питания устройства",
+        "Device power transition timeout"
+      ],
+      "description": [
+        "BugCheck 0x9F фиксирует нарушение обработки состояния питания драйвером.",
+        "Bugcheck 0x9F records a driver power-state failure."
+      ],
+      "symptoms": [
+        "Сбой возможен при сне, пробуждении или выключении.",
+        "The failure may occur during sleep, wake, or shutdown."
+      ],
+      "check": [
+        "Сверь параметры BugCheck со стеком устройства и версией драйвера.",
+        "Check the bugcheck parameters, device stack and driver version."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-code-reference2",
+      "action": "sources"
+    },
+    {
+      "id": "STOP.MEMORY_MANAGEMENT",
+      "version": 1,
+      "category": "STOP",
+      "when": {
+        "kind": "BSOD",
+        "bugcheck": "1A"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "critical",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Остановка управления памятью",
+        "Memory-management stop"
+      ],
+      "description": [
+        "Windows зафиксировала серьёзную ошибку управления памятью. Параметры различают типы нарушения.",
+        "Windows reported a serious memory-management error. The parameters distinguish fault types."
+      ],
+      "symptoms": [
+        "Система может остановиться в разных приложениях.",
+        "The system may stop while different applications are active."
+      ],
+      "check": [
+        "Сверь подтип BugCheck и повторяемость, затем проверяй память и драйверы по подтверждённым признакам.",
+        "Check the bugcheck subtype and recurrence before investigating memory and drivers."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-code-reference2",
+      "action": "sources"
+    },
+    {
+      "id": "STOP.STORAGE",
+      "version": 1,
+      "category": "STOP",
+      "when": {
+        "kind": "BSOD",
+        "bugcheck": "7A"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "critical",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Остановка при чтении страницы ядра",
+        "Kernel page-in stop"
+      ],
+      "description": [
+        "Чтение данных ядра не завершилось. Параметр статуса ввода-вывода уточняет вид ошибки.",
+        "The kernel page-in operation failed. The I/O status parameter distinguishes failure types."
+      ],
+      "symptoms": [
+        "Система может остановиться при задержках ввода-вывода.",
+        "The system may stop during I/O activity."
+      ],
+      "check": [
+        "Сверь статус с событиями контроллера и SMART накопителя.",
+        "Check the status against controller events and storage SMART."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-code-reference2",
+      "action": "sources"
+    },
+    {
+      "id": "LIVE.GRAPHICS",
+      "version": 1,
+      "category": "LIVE",
+      "when": {
+        "kind": "LIVE_KERNEL_EVENT",
+        "bugcheck": "1B8"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Сохранён живой дамп графики",
+        "Graphics live dump retained"
+      ],
+      "description": [
+        "LiveKernelReports зафиксировал графический сценарий чёрного экрана. Это запись живого дампа.",
+        "LiveKernelReports captured a graphics black-screen scenario in a live dump."
+      ],
+      "symptoms": [
+        "Изображение может пропадать при работающей Windows.",
+        "The display may go blank while Windows continues running."
+      ],
+      "check": [
+        "Сверь момент дампа с Display, монитором, кабелем и версией драйвера.",
+        "Correlate the dump time with Display, monitor, cable and driver version."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-code-reference2",
+      "action": "sources"
+    },
+    {
+      "id": "EVENT.POWER_41",
+      "version": 1,
+      "category": "EVENT",
+      "when": {
+        "kind": "UNEXPECTED_SHUTDOWN",
+        "event_id": 41,
+        "provider": "Kernel-Power"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Windows перезапустилась без штатного завершения",
+        "Windows restarted without a clean shutdown"
+      ],
+      "description": [
+        "Kernel-Power 41 фиксирует факт неожиданного завершения. Причина по этой записи не установлена.",
+        "Kernel-Power 41 records an unclean shutdown. Its cause is undetermined from this record."
+      ],
+      "symptoms": [
+        "Сеанс Windows мог прерваться, несохранённые данные могли потеряться.",
+        "The Windows session may have been interrupted and unsaved work lost."
+      ],
+      "check": [
+        "Сверь BugCheck, события той же загрузки и обстоятельства выключения.",
+        "Compare BugCheck, records from the same boot and shutdown circumstances."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-unexpected-reboots-system-event-logs",
+      "action": "sources"
+    },
+    {
+      "id": "EVENT.APP_HANG",
+      "version": 1,
+      "category": "EVENT",
+      "when": {
+        "kind": "APPLICATION_HANG",
+        "event_id": 1002,
+        "provider": "Application Hang"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Приложение перестало отвечать",
+        "Application stopped responding"
+      ],
+      "description": [
+        "Журнал зафиксировал зависание приложения. Сбой потока, нагрузка и ожидание требуют исследования.",
+        "The log recorded an application hang. Thread state, workload and waits remain to be investigated."
+      ],
+      "symptoms": [
+        "Окно временно не отвечает на ввод.",
+        "The window temporarily ignores input."
+      ],
+      "check": [
+        "Сверь длительность и повторяемость, проверь дамп зависания при наличии.",
+        "Check duration and recurrence, and inspect a hang dump when available."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-unexpected-reboots-system-event-logs",
+      "action": "sources"
+    },
+    {
+      "id": "EVENT.WHEA",
+      "version": 1,
+      "category": "EVENT",
+      "when": {
+        "kind": "HARDWARE_ERROR",
+        "provider": "WHEA"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Windows зарегистрировала аппаратное событие",
+        "Windows logged a hardware event"
+      ],
+      "description": [
+        "WHEA сообщает об аппаратном событии. Тип источника уточняется по CPER и повторяемости.",
+        "WHEA recorded a hardware event. CPER fields and recurrence identify its reported source."
+      ],
+      "symptoms": [
+        "Исправленные ошибки могут быть незаметны. Неисправимые ошибки способны остановить Windows.",
+        "Corrected errors may be invisible. Uncorrected errors can stop Windows."
+      ],
+      "check": [
+        "Сверь тяжесть записи, узел и поля CPER для каждого повторения.",
+        "Check severity, location and CPER fields for each recurrence."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/whea/",
+      "action": "sources"
+    },
+    {
+      "id": "EVENT.STORAGE",
+      "version": 1,
+      "category": "EVENT",
+      "when": {
+        "kind": "HARDWARE_CONTEXT",
+        "event_id": 153,
+        "provider": "disk"
+      },
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "severity": "attention",
+      "confidence": "HIGH",
+      "confidence_scope": "Recorded mechanism; root cause unproven",
+      "title": [
+        "Windows повторила операцию ввода-вывода",
+        "Windows retried an I/O operation"
+      ],
+      "description": [
+        "Зарегистрирован повтор операции накопителя. Контроллер, носитель и связь требуют разделения.",
+        "A storage operation was retried. Controller, media and connection need to be distinguished."
+      ],
+      "symptoms": [
+        "Возможны задержки чтения или записи.",
+        "Reads or writes may stall."
+      ],
+      "check": [
+        "Сверь устройcтво, SMART и события того же физического диска.",
+        "Check the device, SMART and events from the same physical disk."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/troubleshoot-data-corruption-and-disk-errors",
+      "action": "sources"
+    },
+    {
+      "id": "APP.DWM",
+      "when": {
+        "kind": "APPLICATION_CRASH",
+        "process": "dwm.exe"
+      },
+      "severity": "attention",
+      "confidence": "HIGH",
+      "title": [
+        "Сбой диспетчера окон",
+        "Desktop Window Manager crash"
+      ],
+      "description": [
+        "dwm.exe выполняет композицию рабочего стола. Зафиксирован сбой этого процесса.",
+        "dwm.exe composes the desktop. A crash of that process was recorded."
+      ],
+      "symptoms": [
+        "Возможны кратковременное пропадание изображения или перерисовка окон.",
+        "The display may briefly go blank or windows may redraw."
+      ],
+      "check": [
+        "Сверь время с Display и LiveKernelReports. Изучи версию драйвера и стек процесса.",
+        "Check Display and LiveKernelReports at the same time. Inspect the driver version and process stack."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows/win32/directcomp/architecture-and-components",
+      "action": "sources",
+      "version": 1,
+      "category": "APP",
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "confidence_scope": "Recorded mechanism; root cause unproven"
+    },
+    {
+      "id": "APP.GENERIC_NTDLL",
+      "when": {
+        "kind": "APPLICATION_CRASH",
+        "module": "ntdll"
+      },
+      "severity": "attention",
+      "confidence": "HIGH",
+      "title": [
+        "Стек указывает на NTDLL",
+        "Stack references NTDLL"
+      ],
+      "description": [
+        "NTDLL участвует в системных вызовах и обработке исключений. Запись модуля показывает контекст сбоя.",
+        "NTDLL participates in system calls and exception handling. The module identifies the crash context."
+      ],
+      "symptoms": [
+        "Пострадавшее приложение может закрыться.",
+        "The affected application may exit."
+      ],
+      "check": [
+        "Исследуй код исключения, вызывающие кадры и потенциально связанный сторонний модуль.",
+        "Inspect the exception code, calling frames, and any associated third-party module."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-application-service-crashing-behavior",
+      "action": "sources",
+      "version": 1,
+      "category": "APP",
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "confidence_scope": "Recorded mechanism; root cause unproven"
+    },
+    {
+      "id": "APP.GENERIC_KERNELBASE",
+      "when": {
+        "kind": "APPLICATION_CRASH",
+        "module": "kernelbase"
+      },
+      "severity": "attention",
+      "confidence": "HIGH",
+      "title": [
+        "Сбой зафиксирован в KernelBase",
+        "Crash recorded in KernelBase"
+      ],
+      "description": [
+        "В записи присутствует системная библиотека KernelBase. Первопричина по имени модуля не установлена.",
+        "The record names the KernelBase system library. The module name alone leaves the root cause undetermined."
+      ],
+      "symptoms": [
+        "Приложение могло прервать операцию или завершиться.",
+        "The application may have stopped an operation or exited."
+      ],
+      "check": [
+        "Сверь цепочку вызовов и фактическое исключение до кадра остановки.",
+        "Check the call chain and actual exception before the termination frame."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-application-service-crashing-behavior",
+      "action": "sources",
+      "version": 1,
+      "category": "APP",
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "confidence_scope": "Recorded mechanism; root cause unproven"
+    },
+    {
+      "id": "EVENT.DISPLAY_TDR",
+      "when": {
+        "kind": "HARDWARE_CONTEXT",
+        "event_id": 4101,
+        "provider": "Display"
+      },
+      "severity": "attention",
+      "confidence": "HIGH",
+      "title": [
+        "Windows восстановила графический стек",
+        "Windows recovered the graphics stack"
+      ],
+      "description": [
+        "Драйвер дисплея перестал отвечать. Windows зарегистрировала восстановление.",
+        "The display driver stopped responding and Windows logged recovery."
+      ],
+      "symptoms": [
+        "Кратковременное мерцание, чёрный экран или зависание программы.",
+        "Brief flicker, black screen, or a stalled application."
+      ],
+      "check": [
+        "Сверь LiveKernelReports, версию драйвера и условия нагрузки.",
+        "Compare LiveKernelReports, driver version and workload."
+      ],
+      "source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery",
+      "action": "sources",
+      "version": 1,
+      "category": "EVENT",
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "confidence_scope": "Recorded mechanism; root cause unproven"
+    },
+    {
+      "id": "EVENT.KERNEL_PNP",
+      "when": {
+        "kind": "HARDWARE_CONTEXT",
+        "event_id": 219,
+        "provider": "Kernel-PnP"
+      },
+      "severity": "attention",
+      "confidence": "HIGH",
+      "title": [
+        "Предупреждение запуска драйвера",
+        "Driver startup warning"
+      ],
+      "description": [
+        "Kernel-PnP сообщил о задержке или отказе загрузки драйвера устройства. Нужна проверка последующего состояния.",
+        "Kernel-PnP reported a driver load delay or failure. The subsequent device state needs checking."
+      ],
+      "symptoms": [
+        "Устройство может появиться с задержкой.",
+        "A device may become available after a delay."
+      ],
+      "check": [
+        "Сверь устройство, UMDF и итоговое состояние PnP. Одиночной записи недостаточно для вывода о поломке.",
+        "Check the device, UMDF and final PnP state. A single record cannot establish a hardware fault."
+      ],
+      "source": "https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/event-id-219-when-device-plugged-in-windows-system",
+      "action": "sources",
+      "version": 1,
+      "category": "EVENT",
+      "exclusions": [
+        "CONFLICTING_DUMP_IDENTITY"
+      ],
+      "confidence_scope": "Recorded mechanism; root cause unproven"
+    }
+  ]
+}

@@ -19,6 +19,18 @@ pub struct Prepared {
     pub root: PathBuf,
     _guards: Vec<File>,
 }
+impl Prepared {
+    /// Attests to files already hashed and kept open by this preparation.
+    pub(crate) fn has_verified_hash(&self, path: &Path, digest: &str) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        ENTRIES
+            .iter()
+            .any(|entry| entry.name == relative && entry.sha.eq_ignore_ascii_case(digest))
+    }
+}
 fn fail(s: impl ToString) -> String {
     s.to_string()
 }
@@ -218,7 +230,10 @@ pub fn prepare() -> Result<Prepared, String> {
         .join(format!("{}-{}", crate::APP_VERSION, &PAYLOAD_ID[..16]));
     extract(&root, ENTRIES, BLOB)
 }
-pub fn license_text() -> &'static str {
+pub fn license_text(ru: bool) -> &'static str {
+    if !ru {
+        return "WinDiag / PowerLab — EXPC. LibreHardwareMonitorLib uses MPL-2.0. PawnIO.Modules uses LGPL-2.1-or-later. The original PawnIO installer has separate terms. Full notices and corresponding sources are available in Details.";
+    }
     "WinDiag / PowerLab — EXPC.\nLibreHardwareMonitorLib и совместимые библиотеки — MPL-2.0.\nPawnIO.Modules — LGPL-2.1-or-later; соответствующие исходники сохранены.\nОфициальный неизменённый PawnIO installer — отдельные условия namazso.\n.NET runtime и Rust-зависимости — собственные лицензии и Third Party Notices.\nПолные тексты, уведомления и соответствующие исходники доступны ниже. Установка драйвера выполняется только по отдельному нажатию."
 }
 #[cfg(test)]
@@ -303,6 +318,26 @@ mod tests {
         assert!(p.root.join("licenses/hardware/LICENSE").is_file());
         println!("PAYLOAD POC PASS root={}", base.display());
     }
+}
+
+pub(crate) fn license_document(path: &str) -> Option<String> {
+    let entry = ENTRIES.iter().find(|e| e.name == path)?;
+    if !(path.starts_with("licenses/") || path.starts_with("PowerLab/licenses/"))
+        || path.ends_with(".zip")
+        || entry.size > 2 * 1024 * 1024
+    {
+        return None;
+    }
+    let bytes = BLOB.get(entry.offset..entry.offset.checked_add(entry.length)?)?;
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .take(entry.size + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 != entry.size {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
 }
 
 pub fn license_entries() -> impl Iterator<Item = (&'static str, u64)> {

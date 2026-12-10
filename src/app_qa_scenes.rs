@@ -492,18 +492,24 @@ fn qa_ata_disks() -> Vec<AtaDisk> {
     };
     vec![
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 0,
             model: "TOSHIBA DT02ABA400".into(),
             bus: "SATA".into(),
             smart: smart(28, 35_559),
         },
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 1,
             model: "TOSHIBA DT02ABA400".into(),
             bus: "SATA".into(),
             smart: smart(25, 35_574),
         },
         AtaDisk {
+            physical_identity: String::new(),
+            captured_at: String::new(),
             index: 2,
             model: "ST2000VX017-3CV102".into(),
             bus: "SATA".into(),
@@ -514,10 +520,12 @@ fn qa_ata_disks() -> Vec<AtaDisk> {
 
 fn qa_audit() -> AuditReport {
     AuditReport {
+        analysis: Default::default(),
         generated: "2026-10-06T10:48:19".into(),
         window_days: 30,
         complete: true,
         devices_scanned: 169,
+        device_inventory: Vec::new(),
         overall: Severity::Ok,
         items: Vec::new(),
         unattributed: Vec::new(),
@@ -531,6 +539,7 @@ pub(super) fn qa_inventory() -> crash_dump::Inventory {
     crash_dump::Inventory {
         bugchecks: vec![crash_dump::BugcheckEvent {
             time: "2026-10-03T00:34:42".into(),
+            boot: String::new(),
             source: crash_dump::BugcheckSource::Wer1001,
             code: 0x139,
             params: vec![3, 0xffffd30c7a5e6f10, 0xffffd30c7a5e6e68, 0],

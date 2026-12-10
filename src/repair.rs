@@ -615,6 +615,7 @@ pub fn elevated() -> bool {
 unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetOEMCP() -> u32;
+    fn GetACP() -> u32;
     fn MultiByteToWideChar(
         cp: u32,
         flags: u32,
@@ -634,6 +635,43 @@ unsafe extern "system" {
         fs_size: u32,
     ) -> i32;
 }
+#[cfg(windows)]
+fn decode_page(bytes: &[u8], page: u32) -> Option<String> {
+    let length = i32::try_from(bytes.len()).ok()?;
+    // Windows reports the required UTF-16 size before we allocate.
+    let count =
+        unsafe { MultiByteToWideChar(page, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; count as usize];
+    let written =
+        unsafe { MultiByteToWideChar(page, 0, bytes.as_ptr(), length, wide.as_mut_ptr(), count) };
+    (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+#[cfg(windows)]
+fn repair_text_score(text: &str) -> usize {
+    const STEMS: &[&str] = &[
+        "провер",
+        "файлов",
+        "систем",
+        "диск",
+        "проблем",
+        "ресурс",
+        "защит",
+        "хранилищ",
+        "восстанов",
+        "длительност",
+    ];
+    text.split(|ch: char| !ch.is_alphabetic())
+        .filter(|word| {
+            let lower = word.to_lowercase();
+            STEMS.iter().any(|stem| lower.starts_with(stem))
+        })
+        .count()
+}
+
 pub fn decode(bytes: &[u8]) -> String {
     if bytes.len() > 3
         && (bytes.starts_with(&[255, 254])
@@ -658,26 +696,25 @@ pub fn decode(bytes: &[u8]) -> String {
         return s.to_string();
     }
     #[cfg(windows)]
-    unsafe {
-        let n = MultiByteToWideChar(
-            GetOEMCP(),
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            std::ptr::null_mut(),
-            0,
-        );
-        if n > 0 {
-            let mut w = vec![0u16; n as usize];
-            MultiByteToWideChar(
-                GetOEMCP(),
-                0,
-                bytes.as_ptr(),
-                bytes.len() as i32,
-                w.as_mut_ptr(),
-                n,
-            );
-            return String::from_utf16_lossy(&w);
+    {
+        let oem = unsafe { GetOEMCP() };
+        let ansi = unsafe { GetACP() };
+        let mut decoded = decode_page(bytes, oem);
+        let mut score = decoded.as_deref().map_or(0, repair_text_score);
+        // A redirected CHKDSK can use ANSI even when the system console is OEM.
+        for page in [ansi, 1251, 866] {
+            if page != oem
+                && let Some(candidate) = decode_page(bytes, page)
+            {
+                let candidate_score = repair_text_score(&candidate);
+                if candidate_score > score {
+                    decoded = Some(candidate);
+                    score = candidate_score;
+                }
+            }
+        }
+        if let Some(decoded) = decoded {
+            return decoded;
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
@@ -810,7 +847,7 @@ impl NativeRunner {
         }
     }
     #[cfg(windows)]
-    fn system_dir() -> Result<PathBuf, Failure> {
+    pub(crate) fn system_dir() -> Result<PathBuf, Failure> {
         unsafe {
             let mut b = [0u16; 1024];
             let n = GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) as usize;
@@ -823,7 +860,7 @@ impl NativeRunner {
         }
     }
     #[cfg(not(windows))]
-    fn system_dir() -> Result<PathBuf, Failure> {
+    pub(crate) fn system_dir() -> Result<PathBuf, Failure> {
         Err(Failure::Error("Нужна Windows".into()))
     }
     fn check_volume(plan: &Plan) -> Result<(), Failure> {
@@ -1263,6 +1300,18 @@ pub(crate) fn native_process_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn chkdsk_log_display_preserves_ansi_and_oem_russian_verdict() {
+        let expected = "Windows проверила файловую систему и не обнаружила проблем.";
+        for bytes in [
+            b"Windows \xef\xf0\xee\xe2\xe5\xf0\xe8\xeb\xe0 \xf4\xe0\xe9\xeb\xee\xe2\xf3\xfe \xf1\xe8\xf1\xf2\xe5\xec\xf3 \xe8 \xed\xe5 \xee\xe1\xed\xe0\xf0\xf3\xe6\xe8\xeb\xe0 \xef\xf0\xee\xe1\xeb\xe5\xec.".as_slice(),
+            b"Windows \xaf\xe0\xae\xa2\xa5\xe0\xa8\xab\xa0 \xe4\xa0\xa9\xab\xae\xa2\xe3\xee \xe1\xa8\xe1\xe2\xa5\xac\xe3 \xa8 \xad\xa5 \xae\xa1\xad\xa0\xe0\xe3\xa6\xa8\xab\xa0 \xaf\xe0\xae\xa1\xab\xa5\xac.".as_slice(),
+        ] {
+            assert_eq!(decode(bytes), expected);
+        }
+    }
     use crate::deep_checks::ResultSource;
     fn outcome(check: DeepCheck, detail: &str) -> DeepCheckOutcome {
         DeepCheckOutcome {

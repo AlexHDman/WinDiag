@@ -265,7 +265,7 @@ impl AiAnalysisState {
 impl WinStateDiagApp {
     fn current_analysis_zip(&self) -> Option<PathBuf> {
         if let RunState::Done { zip_path } = &self.state {
-            let package = report_package::lock(&self.package);
+            let package = self.package.try_lock().ok()?;
             if package.needs_finalize() || package.packaging_error().is_some() {
                 return None;
             }
@@ -350,6 +350,7 @@ impl WinStateDiagApp {
         let mut poster = false;
         let ru = self.language == Language::Ru;
         let current_zip = self.current_analysis_zip();
+        let unpacked_report = self.unpacked_report_ready() && !self.report_busy();
         detail_window(
             ctx,
             "ai_analysis",
@@ -386,7 +387,7 @@ impl WinStateDiagApp {
                 ui.horizontal_wrapped(|ui| {
                     current = ui
                         .add_enabled(
-                            current_zip.is_some() && !busy,
+                            (current_zip.is_some() || unpacked_report) && !busy,
                             egui::Button::new(rpt(ru,"Текущая сессия","Current session")),
                         )
                         .clicked();
@@ -588,8 +589,12 @@ impl WinStateDiagApp {
                 crate::win_dialog::SavePick::Cancelled => {}
             }
         }
-        if current && let Some(zip) = current_zip {
-            self.prepare_ai_analysis(crate::ai_analysis::Source::Zip(zip));
+        if current {
+            if let Some(zip) = current_zip {
+                self.prepare_ai_analysis(crate::ai_analysis::Source::Zip(zip));
+            } else if self.prepare_session_zip(SessionZipAction::AiAnalysis) {
+                self.ai_analysis.message = "Готовлю архив из материалов текущей сессии…".into();
+            }
         }
         if save_key {
             let r = crate::ai_analysis::credentials::save(&self.ai_analysis.key);

@@ -1,0 +1,2814 @@
+{
+  "schema": 1,
+  "version": 1,
+  "rules": [
+    {
+      "id": "user-temp",
+      "category": "temporaries",
+      "application": "Windows",
+      "title": {
+        "ru": "Временные файлы пользователя",
+        "en": "User temporary files"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Temp",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 7,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "windows-temp",
+      "category": "temporaries",
+      "application": "Windows",
+      "title": {
+        "ru": "Системные временные файлы",
+        "en": "System temporary files"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "windows",
+      "relative": "Temp",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "installer-temp",
+      "category": "temporaries",
+      "application": "Windows",
+      "title": {
+        "ru": "Временные файлы установщиков",
+        "en": "Installer temporary files"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Temp",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "d3d-cache",
+      "category": "system_cache",
+      "application": "Windows",
+      "title": {
+        "ru": "Кэш шейдеров DirectX",
+        "en": "DirectX shader cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "D3DSCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "Игра может заново компилировать шейдеры.",
+        "en": "Games may rebuild shader caches."
+      }
+    },
+    {
+      "id": "thumbnail",
+      "category": "system_cache",
+      "application": "Windows",
+      "title": {
+        "ru": "Кэш миниатюр",
+        "en": "Thumbnail cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Microsoft/Windows/Explorer",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 1,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Область просматривается отдельно. Базы Explorer защищены от удаления.",
+        "en": "Explorer databases are protected."
+      }
+    },
+    {
+      "id": "nvidia-shader-0",
+      "category": "system_cache",
+      "application": "NVIDIA",
+      "title": {
+        "ru": "Кэш шейдеров · DXCache",
+        "en": "Shader cache · DXCache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "NVIDIA/DXCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Первые запуски приложений могут занять больше времени.",
+        "en": "Applications may take longer while rebuilding the cache."
+      }
+    },
+    {
+      "id": "nvidia-shader-1",
+      "category": "system_cache",
+      "application": "NVIDIA",
+      "title": {
+        "ru": "Кэш шейдеров · GLCache",
+        "en": "Shader cache · GLCache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "NVIDIA/GLCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Первые запуски приложений могут занять больше времени.",
+        "en": "Applications may take longer while rebuilding the cache."
+      }
+    },
+    {
+      "id": "amd-shader-0",
+      "category": "system_cache",
+      "application": "AMD",
+      "title": {
+        "ru": "Кэш шейдеров · DxCache",
+        "en": "Shader cache · DxCache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "AMD/DxCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Первые запуски приложений могут занять больше времени.",
+        "en": "Applications may take longer while rebuilding the cache."
+      }
+    },
+    {
+      "id": "amd-shader-1",
+      "category": "system_cache",
+      "application": "AMD",
+      "title": {
+        "ru": "Кэш шейдеров · GLCache",
+        "en": "Shader cache · GLCache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "AMD/GLCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Первые запуски приложений могут занять больше времени.",
+        "en": "Applications may take longer while rebuilding the cache."
+      }
+    },
+    {
+      "id": "intel-shader-0",
+      "category": "system_cache",
+      "application": "Intel",
+      "title": {
+        "ru": "Кэш шейдеров · ShaderCache",
+        "en": "Shader cache · ShaderCache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Intel/ShaderCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Первые запуски приложений могут занять больше времени.",
+        "en": "Applications may take longer while rebuilding the cache."
+      }
+    },
+    {
+      "id": "delivery",
+      "category": "system_cache",
+      "application": "Windows",
+      "title": {
+        "ru": "Кэш оптимизации доставки",
+        "en": "Delivery Optimization cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "windows",
+      "relative": "",
+      "operation": "delivery",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "wu-cache",
+      "category": "updates",
+      "application": "Windows Update",
+      "title": {
+        "ru": "Остатки загрузок обновлений",
+        "en": "Windows Update download data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "windows",
+      "relative": "SoftwareDistribution/Download",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "component-store",
+      "category": "updates",
+      "application": "Windows Update",
+      "title": {
+        "ru": "Хранилище компонентов",
+        "en": "Component store"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "windows",
+      "relative": "",
+      "operation": "components",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "nvidia-installers",
+      "category": "installers",
+      "application": "NVIDIA",
+      "title": {
+        "ru": "Распакованные установщики",
+        "en": "Extracted installers"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "volume",
+      "relative": "NVIDIA",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 21,
+      "risk": "expert",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "amd-installers",
+      "category": "installers",
+      "application": "AMD",
+      "title": {
+        "ru": "Распакованные установщики",
+        "en": "Extracted installers"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "volume",
+      "relative": "AMD",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 21,
+      "risk": "expert",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "intel-installers",
+      "category": "installers",
+      "application": "Intel",
+      "title": {
+        "ru": "Распакованные установщики",
+        "en": "Extracted installers"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "volume",
+      "relative": "Intel",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 21,
+      "risk": "expert",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "recycle",
+      "category": "recycle",
+      "application": "Windows",
+      "title": {
+        "ru": "Корзина выбранного диска",
+        "en": "Recycle Bin on selected drive"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "volume",
+      "relative": "",
+      "operation": "recycle",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "expert",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Очистка корзины необратима.",
+        "en": "Emptying the Recycle Bin is permanent."
+      }
+    },
+    {
+      "id": "windows-old",
+      "category": "windows_old",
+      "application": "Windows",
+      "title": {
+        "ru": "Предыдущая Windows",
+        "en": "Previous Windows installation"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "volume",
+      "relative": "Windows.old",
+      "operation": "windows_old",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "expert",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Удаление предыдущей установки лишает возможности отката.",
+        "en": "Removing the previous installation prevents rollback."
+      }
+    },
+    {
+      "id": "recent",
+      "category": "privacy",
+      "application": "Windows",
+      "title": {
+        "ru": "Недавние документы",
+        "en": "Recent documents"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "Microsoft/Windows/Recent",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 7,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Очистка затрагивает историю работы.",
+        "en": "Cleaning affects your activity history."
+      }
+    },
+    {
+      "id": "chrome-cache",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "chrome-gpu",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "chrome-code",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "chrome-media",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "chrome-history",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "chrome-downloads",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "chrome-cookies",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "chrome-sites",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "chrome-sessions",
+      "category": "browsers",
+      "application": "Google Chrome",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "chrome",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "edge-cache",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "edge-gpu",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "edge-code",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "edge-media",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "edge-history",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "edge-downloads",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "edge-cookies",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "edge-sites",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "edge-sessions",
+      "category": "browsers",
+      "application": "Microsoft Edge",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "edge",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera-cache",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera-gpu",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera-code",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera-media",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera-history",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera-downloads",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera-cookies",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera-sites",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera-sessions",
+      "category": "browsers",
+      "application": "Opera",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera_gx-cache",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera_gx-gpu",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera_gx-code",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera_gx-media",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "opera_gx-history",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera_gx-downloads",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera_gx-cookies",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera_gx-sites",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "opera_gx-sessions",
+      "category": "browsers",
+      "application": "Opera GX",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "opera_gx",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "yandex-cache",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "yandex-gpu",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "yandex-code",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "yandex-media",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "yandex-history",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "yandex-downloads",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "yandex-cookies",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "yandex-sites",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "yandex-sessions",
+      "category": "browsers",
+      "application": "Яндекс Браузер",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "yandex",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "brave-cache",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "brave-gpu",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "brave-code",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "brave-media",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "brave-history",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "brave-downloads",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "brave-cookies",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "brave-sites",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "brave-sessions",
+      "category": "browsers",
+      "application": "Brave",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "brave",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "vivaldi-cache",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "vivaldi-gpu",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "vivaldi-code",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Кэш кода",
+        "en": "Code cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Code Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "vivaldi-media",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Media Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "vivaldi-history",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "История просмотров",
+        "en": "Browsing history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "vivaldi-downloads",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "История загрузок",
+        "en": "Download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "History",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "vivaldi-cookies",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Network/Cookies",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "vivaldi-sites",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Local Storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "vivaldi-sessions",
+      "category": "browsers",
+      "application": "Vivaldi",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "vivaldi",
+      "relative": "Sessions",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Содержит историю, входы или состояние сайтов. Доступен только анализ.",
+        "en": "Contains browsing, sign-in or site state. Preview only."
+      }
+    },
+    {
+      "id": "firefox-cache",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox",
+      "relative": "cache2",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "firefox-startup",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Кэш запуска",
+        "en": "Startup cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox",
+      "relative": "startupCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "firefox-gpu",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Кэш шейдеров",
+        "en": "GPU shader cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox",
+      "relative": "shader-cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 2,
+      "risk": "safe",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "firefox-history",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "История просмотров и загрузок",
+        "en": "Browsing and download history"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox_profile",
+      "relative": "places.sqlite",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "База может содержать закладки или данные входа. Доступен только анализ.",
+        "en": "Databases may include bookmarks or sign-in state. Preview only."
+      }
+    },
+    {
+      "id": "firefox-cookies",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Cookies",
+        "en": "Cookies"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox_profile",
+      "relative": "cookies.sqlite",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "База может содержать закладки или данные входа. Доступен только анализ.",
+        "en": "Databases may include bookmarks or sign-in state. Preview only."
+      }
+    },
+    {
+      "id": "firefox-sites",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Данные сайтов",
+        "en": "Site data"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox_profile",
+      "relative": "storage",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "База может содержать закладки или данные входа. Доступен только анализ.",
+        "en": "Databases may include bookmarks or sign-in state. Preview only."
+      }
+    },
+    {
+      "id": "firefox-sessions",
+      "category": "browsers",
+      "application": "Mozilla Firefox",
+      "title": {
+        "ru": "Сеансы",
+        "en": "Sessions"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "firefox_profile",
+      "relative": "sessionstore-backups",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "База может содержать закладки или данные входа. Доступен только анализ.",
+        "en": "Databases may include bookmarks or sign-in state. Preview only."
+      }
+    },
+    {
+      "id": "telegram",
+      "category": "applications",
+      "application": "Telegram Desktop",
+      "title": {
+        "ru": "Временные данные",
+        "en": "Temporary data"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "Telegram Desktop/tdata/temp",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "whatsapp",
+      "category": "applications",
+      "application": "WhatsApp",
+      "title": {
+        "ru": "Локальный кэш",
+        "en": "Local cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Packages/5319275A.WhatsAppDesktop_cv1g1gvanyjgm/LocalCache",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "discord",
+      "category": "applications",
+      "application": "Discord",
+      "title": {
+        "ru": "Кэш интерфейса",
+        "en": "UI cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "discord/Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "discord-gpu",
+      "category": "applications",
+      "application": "Discord",
+      "title": {
+        "ru": "Кэш GPU",
+        "en": "GPU cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "discord/GPUCache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "teams",
+      "category": "applications",
+      "application": "Microsoft Teams",
+      "title": {
+        "ru": "Кэш классических Teams",
+        "en": "Classic Teams cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "Microsoft/Teams/Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "office",
+      "category": "applications",
+      "application": "Microsoft Office",
+      "title": {
+        "ru": "Кэш документов",
+        "en": "Document cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Microsoft/Office/16.0/OfficeFileCache",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "adobe",
+      "category": "applications",
+      "application": "Adobe",
+      "title": {
+        "ru": "Медиакэш",
+        "en": "Media cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "roaming",
+      "relative": "Adobe/Common/Media Cache Files",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "steam",
+      "category": "applications",
+      "application": "Steam",
+      "title": {
+        "ru": "Кэш страниц",
+        "en": "Page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Steam/htmlcache/Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "epic",
+      "category": "applications",
+      "application": "Epic Games",
+      "title": {
+        "ru": "Кэш страницы магазина",
+        "en": "Store page cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "EpicGamesLauncher/Saved/webcache/Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 3,
+      "risk": "safe",
+      "selected_by_default": true,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "cargo",
+      "category": "development",
+      "application": "Rust / Cargo",
+      "title": {
+        "ru": "Кэш инструментов",
+        "en": "Tool cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "profile",
+      "relative": ".cargo/registry/cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "pip",
+      "category": "development",
+      "application": "Python / pip",
+      "title": {
+        "ru": "Кэш инструментов",
+        "en": "Tool cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "pip/Cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "npm",
+      "category": "development",
+      "application": "npm",
+      "title": {
+        "ru": "Кэш инструментов",
+        "en": "Tool cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "npm-cache/_cacache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "nuget",
+      "category": "development",
+      "application": "NuGet",
+      "title": {
+        "ru": "Кэш инструментов",
+        "en": "Tool cache"
+      },
+      "description": {
+        "ru": "Предпросмотр отдельных файлов в известном каталоге.",
+        "en": "Preview individual files in a known directory."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "NuGet/v3-cache",
+      "operation": "files",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "advanced",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "vs",
+      "category": "development",
+      "application": "Visual Studio",
+      "title": {
+        "ru": "Кэш инструментов",
+        "en": "Tool cache"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "local",
+      "relative": "Microsoft/VisualStudio",
+      "operation": "preview",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 14,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "",
+        "en": ""
+      }
+    },
+    {
+      "id": "archives",
+      "category": "diagnostics",
+      "application": "WinDiag",
+      "title": {
+        "ru": "Диагностические материалы",
+        "en": "Diagnostic archives"
+      },
+      "description": {
+        "ru": "Анализ источника и его доступности.",
+        "en": "Inspect source and coverage."
+      },
+      "min_build": 10240,
+      "max_build": null,
+      "scope": "windows",
+      "relative": "",
+      "operation": "diagnostics",
+      "objects": "files",
+      "exclude": [],
+      "min_age_days": 0,
+      "risk": "protected",
+      "selected_by_default": false,
+      "warning": {
+        "ru": "Для расследования сбоев сохраняйте свежие дампы, WER и журналы.",
+        "en": "Keep recent dumps, WER and logs to investigate failures."
+      }
+    }
+  ]
+}

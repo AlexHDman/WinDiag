@@ -39,7 +39,7 @@ class CpuImportTest(unittest.TestCase):
         self.assertEqual(complete_run(self.rows, self.specs, {}), expected)
         self.assertEqual(complete_run(list(reversed(self.rows)), self.specs, {}), expected)
         self.assertEqual(aggregate([expected, expected])[self.model], {
-            "mean": 300, "accepted": 1, "excluded": 0, "duplicates": 1,
+            "mean": 300, "min": 300, "max": 300, "accepted": 1, "excluded": 0, "duplicates": 1,
             "version": BLENDER_VERSION,
         })
 
@@ -68,6 +68,9 @@ class CpuImportTest(unittest.TestCase):
         assert estimate([80, 90, 100, 100, 110, 140, 160]) == (103.3333, 6, 1)
         assert estimate([100, 100, 100, 100, 140]) == (108, 5, 0)
         assert estimate([80, 100, 124, 300]) == (151, 4, 0)
+        runs = [(self.model, (x, 60), (1, 60), (1, 60)) for x in [80, 90, 100, 110, 140, 300]]
+        score = aggregate(runs)[self.model]
+        self.assertEqual((score["min"], score["max"], score["accepted"], score["excluded"]), (82, 142, 5, 1))
 
     def test_preserve_exact_sku_suffixes(self):
         self.assertEqual(model_key("Intel(R) Core(TM) i7-11700K @ 3.60GHz"), self.model)

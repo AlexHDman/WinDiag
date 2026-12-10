@@ -11,7 +11,12 @@ pub fn progress(raw: &str) -> String {
         "Remaining PnP nodes" => "Проверка остальных устройств",
         "System drivers / signatures" => "Проверка системных драйверов и подписей",
         "Driver packages" => "Получение пакетов драйверов",
-        "Event evidence" => "Чтение событий драйверов",
+        "Service inventory" => "Анализ служб",
+        "Security and cryptography" => "Анализ средств защиты и криптопровайдеров",
+        "Network and system filters" => "Анализ сетевых и системных фильтров",
+        "Event evidence" => "Анализ событий",
+        "Evidence correlation" => "Сопоставление доказательств",
+        "Preparing findings" => "Формирование заключения",
         "Completed" => "Проверка драйверов завершена",
         _ => "Проверка драйверов",
     };

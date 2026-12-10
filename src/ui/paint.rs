@@ -617,6 +617,7 @@ pub enum ButtonKind {
 #[derive(Clone, Copy)]
 pub enum ButtonIcon {
     None,
+    BarChart,
     Play,
     Trash,
 }
@@ -795,6 +796,7 @@ pub fn button(
         ButtonIcon::None => (0.0, 0.0),
         ButtonIcon::Trash => (17.0, 15.0),
         ButtonIcon::Play => (style.size, style.size * 0.05 + 10.0),
+        ButtonIcon::BarChart => (22.0, 7.0),
     };
     let icon_w = icon_box + icon_gap;
     let tw = text_width(painter, label, style);
@@ -805,6 +807,26 @@ pub fn button(
     let isz = style.size * 1.0;
     match icon {
         ButtonIcon::None => {}
+        ButtonIcon::BarChart => {
+            for (x, height, color) in [
+                (-9., 15., c::TEXT_TITLE),
+                (-5., 8., c::TEXT_TITLE),
+                (2., 8., c::TEXT_PRIMARY),
+                (6., 15., c::TEXT_PRIMARY),
+            ] {
+                let base = icon_center + vec2(x, 7.);
+                painter.rect_filled(
+                    Rect::from_min_size(base - vec2(0., height), vec2(3., height)),
+                    1,
+                    color,
+                );
+            }
+            painter.hline(
+                (icon_center.x - 11.)..=(icon_center.x + 11.),
+                cy + 8.,
+                Stroke::new(1., c::TEXT_SECONDARY),
+            );
+        }
         ButtonIcon::Play => icon_play(
             painter,
             Rect::from_center_size(icon_center, vec2(isz * 0.78, isz * 0.9)),

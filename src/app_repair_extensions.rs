@@ -5,100 +5,46 @@ fn repair_extra_text(ru: bool, a: &'static str, b: &'static str) -> &'static str
     if ru { a } else { b }
 }
 
+include!("app_space_analysis.rs");
+
 #[derive(Default)]
-struct SpaceAnalysisUi {
+struct MicrosoftToolUi {
+    path: PathBuf,
     open: bool,
-    volumes: Vec<c4::Volume>,
-    volume: usize,
-    active_volume: String,
-    scan: Option<c4::Scan>,
-    rx: Option<Receiver<c4::Scan>>,
-    cancelled: Arc<AtomicBool>,
-    progress: Arc<Mutex<c4::Progress>>,
-    view: c4::View,
-    filter: c4::Filter,
-    search: String,
-    expanded: HashSet<usize>,
-    rows: Vec<(usize, usize)>,
-    selected: Option<usize>,
-    toast: Option<(c4::Status, Instant)>,
-    message: String,
+    state: Option<(crate::microsoft_tool::Status, String)>,
+    rx: Option<Receiver<(crate::microsoft_tool::Status, String)>>,
+    remember: bool,
+    log_launch: bool,
 }
 
-impl SpaceAnalysisUi {
-    fn show(&mut self) {
-        self.open = true;
-        if self.rx.is_none() {
-            let previous = self.volumes.get(self.volume).map(|v| v.root.clone());
-            self.volumes = c4::volumes();
-            let system = system_drive();
-            self.volume = self
-                .volumes
-                .iter()
-                .position(|v| Some(&v.root) == previous.as_ref())
-                .or_else(|| {
-                    self.volumes
-                        .iter()
-                        .position(|v| v.root.to_string_lossy().starts_with(&system))
-                })
-                .unwrap_or(0);
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-
-    fn refresh_rows(&mut self) {
-        self.rows = self.scan.as_ref().map_or_else(Vec::new, |scan| {
-            scan.rows(self.view, self.filter, &self.search, &self.expanded)
-        });
-    }
-
-    fn start(&mut self) -> std::io::Result<()> {
+impl MicrosoftToolUi {
+    fn check(&mut self, path: PathBuf, launch: bool, remember: bool, ctx: &egui::Context) {
         if self.rx.is_some() {
-            return Ok(());
+            return;
         }
-        let Some(volume) = self.volumes.get(self.volume) else {
-            return Ok(());
-        };
-        let root = volume.root.clone();
-        self.active_volume = root.to_string_lossy().into_owned();
-        self.scan = None;
-        self.rows.clear();
-        self.selected = None;
-        self.expanded.clear();
-        self.message.clear();
-        self.toast = None;
-        self.progress = Arc::new(Mutex::new(c4::Progress {
-            folder: root.clone(),
-            files: 0,
-        }));
-        self.cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::clone(&self.progress);
-        let cancel = Arc::clone(&self.cancelled);
+        self.path = path.clone();
+        self.open = !launch;
+        self.remember = remember;
+        self.log_launch = launch;
+        self.state = None;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("windiag-space".into())
-            .spawn(move || {
-                let result = c4::scan(root, &c4::Rules::windows(), &cancel, &progress);
-                let _ = tx.send(result);
-            })?;
         self.rx = Some(rx);
-        Ok(())
-    }
-
-    fn progress(&self) -> c4::Progress {
-        self.progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let ctx = ctx.clone();
+        if cfg!(test) {
+            let _ = tx.send((crate::microsoft_tool::Status::Missing, String::new()));
+        } else {
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::microsoft_tool::check(&path, launch));
+                ctx.request_repaint();
+            });
+        }
     }
 }
 
 #[derive(Default)]
 struct PortableToolsUi {
     config: c8::Settings,
+    microsoft: MicrosoftToolUi,
     selected_root: Option<PathBuf>,
     initialized: bool,
     message: String,
@@ -172,96 +118,211 @@ impl PortableToolsUi {
 }
 
 enum C8Action {
+    Privacy,
     Folder(PathBuf),
     SelectFolder,
     Edit(c8::Tool, PathBuf),
     Launch(c8::Tool, PathBuf),
 }
 
-fn c8_texture(ctx: &egui::Context, tool: c8::Tool) -> egui::TextureId {
+fn c8_texture(ctx: &egui::Context, tool: c8::Tool) -> Option<egui::TextureId> {
     let key = egui::Id::new(("c8-icon", tool.id));
     if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
-        return handle.id();
+        return Some(handle.id());
     }
     let handle = ctx.load_texture(
         format!("c8-{}", tool.id),
-        tool.image(),
+        tool.image()?,
         egui::TextureOptions::LINEAR,
     );
     let id = handle.id();
     ctx.data_mut(|d| d.insert_temp(key, handle));
-    id
+    Some(id)
 }
 
-fn c8_pencil(painter: &egui::Painter, center: egui::Pos2, line: egui::Color32) {
-    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
-    let along = egui::vec2(diagonal, -diagonal);
-    let across = egui::vec2(diagonal, diagonal);
-    let point = |x, y| center + along * x + across * y;
-    let stroke = egui::Stroke::new(1., line);
-    let body = [(-5., -2.5), (4., -2.5), (4., 2.5), (-5., 2.5)];
-    let eraser = [
-        (4., -2.5),
-        (7.8, -2.5),
-        (8.7, -1.5),
-        (8.7, 1.5),
-        (7.8, 2.5),
-        (4., 2.5),
-    ];
-    let tip = [(-8.8, 0.), (-5., -2.5), (-5., 2.5)];
-    for (shape, fill) in [
-        (&body[..], c::BG_FIELD),
-        (&eraser[..], c::BUTTON_SECONDARY_HOVER),
-        (&tip[..], line),
-    ] {
-        painter.add(egui::Shape::convex_polygon(
-            shape.iter().map(|&(x, y)| point(x, y)).collect(),
-            fill,
-            stroke,
-        ));
+struct PortableTile {
+    node: &'static str,
+    tool_id: &'static str,
+    label: &'static str,
+    purpose: (&'static str, &'static str),
+}
+
+impl PortableTile {
+    fn tool(&self) -> c8::Tool {
+        *c8::TOOLS
+            .iter()
+            .find(|tool| tool.id == self.tool_id)
+            .expect("C8 tool")
     }
 }
 
-fn draw_c8_tool(ui: &mut egui::Ui, tool: c8::Tool, target: PathBuf, ru: bool) -> Option<C8Action> {
-    use ui::paint;
-    use ui::tokens::typography as t;
-    let l = |a, b| repair_extra_text(ru, a, b);
+const PORTABLE_TILES: [PortableTile; 18] = [
+    PortableTile {
+        node: "c8.aida64",
+        tool_id: "aida64",
+        label: "AIDA64",
+        purpose: (
+            "Паспорт оборудования и датчики",
+            "Hardware inventory and sensors",
+        ),
+    },
+    PortableTile {
+        node: "c8.crystaldiskinfo",
+        tool_id: "crystaldiskinfo",
+        label: "CrystalDisk",
+        purpose: ("Состояние SMART и NVMe", "SMART and NVMe health"),
+    },
+    PortableTile {
+        node: "c8.victoria",
+        tool_id: "victoria",
+        label: "Victoria",
+        purpose: ("Диагностика накопителей", "Drive diagnostics"),
+    },
+    PortableTile {
+        node: "c8.lhm",
+        tool_id: "lhm",
+        label: "LibreMonitor",
+        purpose: ("Датчики оборудования", "Hardware sensors"),
+    },
+    PortableTile {
+        node: "c8.macrorit",
+        tool_id: "diskscanner",
+        label: "Disk Scanner",
+        purpose: ("Проверка поверхности диска", "Disk surface scanner"),
+    },
+    PortableTile {
+        node: "c8.auslogics_defrag",
+        tool_id: "defrag",
+        label: "Disk Defrag",
+        purpose: ("Дефрагментация накопителей", "Disk defragmentation"),
+    },
+    PortableTile {
+        node: "c8.auslogics_ssd",
+        tool_id: "ssdoptimizer",
+        label: "SSD Optimizer",
+        purpose: ("Обслуживание SSD", "SSD maintenance"),
+    },
+    PortableTile {
+        node: "c8.optimizer",
+        tool_id: "optimizer",
+        label: "Optimizer",
+        purpose: ("Настройка Windows", "Windows configuration"),
+    },
+    PortableTile {
+        node: "c8.bleachbit",
+        tool_id: "bleachbit",
+        label: "BleachBit",
+        purpose: ("Очистка временных файлов", "Temporary file cleanup"),
+    },
+    PortableTile {
+        node: "c8.cleanmgrplus",
+        tool_id: "cleanmgrplus",
+        label: "CleanMgr+",
+        purpose: ("Очистка Windows", "Windows disk cleanup"),
+    },
+    PortableTile {
+        node: "c8.reg_organizer",
+        tool_id: "regorganizer",
+        label: "Reg Organizer",
+        purpose: ("Обслуживание системы", "System maintenance"),
+    },
+    PortableTile {
+        node: "c8.dismpp",
+        tool_id: "dismpp",
+        label: "Dism++",
+        purpose: ("Обслуживание образов Windows", "Windows image maintenance"),
+    },
+    PortableTile {
+        node: "c8.multron",
+        tool_id: "multron",
+        label: "Multron",
+        purpose: (
+            "Предпросмотр объектов очистки Windows",
+            "Preview Windows cleanup items",
+        ),
+    },
+    PortableTile {
+        node: "c8.win11debloat",
+        tool_id: "win11debloat",
+        label: "Win11Debloat",
+        purpose: (
+            "Настройка компонентов Windows",
+            "Windows components configuration",
+        ),
+    },
+    PortableTile {
+        node: "c8.windows_repair_toolbox",
+        tool_id: "wrt",
+        label: "Repair Toolbox",
+        purpose: (
+            "Набор инструментов восстановления",
+            "Windows repair toolkit",
+        ),
+    },
+    PortableTile {
+        node: "c8.minersearch",
+        tool_id: "minersearch",
+        label: "MinerSearch",
+        purpose: (
+            "Поиск нежелательных программ и майнеров",
+            "Unwanted software and miner detection",
+        ),
+    },
+    PortableTile {
+        node: "c8.expcdelete",
+        tool_id: "expcdelete",
+        label: "EXPC Delete",
+        purpose: ("Удаление программ", "Program uninstaller"),
+    },
+    PortableTile {
+        node: "c8.microsoft_fix",
+        tool_id: "microsoft_fix",
+        label: "Microsoft Troubleshooter",
+        purpose: (
+            "Устранение неполадок установки и удаления",
+            "Program install and uninstall troubleshooter",
+        ),
+    },
+];
+
+fn draw_c8_tile(
+    ui: &mut egui::Ui,
+    tile: &PortableTile,
+    panel: egui::Rect,
+    target: PathBuf,
+    ru: bool,
+) -> Option<C8Action> {
+    use ui::satin::{self, Icon, Surface};
+    let tr = |a, b| repair_extra_text(ru, a, b);
+    let tool = tile.tool();
     let error = if !tool.accepts_path(&target) {
-        Some(l(
+        Some(tr(
             "Этот тип файла не поддерживается",
             "This file type is unsupported",
         ))
     } else {
         match std::fs::metadata(&target) {
             Ok(meta) if meta.is_file() => None,
-            Ok(_) => Some(l(
+            Ok(_) => Some(tr(
                 "Указанный путь не является файлом",
                 "This path is not a file",
             )),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                Some(l("Нет доступа к файлу", "File access denied"))
+                Some(tr("Нет доступа к файлу", "File access denied"))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Some(l("Файл не найден", "File not found"))
+                Some(tr("Файл не найден", "File not found"))
             }
-            Err(_) => Some(l("Путь недоступен", "Path unavailable")),
+            Err(_) => Some(tr("Путь недоступен", "Path unavailable")),
         }
     };
-    let specify = if tool.relative.ends_with(".bat") {
-        l("Указать файл", "Locate file")
-    } else {
-        l("Указать EXE", "Locate EXE")
-    };
-    let (panel, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.), egui::Sense::hover());
-    let edit_rect = egui::Rect::from_center_size(
-        egui::pos2(panel.right() - 28., panel.center().y),
-        egui::vec2(36., 36.),
+    let edit = tr("Изменить путь", "Edit path");
+    let edit_rect = egui::Rect::from_min_size(
+        panel.right_top() + egui::vec2(-35., 3.),
+        egui::Vec2::splat(32.),
     );
-    let main_rect =
-        egui::Rect::from_min_max(panel.min, egui::pos2(edit_rect.left() - 3., panel.bottom()));
     let main = ui.interact(
-        main_rect,
+        egui::Rect::from_min_max(panel.min, egui::pos2(edit_rect.left(), panel.bottom())),
         egui::Id::new(("c8-launch", tool.id)),
         egui::Sense::click(),
     );
@@ -270,203 +331,476 @@ fn draw_c8_tool(ui: &mut egui::Ui, tool: c8::Tool, target: PathBuf, ru: bool) ->
         egui::Id::new(("c8-edit-path", tool.id)),
         egui::Sense::click(),
     );
-    let change = l("Изменить путь", "Edit path");
+    let edit_label = format!("{edit} · {}", tool.name);
+    let action = if error.is_some() {
+        tr("Указать файл", "Locate file")
+    } else {
+        tr("Запустить", "Launch")
+    };
     main.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             true,
-            format!(
-                "{} · {}",
-                if error.is_some() {
-                    specify
-                } else {
-                    l("Запустить", "Launch")
-                },
-                tool.name
-            ),
+            format!("{action} · {}", tool.name),
         )
     });
-    pencil.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            format!("{change} · {}", tool.name),
-        )
-    });
+    pencil.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &edit_label));
 
-    let p = ui.painter();
-    let (fill, border, _) = paint::button_colors(
-        paint::ButtonKind::Secondary,
-        true,
-        main.hovered(),
-        paint::action_pressed(ui, &main),
+    let id = tile.node.strip_prefix("c8.").unwrap();
+    rl::record(ui, tile.node, panel, None, Some(tile.label), None, None);
+    rl::record(
+        ui,
+        &format!("{}.launch", tile.node),
+        main.rect,
+        Some(&format!("portable.launch.{id}")),
+        Some(tile.label),
+        Some(true),
+        None,
     );
-    p.rect(
-        panel,
-        egui::CornerRadius::same(9),
-        fill,
-        egui::Stroke::new(1., border),
-        egui::StrokeKind::Inside,
+    rl::record(
+        ui,
+        &format!("{}.edit", tile.node),
+        pencil.rect,
+        Some(&format!("portable.edit.{id}")),
+        Some(edit),
+        Some(true),
+        None,
     );
-    if pencil.hovered() || paint::action_pressed(ui, &pencil) {
-        let (fill, _, _) = paint::button_colors(
-            paint::ButtonKind::Secondary,
-            true,
-            true,
-            paint::action_pressed(ui, &pencil),
-        );
-        p.rect_filled(edit_rect, egui::CornerRadius::same(6), fill);
-    }
-    paint::action_focus(p, main_rect.shrink(2.), &main, 8);
-    paint::action_focus(p, edit_rect, &pencil, 6);
 
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(panel.left() + 26., panel.center().y),
-        egui::vec2(30., 30.),
-    );
-    p.image(
-        c8_texture(ui.ctx(), tool),
-        icon_rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        egui::Color32::WHITE,
-    );
-    let x = icon_rect.right() + 10.;
-    let max_width = main_rect.right() - x - 6.;
-    let mut name_style = t::BUTTON_TEXT;
-    if paint::text_width(p, tool.name, name_style) > max_width {
-        name_style = t::BUTTON_TEXT_SMALL;
-    }
-    paint::text_clipped(
-        p,
-        x,
-        panel.center().y + name_style.size * 0.36 - if error.is_some() { 8. } else { 0. },
-        max_width,
-        tool.name,
-        name_style,
-        c::TEXT_PRIMARY,
-    );
-    if error.is_some() {
-        paint::text_clipped(
-            p,
-            x,
-            panel.center().y + 17.,
-            max_width,
-            specify,
-            t::SSD_NOTE,
-            c::GOLD_ACCENT,
-        );
-    }
-    c8_pencil(
-        p,
-        edit_rect.center(),
-        if pencil.hovered() || pencil.has_focus() {
-            c::TEXT_TITLE
-        } else {
-            c::TEXT_SECONDARY
-        },
-    );
-    let info = match error {
-        Some(reason) => format!("{reason} · {}", target.display()),
-        None => target.to_string_lossy().into_owned(),
+    let hovered = main.contains_pointer() || pencil.contains_pointer() || pencil.has_focus();
+    let pressed = ui::paint::action_pressed(ui, &main) || ui::paint::action_pressed(ui, &pencil);
+    let mix = if error.is_some() {
+        0.66
+    } else if pressed {
+        0.76
+    } else if hovered {
+        1.20
+    } else {
+        1.
     };
+    let palette = Surface {
+        top: satin::CARD.top.gamma_multiply(mix),
+        bottom: satin::CARD.bottom.gamma_multiply(mix),
+        border: if hovered {
+            satin::CYAN
+        } else {
+            satin::CARD.border
+        },
+    };
+    let p = ui.painter();
+    satin::surface(p, panel, 9, palette);
+    p.hline(
+        panel.x_range().shrink(8.),
+        panel.top() + 2.,
+        egui::Stroke::new(1., egui::Color32::from_white_alpha(20)),
+    );
+
+    let horizontal = panel.height() <= 75.;
+    let icon_center = if horizontal {
+        panel.left_center() + egui::vec2(33., 0.)
+    } else {
+        egui::pos2(panel.center().x, panel.top() + panel.height() * 0.40)
+    };
+    let icon = egui::Rect::from_center_size(icon_center, egui::Vec2::splat(48.));
+    let ink = if error.is_some() {
+        egui::Color32::from_gray(158)
+    } else {
+        egui::Color32::WHITE
+    };
+    if let Some(icon_id) = c8_texture(ui.ctx(), tool) {
+        p.image(
+            icon_id,
+            icon,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            ink,
+        );
+    } else {
+        // Microsoft distributes this as a cabinet, which has no embedded application icon.
+        Icon::Gear.draw(
+            p,
+            icon.shrink(3.),
+            if error.is_some() {
+                satin::MUTED
+            } else {
+                satin::INFO
+            },
+        );
+        p.circle_filled(icon.right_bottom() - egui::Vec2::splat(9.), 8., satin::ROOT);
+        Icon::Check.draw(
+            p,
+            egui::Rect::from_center_size(
+                icon.right_bottom() - egui::Vec2::splat(9.),
+                egui::Vec2::splat(16.),
+            ),
+            satin::GOLD,
+        );
+    }
+    let caption = if horizontal {
+        egui::Rect::from_min_max(
+            panel.min + egui::vec2(64., 3.),
+            panel.max - egui::vec2(31., 3.),
+        )
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(panel.left() + 5., panel.bottom() - 31.),
+            panel.right_bottom() - egui::vec2(5., 3.),
+        )
+    };
+    // At narrow widths the two wide actions may stack; keep the complete product
+    // name available to accessibility and in the tooltip in every layout.
+    let label = if horizontal && tool.id == "microsoft_fix" && caption.width() < 165. {
+        "Microsoft Fix"
+    } else {
+        tile.label
+    };
+    if tool.is_diagnostic_package() && !horizontal {
+        for (i, line) in ["Microsoft", "Troubleshooter"].into_iter().enumerate() {
+            let top = panel.bottom() - 33. + i as f32 * 15.;
+            let line_rect = egui::Rect::from_min_size(
+                egui::pos2(panel.left() + 3., top),
+                egui::vec2(panel.width() - 6., 16.),
+            );
+            satin::label(
+                p,
+                line,
+                line_rect,
+                13.,
+                Weight::Semibold,
+                if error.is_some() {
+                    satin::MUTED
+                } else {
+                    satin::TEXT
+                },
+                egui::Align::Center,
+            );
+        }
+    } else {
+        satin::label(
+            p,
+            label,
+            caption,
+            15.,
+            Weight::Semibold,
+            if error.is_some() {
+                satin::MUTED
+            } else {
+                satin::TEXT
+            },
+            if horizontal {
+                egui::Align::Min
+            } else {
+                egui::Align::Center
+            },
+        );
+    }
+    {
+        if pencil.hovered() || pencil.has_focus() {
+            p.rect_filled(pencil.rect.shrink(1.), 6, satin::CARD.top);
+        }
+        Icon::Pencil.draw(
+            p,
+            egui::Rect::from_center_size(pencil.rect.center(), egui::Vec2::splat(17.)),
+            satin::INFO,
+        );
+    }
+    ui::paint::action_focus(p, panel, &main, 9);
+    ui::paint::action_focus(p, pencil.rect, &pencil, 6);
+
+    let reason = error.unwrap_or("");
+    let mut info = format!(
+        "{}\n{}\n{}",
+        tool.name,
+        if ru { tile.purpose.0 } else { tile.purpose.1 },
+        target.display()
+    );
+    if !reason.is_empty() {
+        info.push_str(&format!("\n{reason} · {action}"));
+    }
+    let mut edit_requested = pencil.on_hover_text(edit).clicked();
+    main.context_menu(|ui| {
+        if ui.button(edit).clicked() {
+            edit_requested = true;
+            ui.close();
+        }
+    });
     let launch = main
         .on_hover_text(info)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked();
-    if pencil
-        .on_hover_text(change)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-        || (launch && error.is_some())
-    {
+    if edit_requested || (launch && error.is_some() && !tool.is_diagnostic_package()) {
         Some(C8Action::Edit(tool, target))
-    } else if launch {
-        Some(C8Action::Launch(tool, target))
     } else {
-        None
+        launch.then_some(C8Action::Launch(tool, target))
     }
 }
 
-fn draw_c8(ui: &mut egui::Ui, model: &mut PortableToolsUi, ru: bool) -> Option<C8Action> {
-    let l = |a, b| repair_extra_text(ru, a, b);
+fn draw_c8(
+    ui: &mut egui::Ui,
+    model: &mut PortableToolsUi,
+    mut panel: rg::Rect,
+    origin: egui::Pos2,
+    ru: bool,
+) -> (i32, Option<C8Action>) {
+    use ui::satin::{self, Icon};
+    const INSET: i32 = 13;
+    const GAP: i32 = 8;
+    const BUTTON_H: i32 = 31;
+    let tr = |a, b| repair_extra_text(ru, a, b);
     model.bind(ru);
     let root = model.root();
     let available = root.is_dir();
+    let title = tr("C8  Портативные программы", "C8  Portable tools");
+    let buttons = [
+        (
+            "c8.choose_root",
+            "portable.choose_root",
+            tr("Выбрать папку", "Choose folder"),
+        ),
+        (
+            "c8.open_root",
+            "portable.open_root",
+            tr("Открыть папку", "Open folder"),
+        ),
+    ];
+    let widths = buttons.map(|(_, _, label)| rl::width(ui, label, 13.) + 38);
+    let all_buttons = widths[0] + GAP + widths[1];
+    let inner = (panel.width() - 2 * INSET).max(1);
+    let inline = rl::width(ui, title, 18.) + all_buttons + GAP <= inner;
+    let split_buttons = all_buttons > inner;
+    let header = panel.top
+        + if inline {
+            48
+        } else if split_buttons {
+            118
+        } else {
+            80
+        };
+    let message = if available || !model.message.is_empty() {
+        &model.message
+    } else {
+        tr("Папка программ недоступна", "Tool folder unavailable")
+    };
+    let y = header + GAP + if message.is_empty() { 0 } else { 21 };
+
+    let four = inner >= 4 * 92 + 3 * GAP;
+    let columns = if four {
+        4
+    } else if inner >= 202 {
+        2
+    } else {
+        1
+    };
+    let rows = [
+        [0, 1, 4, 5],
+        [2, 3, 6, 7],
+        [8, 9, 13, 14],
+        [10, 11, 15, 15],
+        [12, 18, 16, 17],
+    ];
+    const HEADINGS: i32 = 24;
+    let row_count = if four {
+        5
+    } else {
+        (19 + columns - 1) / columns
+    };
+    let headings = if four { 2 * HEADINGS } else { 0 };
+    let tile_w = (inner - (columns - 1) * GAP) / columns;
+    let tile_h =
+        ((panel.bottom - y - headings - INSET - (row_count - 1) * GAP) / row_count).clamp(80, 107);
+    panel.bottom = y + headings + row_count * tile_h + (row_count - 1) * GAP + INSET;
+    let outer = rl::rect(panel, origin);
+    rl::record_panel(ui, "c8", outer, rl::PANEL);
+    rl::heading(ui, outer, title, 32.);
+    ui.painter().hline(
+        outer.x_range().shrink(INSET as f32),
+        origin.y + header as f32,
+        egui::Stroke::new(1., rl::PANEL_LINE),
+    );
+    if !message.is_empty() {
+        ui::paint::text_clipped(
+            ui.painter(),
+            outer.left() + INSET as f32,
+            origin.y + header as f32 + 19.,
+            inner as f32,
+            message,
+            rl::style(14., Weight::Regular),
+            rl::MUTED,
+        );
+    }
+
     let mut action = None;
-    repair_panel(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui::paint::repair_section_title(ui, "C8", l("Портативные программы", "Portable tools"));
-            if available {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(l("Открыть папку", "Open folder"))
-                        .on_hover_text(root.to_string_lossy())
-                        .clicked()
-                    {
-                        action = Some(C8Action::Folder(root.clone()));
-                    }
-                    if ui.button(l("Выбрать папку…", "Choose folder…")).clicked() {
-                        action = Some(C8Action::SelectFolder);
-                    }
-                });
-            }
-        });
-        if !available {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(l("Папка программ недоступна", "Tool folder unavailable"))
-                        .color(c::GOLD_ACCENT),
-                )
-                .on_hover_text(root.to_string_lossy());
-                if ui.button(l("Выбрать папку…", "Choose folder…")).clicked() {
-                    action = Some(C8Action::SelectFolder);
-                }
+    let mut bx = if inline {
+        panel.right - INSET - all_buttons
+    } else {
+        panel.left + INSET
+    };
+    let mut by = panel.top + if inline { 8 } else { 43 };
+    for (i, (node, intent, label)) in buttons.into_iter().enumerate() {
+        let width = widths[i].min(inner);
+        let bounds = rl::rect(rg::Rect::new(bx, by, bx + width, by + BUTTON_H), origin);
+        let enabled = i == 0 || available;
+        let response = rl::Binding::new(node, intent).response(ui, bounds, label, enabled, None);
+        rl::face(ui, &response, rl::CARD, rl::CARD_LINE, 1., enabled);
+        Icon::Folder.draw(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                bounds.left_center() + egui::vec2(16., 0.),
+                egui::Vec2::splat(17.),
+            ),
+            satin::GOLD,
+        );
+        satin::label(
+            ui.painter(),
+            label,
+            egui::Rect::from_min_max(
+                bounds.min + egui::vec2(28., 0.),
+                bounds.max - egui::vec2(4., 0.),
+            ),
+            13.,
+            Weight::Semibold,
+            if enabled { satin::TEXT } else { satin::MUTED },
+            egui::Align::Min,
+        );
+        if response.on_hover_text(root.display().to_string()).clicked() && enabled {
+            action = Some(if i == 0 {
+                C8Action::SelectFolder
+            } else {
+                C8Action::Folder(root.clone())
             });
         }
-        let columns = if ui.available_width() >= 900. {
-            3
-        } else if ui.available_width() >= 590. {
-            2
+        if split_buttons {
+            by += BUTTON_H + GAP;
         } else {
-            1
-        };
-        for (title, tools) in [
-            (
-                l("Диагностика оборудования", "Hardware diagnostics"),
-                &c8::TOOLS[0..3],
+            bx += width + GAP;
+        }
+    }
+    let x = panel.left + INSET;
+    let mut draw_slot = |index: usize, r: i32, c: i32, span: i32| {
+        let top = y
+            + r * (tile_h + GAP)
+            + if four {
+                if r < 2 { HEADINGS } else { 2 * HEADINGS }
+            } else {
+                0
+            };
+        let left = x + c * (tile_w + GAP);
+        let card = rl::rect(
+            rg::Rect::new(
+                left,
+                top,
+                left + span * tile_w + (span - 1) * GAP,
+                top + tile_h,
             ),
-            (
-                l("Обслуживание накопителей", "Drive maintenance"),
-                &c8::TOOLS[3..7],
-            ),
-            (l("Очистка системы", "System cleanup"), &c8::TOOLS[7..10]),
-            (
-                l("Инструменты Windows", "Windows tools"),
-                &c8::TOOLS[10..13],
-            ),
-        ] {
-            ui.add_space(4.);
-            ui.label(
-                egui::RichText::new(title)
-                    .font(fonts::font(ui::tokens::typography::CARD_TITLE))
-                    .color(c::TEXT_TITLE),
+            origin,
+        );
+        if !ui.is_rect_visible(card) {
+            return;
+        }
+        if index == 18 {
+            rl::record(
+                ui,
+                "c8.privacy",
+                card,
+                Some("portable.privacy"),
+                Some("Privacy"),
+                Some(true),
+                None,
             );
-            for row in tools.chunks(columns) {
-                ui.columns(columns, |cols| {
-                    for (col, &tool) in cols.iter_mut().zip(row) {
-                        let path = model.config.path(&root, tool);
-                        if let Some(clicked) = draw_c8_tool(col, tool, path, ru) {
-                            action = Some(clicked);
-                        }
-                    }
-                });
+            let id = ui.id().with("c8.privacy");
+            let r = ui.interact(card, id, egui::Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Privacy"));
+            let p = ui.painter();
+            satin::surface(
+                p,
+                card,
+                9,
+                if r.hovered() || r.has_focus() {
+                    satin::VIOLET
+                } else {
+                    satin::CARD
+                },
+            );
+            Icon::Shield.draw(
+                p,
+                egui::Rect::from_center_size(
+                    egui::pos2(card.center().x, card.top() + card.height() * 0.40),
+                    egui::Vec2::splat(39.),
+                ),
+                satin::VIOLET.border,
+            );
+            satin::label(
+                p,
+                "Privacy",
+                egui::Rect::from_min_max(
+                    egui::pos2(card.left() + 4., card.bottom() - 28.),
+                    card.max - egui::vec2(4., 2.),
+                ),
+                14.,
+                Weight::Semibold,
+                satin::TEXT,
+                egui::Align::Center,
+            );
+            ui::paint::action_focus(p, card, &r, 9);
+            if r.on_hover_text(tr("Конфиденциальность Windows", "Windows privacy"))
+                .clicked()
+            {
+                action = Some(C8Action::Privacy);
+            }
+        } else {
+            let tile = &PORTABLE_TILES[index];
+            if let Some(clicked) =
+                draw_c8_tile(ui, tile, card, model.config.path(&root, tile.tool()), ru)
+            {
+                action = Some(clicked);
             }
         }
-        if !model.message.is_empty() {
-            ui.label(&model.message);
+    };
+    if four {
+        for (r, row) in rows.iter().enumerate() {
+            for (c, &slot) in row.iter().enumerate() {
+                if r != 3 || c != 3 {
+                    draw_slot(slot, r as i32, c as i32, if slot == 15 { 2 } else { 1 });
+                }
+            }
         }
-    });
-    action
+        for (name, top, col) in [
+            (tr("ИНФО", "INFO"), y, 0),
+            (tr("ДИСКИ", "DRIVES"), y, 2),
+            (
+                tr("ОЧИСТКА", "CLEANUP"),
+                y + HEADINGS + 2 * (tile_h + GAP),
+                0,
+            ),
+            (
+                tr("ИНСТРУМЕНТЫ", "TOOLS"),
+                y + HEADINGS + 2 * (tile_h + GAP),
+                2,
+            ),
+        ] {
+            rl::text(
+                ui,
+                origin.x + (x + col * (tile_w + GAP)) as f32,
+                origin.y + top as f32 + 17.,
+                name,
+                15.,
+                Weight::Bold,
+                rl::YELLOW,
+            );
+        }
+    } else {
+        for (position, index) in rows
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(p, _)| *p != 15)
+            .map(|(_, i)| i)
+            .enumerate()
+        {
+            let p = position as i32;
+            draw_slot(index, p / columns, p % columns, 1);
+        }
+    }
+    (panel.bottom, action)
 }
 
 impl WinStateDiagApp {
@@ -519,9 +853,131 @@ impl WinStateDiagApp {
         self.act_c8(C8Action::Edit(c8::AIDA64, path), ru);
     }
 
+    fn microsoft_tool_window(&mut self, ctx: &egui::Context, ru: bool) {
+        use crate::microsoft_tool::{self, Status};
+        let l = |a, b| repair_extra_text(ru, a, b);
+        let model = &mut self.repair_center.tools;
+        let tool = c8::MICROSOFT_TOOL;
+        let state = &mut model.microsoft;
+        let complete = state.rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some((Status::Unknown, String::new()))
+            }
+            _ => None,
+        });
+        let mut log = None;
+        if let Some((status, detail)) = complete {
+            state.rx = None;
+            state.open |= status != Status::Dispatched;
+            model.message = format!("{} · {}", tool.name, status.label(ru));
+            if state.log_launch || state.remember {
+                log = Some((status.code(), format!("{} · {detail}", status.label(ru))));
+            }
+            let selected = state
+                .remember
+                .then(|| state.path.clone())
+                .filter(|_| status.trusted());
+            state.state = Some((status, detail));
+            state.remember = false;
+            state.log_launch = false;
+            if let Some(p) = selected
+                && let Err(error) = model.remember_tool(tool, &p, ru)
+            {
+                model.message = error.to_string();
+            }
+        }
+        if let Some((code, text)) = log {
+            self.add_repair_extra("PortableTool", tool.name, code, &text, None, None);
+        }
+        let model = &mut self.repair_center.tools;
+        if !model.microsoft.open {
+            return;
+        }
+        let root = model.root();
+        let state = &mut model.microsoft;
+        let mut next = None;
+        let modal = egui::Modal::new(egui::Id::new("microsoft_troubleshooter"))
+            .frame(crate::ui::dialog::frame(ctx.theme() == egui::Theme::Light).inner_margin(15))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(250., 490.));
+                ui.heading(l("Мастер Microsoft", "Microsoft troubleshooter"));
+                ui.label(state.path.file_name().unwrap_or_default().to_string_lossy());
+                ui.label(if state.path.is_file() {
+                    l("Пакет обнаружен", "Package found")
+                } else {
+                    l("Пакет недоступен", "Package unavailable")
+                });
+                if let Some((status, detail)) = &state.state {
+                    ui.label(if status.trusted() {
+                        l(
+                            "Подпись Microsoft и SHA256 подтверждены",
+                            "Microsoft signature and SHA256 verified",
+                        )
+                    } else {
+                        l("Подлинность не подтверждена", "Package trust not verified")
+                    });
+                    ui.label(status.label(ru)).on_hover_text(detail);
+                } else if state.rx.is_some() {
+                    ui.spinner();
+                }
+                ui.collapsing(l("Расположение", "Location"), |ui| {
+                    ui.label(state.path.display().to_string());
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(l("Выбрать файл…", "Choose file…")).clicked() {
+                        next = Some(C8Action::Edit(tool, state.path.clone()));
+                    }
+                    if ui.button(l("Открыть папку", "Open folder")).clicked() && root.is_dir()
+                    {
+                        next = Some(C8Action::Folder(root.clone()));
+                    }
+                    if ui
+                        .add_enabled(
+                            state.rx.is_none(),
+                            egui::Button::new(l("Проверить снова", "Check again")),
+                        )
+                        .clicked()
+                    {
+                        state.check(state.path.clone(), false, false, ctx);
+                    }
+                    if state
+                        .state
+                        .as_ref()
+                        .is_some_and(|(s, _)| *s == Status::Ready)
+                        && ui
+                            .button(l("Открыть мастер", "Open troubleshooter"))
+                            .clicked()
+                    {
+                        next = Some(C8Action::Launch(tool, state.path.clone()));
+                    }
+                });
+                ui.hyperlink_to(
+                    l("Официальная справка Microsoft", "Microsoft support"),
+                    microsoft_tool::HELP,
+                );
+                if ui
+                    .button(l("Установленные приложения", "Installed apps"))
+                    .clicked()
+                    && !cfg!(test)
+                {
+                    let url = Path::new("ms-settings:appsfeatures");
+                    let _ = crate::engine::shell_open_in(url, None);
+                }
+                ui.button(l("Закрыть", "Close")).clicked()
+            });
+        if modal.inner || modal.should_close() {
+            state.open = false;
+        }
+        if let Some(action) = next {
+            self.act_c8(action, ru);
+        }
+    }
+
     fn act_c8(&mut self, action: C8Action, ru: bool) {
         let l = |a, b| repair_extra_text(ru, a, b);
         match action {
+            C8Action::Privacy => self.privacy_ui.open(),
             C8Action::Folder(path) => {
                 self.repair_center.tools.message = if path.is_dir() {
                     crate::engine::shell_open_in(&path, None)
@@ -577,21 +1033,33 @@ impl WinStateDiagApp {
             C8Action::Edit(tool, target) => {
                 let root = self.repair_center.tools.root();
                 let dir = target.parent().filter(|p| p.is_dir()).unwrap_or(&root);
-                match crate::win_dialog::open_tool(
-                    dir,
-                    l("Выбери файл утилиты", "Choose the tool executable"),
-                    !tool.relative.ends_with(".bat"),
-                ) {
+                let title = l("Выбери файл утилиты", "Choose the tool file");
+                let picked = if tool.is_diagnostic_package() {
+                    crate::win_dialog::open_diagcab(
+                        &root,
+                        l(
+                            "Выбрать мастер Microsoft…",
+                            "Choose Microsoft troubleshooter…",
+                        ),
+                    )
+                } else {
+                    crate::win_dialog::open_tool(dir, title, !tool.relative.ends_with(".bat"))
+                };
+                match picked {
+                    crate::win_dialog::SavePick::Path(path) if tool.is_diagnostic_package() => {
+                        if let Some(ctx) = self.repaint.as_ref() {
+                            self.repair_center
+                                .tools
+                                .microsoft
+                                .check(path, false, true, ctx);
+                        }
+                    }
                     crate::win_dialog::SavePick::Path(path) => {
                         if let Err(err) = self.repair_center.tools.remember_tool(tool, &path, ru) {
                             self.repair_center.tools.message = format!(
                                 "{} · {err}",
                                 l("Не удалось сохранить путь", "Could not save the path")
                             );
-                        } else if tool.id == c8::AIDA64.id
-                            && (self.powerlab.open || self.page == Page::Hardware)
-                        {
-                            self.connect_powerlab_aida(true);
                         }
                     }
                     crate::win_dialog::SavePick::Cancelled => {}
@@ -601,523 +1069,38 @@ impl WinStateDiagApp {
                     }
                 }
             }
+            C8Action::Launch(tool, path) if tool.is_diagnostic_package() => {
+                if let Some(ctx) = self.repaint.as_ref() {
+                    self.repair_center
+                        .tools
+                        .microsoft
+                        .check(path, true, false, ctx);
+                }
+            }
             C8Action::Launch(tool, path) => {
                 let launched = c8::launch(tool, &path);
                 let (code, detail) = match launched {
                     Ok(()) => (
                         "TOOL_LAUNCHED",
-                        l("Утилита открыта", "Tool opened").to_owned(),
+                        format!(
+                            "{} · {}",
+                            tool.name,
+                            l("запуск передан Windows", "launch requested")
+                        ),
                     ),
                     Err(error) => (
                         "TOOL_LAUNCH_ERROR",
-                        format!("{} · {error}", l("Ошибка запуска", "Launch error")),
+                        format!(
+                            "{} · {} · {error}",
+                            tool.name,
+                            l("Ошибка запуска", "Launch error")
+                        ),
                     ),
                 };
                 self.repair_center.tools.message = detail.clone();
                 self.add_repair_extra("PortableTool", tool.name, code, &detail, None, None);
             }
         }
-    }
-
-    fn poll_space_analysis(&mut self) {
-        let Some(rx) = &self.repair_center.space.rx else {
-            return;
-        };
-        let scan = match rx.try_recv() {
-            Ok(scan) => Some(scan),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(_) => None,
-        };
-        self.repair_center.space.rx = None;
-        self.finish_space_analysis(scan);
-    }
-
-    fn finish_space_analysis(&mut self, scan: Option<c4::Scan>) {
-        let ru = self.language == Language::Ru;
-        let space = &mut self.repair_center.space;
-        let status = scan.as_ref().map_or(c4::Status::Error, |scan| scan.status);
-        let measured = scan.as_ref().and_then(|scan| {
-            (scan.status != c4::Status::Error).then(|| {
-                (
-                    scan.nodes[0].totals(c4::View::Candidates).bytes,
-                    scan.skipped(),
-                )
-            })
-        });
-        let root_skips = scan.as_ref().map(c4::Scan::skipped);
-        space.scan = scan;
-        space.refresh_rows();
-        space.toast = Some((status, Instant::now()));
-        let volume = space.active_volume.clone();
-        let detail = if let Some(message) = (!space.message.is_empty()).then_some(&space.message) {
-            message.clone()
-        } else {
-            status.name(ru).to_owned()
-        };
-        self.add_repair_extra(
-            "SpaceAnalysis",
-            &volume,
-            status.code(),
-            &detail,
-            measured.map(|(bytes, _)| bytes),
-            root_skips,
-        );
-    }
-
-    fn space_analysis_window(&mut self, ctx: &egui::Context, ru: bool) {
-        let busy = self.report_busy();
-        let space = &mut self.repair_center.space;
-        let l = |a, b| repair_extra_text(ru, a, b);
-        if space.open {
-            let mut open = space.open;
-            let mut start = false;
-            detail_window(
-                ctx,
-                "space-analysis",
-                l("Анализ места", "Space analysis"),
-                [1120., 750.],
-                &mut open,
-                |ui| {
-                    let widgets = &mut ui.style_mut().visuals.widgets;
-                    widgets.inactive.bg_fill = c::BG_FIELD;
-                    widgets.inactive.weak_bg_fill = c::BG_FIELD;
-                    widgets.inactive.bg_stroke = egui::Stroke::new(1., c::BORDER_NORMAL);
-                    ui.horizontal_wrapped(|ui| {
-                        let current = space.volumes.get(space.volume).map_or_else(
-                            || l("Нет локальных томов", "No local volumes").into(),
-                            |v| v.root.to_string_lossy(),
-                        );
-                        ui.add_enabled_ui(space.rx.is_none(), |ui| {
-                            egui::ComboBox::from_id_salt("space-volume")
-                                .selected_text(current)
-                                .show_ui(ui, |ui| {
-                                    for (i, volume) in space.volumes.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut space.volume,
-                                            i,
-                                            volume.root.to_string_lossy(),
-                                        );
-                                    }
-                                });
-                        });
-                        if let Some((used, free)) =
-                            space.volumes.get(space.volume).and_then(|v| v.capacity)
-                        {
-                            ui.label(format!(
-                                "{} {} · {} {}",
-                                l("Занято", "Used"),
-                                c4::bytes(used, ru),
-                                l("Свободно", "Free"),
-                                c4::bytes(free, ru)
-                            ));
-                        } else {
-                            ui.label(l("Объём тома недоступен", "Volume capacity unavailable"));
-                        }
-                        if space.rx.is_some() {
-                            if ui.button(l("Отмена", "Cancel")).clicked() {
-                                space.cancel();
-                            }
-                        } else if ui
-                            .add_enabled(
-                                !busy && !space.volumes.is_empty(),
-                                egui::Button::new(l("Анализировать", "Analyze")),
-                            )
-                            .clicked()
-                        {
-                            start = true;
-                        }
-                    });
-                    if space.rx.is_some() {
-                        let progress = space.progress();
-                        ui.label(format!(
-                            "{} · {}",
-                            l("Просмотрено файлов", "Files inspected"),
-                            progress.files
-                        ));
-                        ui.label(progress.folder.to_string_lossy());
-                        ui.add(egui::ProgressBar::new(0.).animate(true));
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                    }
-                    if !space.message.is_empty() {
-                        ui.label(&space.message);
-                    }
-                    draw_space_results(ui, space, ru);
-                },
-            );
-            space.open = open;
-            if start && let Err(e) = space.start() {
-                space.message = e.to_string();
-                self.finish_space_analysis(None);
-            }
-        }
-    }
-
-    fn space_notice(&mut self, ctx: &egui::Context, ru: bool) {
-        let l = |a, b| repair_extra_text(ru, a, b);
-        let space = &mut self.repair_center.space;
-        if let Some((status, time)) = space.toast
-            && time.elapsed() < Duration::from_secs(10)
-        {
-            let mut close = false;
-            egui::Area::new(egui::Id::new("space-notice"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18., -24.))
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(c::BG_CARD)
-                        .stroke(ACTIVE_DIAGNOSTICS_STROKE)
-                        .corner_radius(6)
-                        .inner_margin(11)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(status.name(ru));
-                                close = ui
-                                    .small_button("×")
-                                    .on_hover_text(l("Закрыть уведомление", "Dismiss notice"))
-                                    .clicked();
-                            });
-                        });
-                });
-            if close {
-                space.toast = None;
-            }
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-    }
-}
-
-fn space_folder_glyph(painter: &egui::Painter, p: egui::Pos2) {
-    let at = |x, y| p + egui::vec2(x, y);
-    let shape = [
-        (-7., 5.),
-        (-7., -6.),
-        (-1., -6.),
-        (1., -4.),
-        (7., -4.),
-        (7., 5.),
-        (-7., 5.),
-    ];
-    painter.add(egui::Shape::line(
-        shape.into_iter().map(|(x, y)| at(x, y)).collect(),
-        egui::Stroke::new(1.2, c::TEXT_TITLE),
-    ));
-}
-
-fn draw_space_results(ui: &mut egui::Ui, space: &mut SpaceAnalysisUi, ru: bool) {
-    let l = |a, b| repair_extra_text(ru, a, b);
-    let Some(scan) = space.scan.as_ref() else {
-        return;
-    };
-    ui.separator();
-    let before = (space.view, space.filter);
-    let mut search_changed = false;
-    ui.horizontal_wrapped(|ui| {
-        for (view, title) in [
-            (c4::View::Space, l("Что занимает место", "Space usage")),
-            (
-                c4::View::Candidates,
-                l("Кандидаты на очистку", "Cleanup candidates"),
-            ),
-            (
-                c4::View::Diagnostics,
-                l("Диагностические данные", "Diagnostic data"),
-            ),
-        ] {
-            ui.selectable_value(&mut space.view, view, title);
-        }
-        search_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut space.search)
-                    .desired_width(196.)
-                    .hint_text(l("Имя или полный путь", "Name or full path")),
-            )
-            .changed();
-        egui::ComboBox::from_id_salt("space-filter")
-            .selected_text(match space.filter {
-                c4::Filter::All => l("Файлы и папки", "Files and folders"),
-                c4::Filter::Files => l("Только файлы", "Files only"),
-                c4::Filter::Folders => l("Только папки", "Folders only"),
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut space.filter,
-                    c4::Filter::All,
-                    l("Файлы и папки", "Files and folders"),
-                );
-                ui.selectable_value(
-                    &mut space.filter,
-                    c4::Filter::Files,
-                    l("Только файлы", "Files only"),
-                );
-                ui.selectable_value(
-                    &mut space.filter,
-                    c4::Filter::Folders,
-                    l("Только папки", "Folders only"),
-                );
-            });
-    });
-    if search_changed || before != (space.view, space.filter) {
-        space.rows = scan.rows(space.view, space.filter, &space.search, &space.expanded);
-        space.selected = None;
-    }
-
-    let totals = scan.nodes[0].totals(space.view);
-    let description = match space.view {
-        c4::View::Space => l("Логический объём по путям", "Logical size by path"),
-        c4::View::Candidates => l("Уникальный объём кандидатов", "Unique candidate size"),
-        c4::View::Diagnostics => l(
-            "Объём диагностических материалов",
-            "Diagnostic evidence size",
-        ),
-    };
-    if scan.status == c4::Status::Error {
-        ui.label(format!(
-            "{} · {} · {} {}",
-            scan.status.name(ru),
-            scan.root.display(),
-            l("Пропуски", "Skipped"),
-            scan.skipped()
-        ));
-    } else {
-        let summary = ui.label(format!(
-            "{} · {} · {} {} · {} {} · {} {}",
-            scan.status.name(ru),
-            scan.root.display(),
-            description,
-            c4::bytes(totals.bytes, ru),
-            l("Файлов", "Files"),
-            totals.files,
-            l("Пропуски", "Skipped"),
-            scan.skipped()
-        ));
-        if space.view == c4::View::Candidates {
-            summary.on_hover_text(l(
-                "Логический объём уникальных файлов. Освобождаемое место зависит от других жёстких ссылок и выделения на диске.",
-                "Logical size of unique files. Recoverable space depends on other hard links and on-disk allocation.",
-            ));
-        }
-    }
-    if scan.limited {
-        ui.label(l(
-            "Достигнут предел индекса. Показана обработанная часть.",
-            "Index limit reached. Showing the scanned portion.",
-        ));
-    }
-    if scan.inaccessible != 0 || scan.identity_unavailable != 0 || scan.links_skipped != 0 {
-        egui::CollapsingHeader::new(l(
-            "Непроверенные участки и ссылки",
-            "Unchecked paths and links",
-        ))
-        .show(ui, |ui| {
-            ui.label(format!(
-                "{} {} · {} {} · {} {}",
-                l("Недоступно", "Inaccessible"),
-                scan.inaccessible,
-                l(
-                    "Точки повторной обработки пропущены",
-                    "Reparse points skipped"
-                ),
-                scan.links_skipped,
-                l(
-                    "Файл без подтверждённой идентичности",
-                    "Unverified file identity"
-                ),
-                scan.identity_unavailable
-            ));
-            for missing in &scan.skips {
-                ui.label(missing.to_string_lossy());
-            }
-        });
-    }
-
-    if let Some(i) = space.selected {
-        let path = scan.path(i);
-        let node = &scan.nodes[i];
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(l("Открыть папку", "Open folder")).clicked() {
-                let dir = if node.folder {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(&scan.root)
-                };
-                space.message = crate::engine::shell_open_in(dir, None)
-                    .err()
-                    .unwrap_or_default();
-            }
-            if ui
-                .button(l("Скопировать полный путь", "Copy full path"))
-                .clicked()
-            {
-                ui.ctx().copy_text(path.to_string_lossy().into_owned());
-            }
-        });
-        ui.label(path.to_string_lossy());
-        if let Some(reason) = node.reason {
-            ui.label(reason.name(ru));
-        }
-        if space.view == c4::View::Candidates && !node.folder {
-            if node.collision {
-                ui.label(l(
-                    "Объём учтён по другой жёсткой ссылке",
-                    "Size already counted at another hard link",
-                ));
-            } else if node.totals(c4::View::Candidates).files == 0 {
-                ui.label(l(
-                    "Объём не учтён: идентификатор файла недоступен",
-                    "Size excluded: file identity unavailable",
-                ));
-            }
-        }
-    }
-    let mut changed = false;
-    egui::ScrollArea::vertical()
-        .id_salt("space-result-tree")
-        .auto_shrink([false, false])
-        .show_rows(ui, 30., space.rows.len(), |ui, range| {
-            for &(i, depth) in &space.rows[range] {
-                let node = &scan.nodes[i];
-                ui.push_id(i, |ui| {
-                    let row_width = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(row_width, 30.),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let indent = (depth as f32 * 12.).min(87.);
-                            ui.add_space(indent);
-                            let (marker, _) =
-                                ui.allocate_exact_size(egui::vec2(16., 24.), egui::Sense::hover());
-                            if node.folder && space.search.trim().is_empty() {
-                                let toggle = ui.interact(
-                                    marker,
-                                    ui.id().with("toggle"),
-                                    egui::Sense::click(),
-                                );
-                                let p = marker.center();
-                                let expanded = space.expanded.contains(&i);
-                                let offsets = if expanded {
-                                    [(-4., -2.), (0., 2.), (4., -2.)]
-                                } else {
-                                    [(-2., -4.), (2., 0.), (-2., 4.)]
-                                };
-                                let points = offsets.map(|(x, y)| p + egui::vec2(x, y));
-                                let stroke = egui::Stroke::new(
-                                    1.5,
-                                    if toggle.hovered() {
-                                        c::TEXT_TITLE
-                                    } else {
-                                        c::TEXT_MUTED
-                                    },
-                                );
-                                ui.painter().line_segment([points[0], points[1]], stroke);
-                                ui.painter().line_segment([points[1], points[2]], stroke);
-                                if toggle
-                                    .on_hover_text(if expanded {
-                                        l("Свернуть", "Collapse")
-                                    } else {
-                                        l("Раскрыть", "Expand")
-                                    })
-                                    .clicked()
-                                {
-                                    if !space.expanded.remove(&i) {
-                                        space.expanded.insert(i);
-                                    }
-                                    changed = true;
-                                }
-                            }
-                            let (icon, _) =
-                                ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
-                            if node.folder {
-                                space_folder_glyph(ui.painter(), icon.center());
-                            } else {
-                                crate::ui::paint::icon_document(
-                                    ui.painter(),
-                                    icon.shrink(3.),
-                                    c::TEXT_MUTED,
-                                );
-                            }
-                            let name = node.name.to_string_lossy();
-                            let label = match (space.view, node.reason) {
-                                (c4::View::Candidates, Some(reason)) => {
-                                    format!("{name} · {}", reason.name(ru))
-                                }
-                                _ => name.into_owned(),
-                            };
-                            let color = if space.selected == Some(i) {
-                                c::TEXT_TITLE
-                            } else {
-                                c::TEXT_PRIMARY
-                            };
-                            let path_width = (row_width * 0.57 - indent - 48.).max(62.);
-                            let target = ui
-                                .allocate_ui_with_layout(
-                                    egui::vec2(path_width, 26.),
-                                    egui::Layout::top_down(egui::Align::Min)
-                                        .with_main_align(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(path_width);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(label).color(color),
-                                            )
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                        )
-                                    },
-                                )
-                                .inner;
-                            if target.clicked() {
-                                space.selected = Some(i);
-                            }
-                            if target.hovered() {
-                                target.on_hover_text(scan.path(i).to_string_lossy());
-                            }
-                            let totals = node.totals(space.view);
-                            let size = if node.folder {
-                                totals.bytes
-                            } else {
-                                node.totals(c4::View::Space).bytes
-                            };
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(c4::bytes(size, ru));
-                                    if node.folder {
-                                        let count = if space.view == c4::View::Candidates {
-                                            totals.paths
-                                        } else {
-                                            totals.files
-                                        };
-                                        let unit = if ru {
-                                            match (count % 100, count % 10) {
-                                                (11..=14, _) => "файлов",
-                                                (_, 1) => "файл",
-                                                (_, 2..=4) => "файла",
-                                                _ => "файлов",
-                                            }
-                                        } else if count == 1 {
-                                            "file"
-                                        } else {
-                                            "files"
-                                        };
-                                        ui.label(format!("{count} {unit}"));
-                                    } else if let Some(time) = node
-                                        .modified
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .and_then(|t| sysinfo::local_time_of_unix(t.as_secs()))
-                                    {
-                                        ui.label(format!("{} {}", time.date_dmy(), time.hm()));
-                                    } else {
-                                        ui.label(l("Дата недоступна", "Date unavailable"));
-                                    }
-                                },
-                            );
-                        },
-                    );
-                });
-            }
-        });
-    if changed {
-        space.refresh_rows();
     }
 }
 
@@ -1141,7 +1124,10 @@ mod v115_repair_tests {
                 ..Default::default()
             },
             |ui| {
-                egui::CentralPanel::default().show(ui, |ui| action = draw_c8(ui, model, true));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let panel = rg::Rect::new(0, 0, ui.available_width().round() as i32, 774);
+                    action = draw_c8(ui, model, panel, ui.cursor().min, true).1;
+                });
             },
         );
         output.textures_delta.clear();
@@ -1186,7 +1172,6 @@ mod v115_repair_tests {
 
     #[test]
     fn c8_pointer_and_keyboard_select_only_one_action_and_restore_path() {
-        let visible = super::v11_tests::visible_benchmark_text;
         for tool in [c8::CRYSTALDISKINFO, c8::VICTORIA] {
             let home =
                 std::env::temp_dir().join(format!("c8-disks-{}", crate::repair::operation_id()));
@@ -1203,7 +1188,9 @@ mod v115_repair_tests {
             let _ = c8_frame(&mut model, &ctx, 1230., vec![]);
             let launch = placement(&ctx, tool, "c8-launch");
             let pencil = placement(&ctx, tool, "c8-edit-path");
-            assert!(!launch.rect.intersects(pencil.rect));
+            assert!(
+                !launch.rect.intersects(pencil.rect) || launch.rect.right() == pencil.rect.left()
+            );
             assert!(pencil.rect.width() >= 32. && pencil.rect.height() >= 32.);
             verify_launch(
                 c8_click(&mut model, &ctx, launch.rect.center()),
@@ -1245,8 +1232,7 @@ mod v115_repair_tests {
                 .join(format!("Новое имя {}.exe", tool.name));
             std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
             std::fs::rename(&original, &moved).unwrap();
-            let (view, _) = c8_frame(&mut model, &ctx, 1230., vec![]);
-            assert!(visible(&view, "Указать EXE").is_some());
+            let _ = c8_frame(&mut model, &ctx, 1230., vec![]);
             let lost = placement(&ctx, tool, "c8-launch").rect.center();
             assert!(
                 matches!(c8_click(&mut model,&ctx,lost),Some(C8Action::Edit(item,_)) if item.id==tool.id)
@@ -1266,14 +1252,50 @@ mod v115_repair_tests {
     }
 
     #[test]
-    fn c8_keeps_all_logos_without_the_folder_and_reflows_3_2_1() {
+    fn all_eighteen_cards_hit_launch_and_edit_separately() {
+        let home = std::env::temp_dir().join(format!("c8-hit-{}", crate::repair::operation_id()));
+        let kit = c8::root(&home);
+        for tool in c8::TOOLS {
+            let path = kit.join(tool.relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture, never executed").unwrap();
+        }
+        let mut model = PortableToolsUi {
+            fixture_root: Some(kit.clone()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        for tile in &PORTABLE_TILES {
+            let _ = c8_frame(&mut model, &ctx, 1230., vec![]);
+            let tool = tile.tool();
+            let launch = placement(&ctx, tool, "c8-launch");
+            let edit = placement(&ctx, tool, "c8-edit-path");
+            assert!(!launch.rect.intersects(edit.rect) || launch.rect.right() == edit.rect.left());
+            assert_eq!(edit.rect.width(), 32.);
+            let target = kit.join(tool.relative);
+            verify_launch(
+                c8_click(&mut model, &ctx, launch.rect.center()),
+                tool,
+                &target,
+            );
+            // The picker is deliberately left canceled. The launch route must not run.
+            assert!(matches!(c8_click(&mut model, &ctx, edit.rect.center()),
+                Some(C8Action::Edit(picked, path)) if picked.id == tool.id && path == target));
+            assert!(!kit.join("tools.json").exists());
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn c8_keeps_all_logos_without_the_folder_and_reflows_four_to_two() {
         let missing =
             std::env::temp_dir().join(format!("c8-unplugged-{}", crate::repair::operation_id()));
         let mut model = PortableToolsUi {
             fixture_root: Some(missing),
             ..Default::default()
         };
-        for (width, columns) in [(1230., 3), (775., 2), (480., 1)] {
+        for (width, columns) in [(1230., 4), (775., 4), (480., 4), (380., 2)] {
             let ctx = egui::Context::default();
             fonts::install(&ctx);
             let (output, _) = c8_frame(&mut model, &ctx, width, vec![]);
@@ -1281,18 +1303,23 @@ mod v115_repair_tests {
                 super::v11_tests::visible_benchmark_text(&output, "Папка программ недоступна")
                     .is_some()
             );
-            assert!(super::v11_tests::visible_benchmark_text(&output, "Выбрать папку…").is_some());
+            assert!(super::v11_tests::visible_benchmark_text(&output, "Выбрать папку").is_some());
             let first = placement(&ctx, c8::TOOLS[0], "c8-launch").rect;
-            let same_line = c8::TOOLS[..3]
+            let same_line = PORTABLE_TILES
                 .iter()
-                .filter(|&&tool| placement(&ctx, tool, "c8-launch").rect.top() == first.top())
+                .filter(|tile| placement(&ctx, tile.tool(), "c8-launch").rect.top() == first.top())
                 .count();
             assert_eq!(same_line, columns);
             for tool in c8::TOOLS {
                 let cached = ctx.data(|d| {
                     d.get_temp::<egui::TextureHandle>(egui::Id::new(("c8-icon", tool.id)))
                 });
-                assert!(cached.is_some(), "lost logo for {}", tool.name);
+                assert_eq!(
+                    cached.is_some(),
+                    !tool.is_diagnostic_package(),
+                    "logo cache for {}",
+                    tool.name
+                );
             }
         }
     }

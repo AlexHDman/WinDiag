@@ -1,10 +1,16 @@
 #[derive(Default)]
 struct ClientReportUi {
     poster_open: bool,
+    poster_source: Option<PathBuf>,
+    compare_requested: bool,
+    compare_pending: bool,
+    comparison: bool,
     poster_rx: Option<Receiver<Result<crate::poster::PosterDocument, String>>>,
     poster: Option<crate::poster::PosterDocument>,
     light: bool,
     poster_page: usize,
+    poster_zoom: PosterZoom,
+    poster_placement: Option<PosterPlacement>,
     print_open: bool,
     print_page: usize,
     poster_texture: Option<egui::TextureHandle>,
@@ -60,6 +66,256 @@ fn poster_preview(
         ));
     });
 }
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PosterZoom {
+    #[default]
+    Fit,
+    Pixels(f32),
+}
+
+impl PosterZoom {
+    fn ratio(self, native: egui::Vec2, available: egui::Vec2) -> f32 {
+        match self {
+            Self::Fit => (available.x / native.x.max(1.))
+                .min(available.y / native.y.max(1.))
+                .max(0.001),
+            Self::Pixels(scale) => scale,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PosterPlacement {
+    position: Option<egui::Pos2>,
+    size: egui::Vec2,
+}
+
+fn poster_placement(
+    work: Option<crate::window_placement::Area>,
+    scale: f32,
+    viewport: egui::Vec2,
+) -> PosterPlacement {
+    let ppp = scale.max(0.1);
+    let available = work.map_or(viewport, |work| {
+        egui::vec2(work.width as f32, work.height as f32) / ppp
+    });
+    let size = (available - egui::vec2(32., 64.))
+        .max(egui::vec2(200., 170.))
+        .min(egui::vec2(900., 1050.));
+    let position = work.map(|work| {
+        egui::pos2(work.left as f32 / ppp, work.top as f32 / ppp)
+            + (available - size - egui::vec2(0., 25.)) * 0.5
+    });
+    PosterPlacement { position, size }
+}
+
+fn poster_action(
+    ui: &mut egui::Ui,
+    key: &str,
+    caption: &str,
+    icon: Option<ui::satin::Icon>,
+    selected: bool,
+) -> egui::Response {
+    let width = rl::width(ui, caption, 13.) as f32 + if icon.is_some() { 53. } else { 21. };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 29.), egui::Sense::hover());
+    ui::satin::button(
+        ui,
+        rect,
+        ui.id().with(("poster-toolbar", key)),
+        caption,
+        icon,
+        true,
+        if selected {
+            ui::satin::VIOLET
+        } else {
+            ui::satin::TOOL
+        },
+        13.,
+    )
+}
+
+fn poster_view(ui: &mut egui::Ui, state: &mut ClientReportUi, ru: bool) {
+    if ui.add_enabled(state.poster_rx.is_none(), egui::Button::new(rpt(ru, "До / После…", "Before / After…")))
+        .on_hover_text(rpt(ru,"Сравнить текущий отчёт с предыдущим ZIP", "Compare the current report with an earlier ZIP"))
+        .clicked()
+    {
+        state.compare_requested = true;
+    }
+    if state.comparison {
+        ui.strong(rpt(ru, "Клиентский отчёт «До / После»", "Before / After service report"));
+    }
+    use ui::satin::Icon;
+    if !state.message.is_empty() {
+        ui.label(crate::locale::text(ru, &state.message).as_ref());
+    }
+    if state.poster_rx.is_some() {
+        ui.spinner();
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    let Some(document) = &state.poster else {
+        return;
+    };
+    let previous = (state.light, state.poster_page);
+    let mut delta = 0;
+    let mut copy = false;
+    let mut save = false;
+    let mut print = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5., 5.);
+        if poster_action(
+            ui,
+            "dark",
+            rpt(ru, "Тёмный", "Dark"),
+            Some(Icon::Moon),
+            !state.light,
+        )
+        .clicked()
+        {
+            state.light = false;
+        }
+        if poster_action(
+            ui,
+            "light",
+            rpt(ru, "Светлый", "Light"),
+            Some(Icon::Sun),
+            state.light,
+        )
+        .clicked()
+        {
+            state.light = true;
+        }
+        copy = poster_action(
+            ui,
+            "copy",
+            rpt(ru, "Копировать", "Copy"),
+            Some(Icon::Copy),
+            false,
+        )
+        .clicked();
+        save = poster_action(
+            ui,
+            "save",
+            rpt(ru, "Сохранить", "Save"),
+            Some(Icon::Save),
+            false,
+        )
+        .clicked();
+        print = poster_action(
+            ui,
+            "print",
+            rpt(ru, "Печать", "Print"),
+            Some(Icon::Printer),
+            false,
+        )
+        .clicked();
+        if poster_action(
+            ui,
+            "fit",
+            rpt(ru, "Вписать", "Fit"),
+            None,
+            state.poster_zoom == PosterZoom::Fit,
+        )
+        .clicked()
+        {
+            state.poster_zoom = PosterZoom::Fit;
+        }
+        if poster_action(
+            ui,
+            "native",
+            "100%",
+            None,
+            state.poster_zoom == PosterZoom::Pixels(1.),
+        )
+        .clicked()
+        {
+            state.poster_zoom = PosterZoom::Pixels(1.);
+        }
+        if poster_action(ui, "minus", "−", None, false)
+            .on_hover_text(rpt(ru, "Уменьшить", "Zoom out"))
+            .clicked()
+        {
+            delta = -1;
+        }
+        if poster_action(ui, "plus", "+", None, false)
+            .on_hover_text(rpt(ru, "Увеличить", "Zoom in"))
+            .clicked()
+        {
+            delta = 1;
+        }
+        if state.light {
+            poster_page_selector(ui, &mut state.poster_page, document.light.len());
+        }
+    });
+    if previous != (state.light, state.poster_page) {
+        state.poster_texture = None;
+    }
+    let image = if state.light {
+        &document.light[state.poster_page]
+    } else {
+        &document.dark
+    };
+    if copy {
+        ui.ctx().copy_image(image.image());
+        state.message = rpt(
+            ru,
+            "Изображение передано в буфер обмена",
+            "Image sent to the clipboard",
+        )
+        .into();
+    }
+    if save {
+        state.message = crate::poster::save_desktop(image)
+            .map(|_| rpt(ru, "PNG сохранён на рабочем столе", "PNG saved to Desktop").into())
+            .unwrap_or_else(|e| e);
+    }
+    if print {
+        state.print_open = true;
+        state.print_page = 0;
+        state.print_texture = None;
+    }
+    ui.add_space(6.);
+    let available = ui.available_size().max(egui::Vec2::splat(1.));
+    let native = egui::vec2(image.width as f32, image.height as f32) / ui.ctx().pixels_per_point();
+    if delta != 0 {
+        let scale = state.poster_zoom.ratio(native, available);
+        // Keep an extra step around the current fit ratio on a short monitor.
+        state.poster_zoom = PosterZoom::Pixels((scale * 1.25f32.powi(delta)).clamp(0.03, 4.));
+    }
+    let size = native * state.poster_zoom.ratio(native, available);
+    let tex = state.poster_texture.get_or_insert_with(|| {
+        let limit = ui.ctx().input(|input| input.max_texture_side);
+        ui.ctx().load_texture(
+            "poster",
+            image.preview_image(limit),
+            egui::TextureOptions::LINEAR,
+        )
+    });
+    if state.poster_zoom == PosterZoom::Fit {
+        let (frame, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+        let bounds = egui::Rect::from_center_size(frame.center(), size);
+        ui.painter().image(
+            tex.id(),
+            bounds,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            egui::Color32::WHITE,
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("poster-fit-trace"),
+                (bounds, frame, image.width, image.height),
+            )
+        });
+    } else {
+        egui::ScrollArea::both()
+            .id_salt("poster_zoom_preview")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.image((tex.id(), size));
+            });
+    }
+}
+
 fn report_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(egui::Color32::from_rgb(18, 32, 49))
@@ -376,6 +632,12 @@ impl WinStateDiagApp {
         if self.client_report.poster_rx.is_some() {
             return;
         }
+        if !from_result && self.current_analysis_zip().is_none()
+            && self.prepare_session_zip(SessionZipAction::Poster)
+        {
+            self.client_report.message = "Готовлю материалы для постера…".into();
+            return;
+        }
         let result = self.ai_analysis.result.as_ref();
         let source = if from_result {
             result.map(|(_, p)| p.clone())
@@ -405,17 +667,48 @@ impl WinStateDiagApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let poster = &mut self.client_report;
         poster.poster = None;
+        poster.poster_source = Some(source.clone());
+        poster.comparison = false;
+        poster.compare_pending = false;
         poster.poster_texture = None;
         poster.print_texture = None;
         poster.print_open = false;
         poster.poster_rx = Some(rx);
         poster.poster_open = true;
+        poster.poster_zoom = PosterZoom::Fit;
+        poster.poster_placement = None;
         poster.message = "Готовлю постер из выбранного ZIP…".into();
         let ru = self.language == Language::Ru;
         std::thread::spawn(move || {
             let _ = tx.send(crate::poster::from_zip(&source, cached, ru));
         });
     }
+    fn request_poster_comparison(&mut self) {
+        if self.client_report.poster_rx.is_some() { return; }
+        let ru = self.language == Language::Ru;
+        let path = self.client_report.poster_source.clone().filter(|p| p.is_file());
+        let Some(current) = path else {
+            self.client_report.message = rpt(ru, "Сначала откройте текущий диагностический ZIP.",
+                "Open the current diagnostic ZIP first.").into();
+            return;
+        };
+        let previous = match crate::win_dialog::open_zip_named(&self.reports_root,
+            rpt(ru, "Выберите предыдущий отчёт", "Choose the earlier report")) {
+            crate::win_dialog::SavePick::Path(p) => p,
+            crate::win_dialog::SavePick::Cancelled => return,
+            crate::win_dialog::SavePick::Unavailable => {
+                self.client_report.message = rpt(ru, "Не удалось открыть выбор предыдущего ZIP.", "Could not open the previous ZIP picker.").into();
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.client_report.poster_rx = Some(rx);
+        self.client_report.compare_pending = true;
+        self.client_report.print_open = false;
+        self.client_report.message = rpt(ru, "Сопоставляю два сохранённых отчёта…", "Comparing the two saved reports…").into();
+        std::thread::spawn(move || {let _ = tx.send(crate::poster::from_pair(&previous, &current, ru));});
+    }
+
     fn poll_client_report(&mut self) {
         if let Some(rx) = &self.client_report.poster_rx {
             match rx.try_recv() {
@@ -424,6 +717,7 @@ impl WinStateDiagApp {
                     match result {
                         Ok(p) => {
                             self.client_report.poster = Some(p);
+                            self.client_report.comparison = self.client_report.compare_pending;
                             self.client_report.poster_texture = None;
                             self.client_report.print_texture = None;
                             self.client_report.light = false;
@@ -433,6 +727,7 @@ impl WinStateDiagApp {
                         }
                         Err(e) => self.client_report.message = e,
                     }
+                    self.client_report.compare_pending = false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.client_report.poster_rx = None;
@@ -481,85 +776,34 @@ impl WinStateDiagApp {
         let ru = self.language == Language::Ru;
         if self.client_report.poster_open {
             let mut open = true;
-            detail_window(
-                ctx,
-                "client-poster",
-                rpt(ru, "Постер — EXPC WinDiag", "Poster — EXPC WinDiag"),
-                [686.0, 902.0],
-                &mut open,
-                |ui| {
-                    let state = &mut self.client_report;
-                    if !state.message.is_empty() {
-                        ui.label(crate::locale::text(ru, &state.message).as_ref());
-                    }
-                    if state.poster_rx.is_some() {
-                        ui.spinner();
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                    }
-                    if let Some(document) = &state.poster {
-                        let previous = (state.light, state.poster_page);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut state.light, false, rpt(ru, "Тёмный", "Dark"));
-                            ui.selectable_value(
-                                &mut state.light,
-                                true,
-                                rpt(ru, "Светлый", "Light"),
-                            );
-                            if state.light {
-                                poster_page_selector(
-                                    ui,
-                                    &mut state.poster_page,
-                                    document.light.len(),
-                                );
-                            }
-                        });
-                        if previous != (state.light, state.poster_page) {
-                            state.poster_texture = None;
-                        }
-                        let p = if state.light {
-                            &document.light[state.poster_page]
-                        } else {
-                            &document.dark
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(rpt(ru, "Скопировать изображение", "Copy image"))
-                                .clicked()
-                            {
-                                ui.ctx().copy_image(p.image());
-                                state.message = rpt(
-                                    ru,
-                                    "Изображение передано в буфер обмена",
-                                    "Image sent to the clipboard",
-                                )
-                                .into();
-                            }
-                            if ui
-                                .button(rpt(ru, "Сохранить на рабочий стол", "Save to Desktop"))
-                                .clicked()
-                            {
-                                state.message = crate::poster::save_desktop(p)
-                                    .map(|_| {
-                                        rpt(
-                                            ru,
-                                            "PNG сохранён на рабочем столе",
-                                            "PNG saved to Desktop",
-                                        )
-                                        .into()
-                                    })
-                                    .unwrap_or_else(|e| e);
-                            }
-                            if ui.button(rpt(ru, "Печать…", "Print…")).clicked() {
-                                state.print_open = true;
-                                state.print_page = 0;
-                                state.print_texture = None;
-                            }
-                        });
-                        poster_preview(ui, p, &mut state.poster_texture, "poster");
-                    }
-                },
-            );
+            let placement = *self.client_report.poster_placement.get_or_insert_with(|| {
+                let viewport = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .unwrap_or(ctx.content_rect().size());
+                poster_placement(
+                    crate::window_placement::own_monitor_work_area(),
+                    ctx.pixels_per_point(),
+                    viewport,
+                )
+            });
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(rpt(ru, "Постер — EXPC WinDiag", "Poster — EXPC WinDiag"))
+                .with_inner_size(placement.size)
+                .with_min_inner_size(placement.size.min(egui::vec2(385., 275.)))
+                .with_resizable(true);
+            if let Some(position) = placement.position {
+                builder = builder.with_position(position);
+            }
+            detail_window_configured(ctx, "client-poster", builder, &mut open, |ui| {
+                poster_view(ui, &mut self.client_report, ru);
+            });
             self.client_report.poster_open = open;
+            if std::mem::take(&mut self.client_report.compare_requested) && open {
+                self.request_poster_comparison();
+            }
+            if !open {
+                self.client_report.poster_placement = None;
+            }
         }
         if self.client_report.print_open
             && let Some(document) = &self.client_report.poster

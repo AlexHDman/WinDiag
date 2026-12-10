@@ -42,6 +42,10 @@ $ScriptLaunchTime = Get-Date
 $script:ServicingChecks = New-Object System.Collections.ArrayList
 Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'Compatibility.psm1') -Force
 Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'ReportStorage.psm1') -Force
+$ntfsHelper=Join-Path (Split-Path $PSScriptRoot -Parent) 'NtfsDiagnostics.ps1'
+if (!(Test-Path -LiteralPath $ntfsHelper)) { $ntfsHelper=Join-Path (Split-Path $PSScriptRoot -Parent) 'WinStateDiag\NtfsDiagnostics.ps1' }
+. $ntfsHelper
+$script:NtfsEvidence=$null
 $RuntimeInfo = Get-CompatRuntimeInfo
 $ReportDirectory = Get-WinDiagReportDirectory
 
@@ -299,7 +303,7 @@ function Get-DefenderThreatEvidence {
 
 function Write-DiagResult {
     param(
-        [ValidateSet('OK','ATTENTION','ERROR','INFO','REVIEW','HISTORICAL','UNKNOWN')]
+        [ValidateSet('OK','ATTENTION','ERROR','INFO','REVIEW','HISTORICAL','UNKNOWN','SKIPPED')]
         [string]$Status,
         [string]$Message
     )
@@ -695,7 +699,8 @@ function Invoke-NativeWithProgress {
         [Parameter(Mandatory=$true)][string]$Arguments,
         [Parameter(Mandatory=$true)][string]$Label,
         [int]$OverallStart = -1,
-        [int]$OverallEnd   = -1
+        [int]$OverallEnd   = -1,
+        [switch]$Chkdsk
     )
 
     $tempRoot = Join-Path $env:TEMP 'EXPC-Diagnostic'
@@ -706,22 +711,37 @@ function Invoke-NativeWithProgress {
     $id = [Guid]::NewGuid().ToString('N')
     $stdoutPath = Join-Path $tempRoot ($id + '.out')
     $stderrPath = Join-Path $tempRoot ($id + '.err')
+    $durableCapture=$Chkdsk -and $ReportDirectory -and (Test-Path -LiteralPath $ReportDirectory)
+    if ($durableCapture) {
+        $captureBase=Join-Path $ReportDirectory ($ReportBaseName+'_Native_'+$id)
+        $stdoutPath=$captureBase+'_stdout.bin'
+        $stderrPath=$captureBase+'_stderr.bin'
+        [ordered]@{Command=$FilePath;Arguments=$Arguments;Label=$Label;CaptureId=$id;StartedAt=(Get-Date).ToString('o');Execution='CAPTURING';ExitCodeKnown=$false} |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ($captureBase+'.json') -Encoding UTF8 -ErrorAction Stop
+    }
+    $inputPath = Join-Path $tempRoot ($id + '.stdin')
 
     $proc = $null
     $processId = $null
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $lastPercent = $null
+    $chkdskStage=''
     $exitCode=$null; $exitCodeKnown=$false
 
     try {
         Write-Host ''
 
-        $proc = Start-Process `
+        $processOptions=@{}
+        if ($Chkdsk) {
+            [IO.File]::WriteAllBytes($inputPath,[byte[]]@())
+            $processOptions['RedirectStandardInput']=$inputPath
+        }
+        $proc = Start-Process @processOptions `
             -FilePath $FilePath `
             -ArgumentList $Arguments `
             -RedirectStandardOutput $stdoutPath `
             -RedirectStandardError $stderrPath `
-            -WindowStyle Hidden `
+            -WindowStyle Hidden -ErrorAction Stop `
             -PassThru
 
         $processId = [int]$proc.Id
@@ -734,6 +754,10 @@ function Invoke-NativeWithProgress {
             $textNow = Read-TextFileAuto -Path $stdoutPath
             $pct = Get-LatestPercentFromText -Text $textNow
             if ($null -ne $pct) { $lastPercent = [double]$pct }
+            if ($Chkdsk) {
+                $reports=[regex]::Matches($textNow,'(?im)^\s*(?:Stage|Этап)\s+(\d+)\s*[.:]')
+                if ($reports.Count) { $chkdskStage=' ['+$reports[$reports.Count-1].Groups[1].Value+']' }
+            }
 
             Show-LiveProgress -Label $Label -Percent $lastPercent -Elapsed $sw.Elapsed
 
@@ -743,7 +767,7 @@ function Invoke-NativeWithProgress {
                 $interpolated = [math]::Floor($OverallStart + ($span * $lastPercent / 100.0))
                 if ($interpolated -lt $OverallStart) { $interpolated = $OverallStart }
                 if ($interpolated -ge $OverallEnd)   { $interpolated = $OverallEnd - 1 }
-                [Console]::Out.WriteLine(('WSD_PROGRESS|{0}|{1} — {2:n0}%' -f $interpolated, $Label, $lastPercent))
+                [Console]::Out.WriteLine(('WSD_PROGRESS|{0}|{1}{3} — {2:n0}%' -f $interpolated, $Label, $lastPercent,$chkdskStage))
                 [Console]::Out.Flush()
             }
 
@@ -791,8 +815,18 @@ function Invoke-NativeWithProgress {
 
         $sw.Stop()
 
-        $finalOut = Read-TextFileAuto -Path $stdoutPath
-        $finalErr = Read-TextFileAuto -Path $stderrPath
+        $outDecoded=$null;$errDecoded=$null
+        if ($Chkdsk) {
+            if (!(Test-Path -LiteralPath $stdoutPath) -or !(Test-Path -LiteralPath $stderrPath)) {
+                throw 'Перенаправленный вывод CHKDSK недоступен.'
+            }
+            $outDecoded=Convert-WinDiagChkdskBytes ([IO.File]::ReadAllBytes($stdoutPath))
+            $errDecoded=Convert-WinDiagChkdskBytes ([IO.File]::ReadAllBytes($stderrPath))
+            $finalOut=$outDecoded.Text;$finalErr=$errDecoded.Text
+        } else {
+            $finalOut=Read-TextFileAuto -Path $stdoutPath
+            $finalErr=Read-TextFileAuto -Path $stderrPath
+        }
         $combined = $finalOut
 
         if (-not [string]::IsNullOrWhiteSpace($finalErr)) {
@@ -803,7 +837,7 @@ function Invoke-NativeWithProgress {
         }
 
         # The native process has already disappeared from the OS process table,
-        # so execution is complete. Some tools (especially CHKDSK (без /f, /r, /scan)) leave a
+        # so execution is complete. Some native tools leave a
         # stale percentage in redirected output (for example 13%) even though the
         # command finished normally. Do not let that stale parser value freeze the UI.
         #
@@ -820,6 +854,14 @@ function Invoke-NativeWithProgress {
             WaitCompleted = $waitCompleted
             Text          = $combined
             Duration      = $sw.Elapsed
+            DurationSeconds = $sw.Elapsed.TotalSeconds
+            CaptureId     = $id
+            Completed     = $waitCompleted -or $exitCodeKnown
+            Stdout        = $finalOut
+            Stderr        = $finalErr
+            Decoded       = $outDecoded.Valid -and $errDecoded.Valid
+            StdoutEncoding = $outDecoded.Encoding
+            StderrEncoding = $errDecoded.Encoding
         }
     } catch {
         if ($sw.IsRunning) { $sw.Stop() }
@@ -828,16 +870,18 @@ function Invoke-NativeWithProgress {
     } finally {
         $rawCaptureFailed=$false
         if($ReportDirectory -and $Label -match '^(SFC|DISM|CHKDSK)') {
-            $nativeId=[guid]::NewGuid().ToString('N')
+            $nativeId=$id
             foreach($pair in @(@('stdout',$stdoutPath),@('stderr',$stderrPath))) {
+                if ($durableCapture) { continue }
                 try { if(Test-Path -LiteralPath $pair[1]) { Copy-Item -LiteralPath $pair[1] -Destination (Join-Path $ReportDirectory ($ReportBaseName+'_Native_'+$nativeId+'_'+$pair[0]+'.bin')) -ErrorAction Stop } }
                 catch { $rawCaptureFailed=$true; Write-Log ('[ERROR] Не сохранён исходный вывод команды; временный файл сохранён: '+$pair[1]+'; '+$_.Exception.Message) }
             }
             try {
-            [ordered]@{Command=$FilePath;Arguments=$Arguments;Label=$Label;CaptureId=$nativeId;EndedAt=(Get-Date).ToString('o');ExitCode=$exitCode;ExitCodeKnown=$exitCodeKnown} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $ReportDirectory ($ReportBaseName+'_Native_'+$nativeId+'.json')) -Encoding UTF8 -ErrorAction Stop
+            [ordered]@{Command=$FilePath;Arguments=$Arguments;Label=$Label;CaptureId=$nativeId;Execution=$(if($exitCodeKnown){'COMPLETED'}else{'INCOMPLETE'});EndedAt=(Get-Date).ToString('o');ExitCode=$exitCode;ExitCodeKnown=$exitCodeKnown} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $ReportDirectory ($ReportBaseName+'_Native_'+$nativeId+'.json')) -Encoding UTF8 -ErrorAction Stop
             } catch { Write-Log ('[ERROR] Не сохранены метаданные команды: '+$_.Exception.Message) }
         }
-        foreach ($f in @($stdoutPath, $stderrPath)) {
+        $tempFiles=if($durableCapture){@($inputPath)}else{@($stdoutPath,$stderrPath,$inputPath)}
+        foreach ($f in $tempFiles) {
             try {
                 if (!$rawCaptureFailed -and (Test-Path -LiteralPath $f)) {
                     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
@@ -2197,7 +2241,7 @@ function Invoke-Step {
 Clear-Host
 Write-Host '============================================================' -ForegroundColor Blue
 Write-Host (" EXPC Diagnostic v{0}" -f $ScriptVersion) -ForegroundColor Cyan
-Write-Host ' Диагностика Windows 7/8.1/10/11 — только чтение' -ForegroundColor White
+Write-Host ' Диагностика Windows — состояние системы' -ForegroundColor White
 Write-Host (" Runtime: {0} | Compatibility: {1}" -f $RuntimeInfo.DisplayName,$RuntimeInfo.Compatibility) -ForegroundColor Gray
 Write-Host '============================================================' -ForegroundColor Blue
 Write-Host ''
@@ -2283,7 +2327,7 @@ if ($script:Mode -eq 2) {
     Write-Host 'Выберите глубокие проверки. По умолчанию ответ Нет.' -ForegroundColor Cyan
     $script:DeepChecks.SFC    = Read-YesNoDefaultNo 'SFC /verifyonly'
     $script:DeepChecks.DISM   = Read-YesNoDefaultNo 'DISM /ScanHealth'
-    $script:DeepChecks.CHKDSK = Read-YesNoDefaultNo ("CHKDSK {0} (только чтение)" -f $env:SystemDrive)
+    $script:DeepChecks.CHKDSK = Read-YesNoDefaultNo ("CHKDSK {0}: для NTFS /scan (возможны штатные онлайн-исправления)" -f $env:SystemDrive)
 } elseif ($script:Mode -eq 3) {
     $script:DeepChecks.SFC    = $true
     $script:DeepChecks.DISM   = $true
@@ -2317,6 +2361,18 @@ Write-Log ("PowerShell       : {0}" -f $PSVersionTable.PSVersion)
 Write-Log ("Mode             : {0}" -f $script:Mode)
 Write-Log ("System drive     : {0}" -f $env:SystemDrive)
 Write-Log 'NOTE: CPU/GPU temperatures are not collected because standard Windows PowerShell has no reliable universal sensor interface.'
+
+# Small non-system volumes cannot satisfy the system drive's 20 GiB floor.
+function Test-ExpcLowVolumeSpace {
+    param([string]$Drive, [string]$SystemDrive, [uint64]$SizeBytes, [uint64]$FreeBytes)
+    if ($SizeBytes -eq 0 -or $FreeBytes -gt $SizeBytes) { return $false }
+    if ($SystemDrive -and $Drive -ne $SystemDrive -and $SizeBytes -le 20GB) {
+        return (([decimal]$FreeBytes * 10) -lt $SizeBytes)
+    }
+    $freeGiB = [math]::Round($FreeBytes / 1GB, 1)
+    $freePercent = [math]::Round(100 * $FreeBytes / $SizeBytes, 1)
+    return (($freeGiB -lt 20) -or (($freePercent -lt 10) -and ($freeGiB -lt 100)))
+}
 
 :Diagnostics while ($true) {
 
@@ -2447,10 +2503,7 @@ $continue = Invoke-Step -Number 2 -Title 'Накопители, свободно
         $freeGB = if ($_.FreeSpace) { [math]::Round($_.FreeSpace / 1GB, 1) } else { 0 }
         $freePct = if ($_.Size) { [math]::Round(100 * $_.FreeSpace / $_.Size, 1) } else { 0 }
 
-        # Warning only if:
-        # 1) critically low absolute free space (<20 GB), OR
-        # 2) both low percentage (<10%) AND less than 100 GB free.
-        $lowSpace = ($freeGB -lt 20) -or (($freePct -lt 10) -and ($freeGB -lt 100))
+        $lowSpace = $null -ne $_.FreeSpace -and (Test-ExpcLowVolumeSpace -Drive $_.DeviceID -SystemDrive $env:SystemDrive -SizeBytes $_.Size -FreeBytes $_.FreeSpace)
         if ($_.Size -and $lowSpace) {
             $msg = "Мало свободного места на {0}: {1} GB ({2}%)" -f $_.DeviceID, $freeGB, $freePct
             [void]$storageAttention.Add($msg)
@@ -3225,6 +3278,7 @@ $continue = Invoke-Step -Number 9 -Title 'Результаты Windows Memory Di
 }
 if (-not $continue) { break Diagnostics }
 
+$script:A5DefenderStatus = $null
 $continue = Invoke-Step -Number 10 -Title 'Антивирус и состояние Microsoft Defender' -Action {
     Write-Log 'Зарегистрированные антивирусные продукты:'
     try {
@@ -3245,6 +3299,11 @@ $continue = Invoke-Step -Number 10 -Title 'Антивирус и состоян�
     if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
         try {
             $mp = Get-MpComputerStatus -ErrorAction Stop
+            $script:A5DefenderStatus = @{
+                mode = [string]$mp.AMRunningMode
+                realtime = (ConvertTo-DefenderFlag $mp.RealTimeProtectionEnabled)
+                state = if ((ConvertTo-DefenderFlag $mp.AMServiceEnabled) -eq $true) { 'SERVICE_ENABLED' } else { 'UNKNOWN' }
+            }
 
             Write-ObjectLog (
                 $mp | Select-Object AntivirusEnabled, AMServiceEnabled, RealTimeProtectionEnabled,
@@ -3258,6 +3317,10 @@ $continue = Invoke-Step -Number 10 -Title 'Антивирус и состоян�
                 -AntivirusEnabled $mp.AntivirusEnabled `
                 -AMServiceEnabled $mp.AMServiceEnabled `
                 -RealTimeProtectionEnabled $mp.RealTimeProtectionEnabled
+            if ($mp.AMRunningMode -in @('Passive','Passive Mode','SxS Passive Mode')) {
+                $defender.Status = 'INFO'
+                $defender.Detail = 'Microsoft Defender: пассивный режим (' + [string]$mp.AMRunningMode + ').'
+            }
             Write-Log $defender.Detail
             if ($defender.Status -eq 'ATTENTION') {
                 Add-Attention $defender.Detail
@@ -3496,94 +3559,58 @@ if (-not $continue) { break Diagnostics }
 
 $continue = Invoke-Step `
     -Number 13 `
-    -Title ("CHKDSK — проверка {0} (только чтение)" -f $env:SystemDrive) `
+    -Title 'CHKDSK — онлайн-проверка NTFS' `
     -Long `
     -DeepKey 'CHKDSK' `
     -Action {
 
-    if (-not $script:IsAdmin) {
-        Write-Log 'ПРОПУСК: для CHKDSK (без /f, /r, /scan) нужны права администратора.'
-        Add-Attention 'CHKDSK (без /f, /r, /scan) не выполнен из-за отсутствия административных прав.'
-        Set-CheckStatus -Key 'CHKDSK' -Status 'SKIPPED' -Detail 'Нет административных прав.'
-        return
+    $started=Get-Date
+    $drive=[string]$env:SystemDrive
+    $volume=Get-WinDiagVolumeEvidence $drive
+    $plan=Get-WinDiagChkdskPlan $drive $volume $script:IsAdmin
+    $run=$null;$failure=''
+    if ($plan.Status -eq 'READY') {
+        $label=if($plan.Mode -eq 'NTFS_ONLINE'){"CHKDSK /scan $drive"}else{"CHKDSK $drive"}
+        # Report the real mode even before the native tool emits a percentage.
+        [Console]::Out.WriteLine(('WSD_PROGRESS|{0}|{1}' -f $startPercent,$label))
+        [Console]::Out.Flush()
+        Write-Log ('Команда: chkdsk.exe '+($plan.Arguments -join ' '))
+        if ($plan.Mode -eq 'NTFS_ONLINE') { Write-Log 'Онлайн-проверка NTFS может выполнить штатные онлайн-исправления.' }
+        try {
+            $run=Invoke-NativeWithProgress `
+                -FilePath (Join-Path ([Environment]::GetFolderPath('System')) 'chkdsk.exe') `
+                -Arguments ($plan.Arguments -join ' ') -Label $label `
+                -OverallStart $startPercent -OverallEnd $completePercent -Chkdsk
+        } catch { $failure=$_.Exception.Message }
     }
-
-    Write-Log ("Команда: chkdsk.exe {0}" -f $env:SystemDrive)
-    Write-Log 'Прогресс показывался оператору и намеренно не записан в TXT.'
-
-    $r = Invoke-NativeWithProgress `
-        -FilePath (Join-Path $env:SystemRoot 'System32\chkdsk.exe') `
-        -Arguments ("{0}" -f $env:SystemDrive) `
-        -Label ("CHKDSK {0} (только чтение)" -f $env:SystemDrive) `
-        -OverallStart $startPercent `
-        -OverallEnd $completePercent
-
-    if ($r.ExitCodeKnown) {
-        Write-Log ("ExitCode: {0}" -f $r.ExitCode)
-    } else {
-        Write-Log 'ExitCode: UNKNOWN (process already ended; semantic result will be used)'
+    $ended=Get-Date
+    $finding=New-WinDiagChkdskResult $plan $volume $script:IsAdmin $started $ended $run $failure
+    $finding['Corroboration']=if($run){Get-WinDiagVolumeCorroboration $volume $started $ended}else{@{DirtyBit='UNKNOWN';Events=@();EventCoverage='NOT_RUN'}}
+    Update-WinDiagNtfsHistory $finding
+    $script:NtfsEvidence=$finding
+    if ($finding.Output) {
+        Write-Log 'Вывод Windows CHKDSK:'
+        $nativeLines=$finding.Output -split '[\r\n]+'
+        Write-Log (($nativeLines | Where-Object { $_ -notmatch '^\s*(?:Progress|Ход выполнения|Выполнено)\s*:\s*[\d.,% ;:/]+$' }) -join [Environment]::NewLine)
     }
-    Write-Log ("Duration: {0:n1} sec" -f $r.Duration.TotalSeconds)
-
-    $text = [string]$r.Text
-    $meaningful = Get-MeaningfulNativeLines -Text $text -MaxLines 18
-
-    if ($meaningful.Count -gt 0) {
-        Write-Log ''
-        Write-Log 'Ключевой итог CHKDSK:'
-        Write-Log ($meaningful -join [Environment]::NewLine)
+    $meta=[ordered]@{}
+    foreach($key in $finding.Keys) { if($key -ne 'Output'){$meta[$key]=$finding[$key]} }
+    Write-Log ($meta | ConvertTo-Json -Depth 12)
+    $nativeStatus=switch($finding.Status) {
+        'CLEAN' {'OK'}
+        'SCAN_FAILED' {'ERROR'}
+        {$_ -in @('SKIPPED','UNSUPPORTED')} {'SKIPPED';break}
+        'INCONCLUSIVE' {'UNKNOWN'}
+        default {'ATTENTION'}
     }
-
-    $healthy = (
-        $text -match 'Windows has scanned the file system and found no problems|не обнаружила проблем|не обнаружено проблем'
-    )
-
-    # v1.0: problems found AND repaired online are never plain OK
-    # (execution completed != diagnostic finding). Checked before the
-    # generic problem markers; "не обнаружила проблем" never matches here.
-    $repaired = (
-        $text -match 'fixed online|found problems and fixed them|has made corrections|made corrections to the file system|исправлены в оперативном режиме|были исправлены|внесла исправления|исправила проблемы'
-    )
-
-    $problem = (
-        $text -match 'must be fixed offline|will not fix|spotfix|found problems|found errors|обнаружила неполадки|обнаружены ошибки|найдены ошибки|в автономном режиме|не будут исправлены|обнаружила проблемы'
-    )
-
-    if ($repaired) {
-        $detail = 'ИСПРАВЛЕНО: CHKDSK обнаружил проблемы файловой системы и исправил их в оперативном режиме (FindingClass=REPAIRED).'
-        Write-Log ("Result: ATTENTION — {0}" -f $detail)
-        Add-Attention $detail
-        Set-CheckStatus -Key 'CHKDSK' -Status 'ATTENTION' -Detail $detail
-        Write-DiagResult -Status 'ATTENTION' -Message $detail
-    } elseif ($problem) {
-        $detail = 'CHKDSK сообщил о проблемах/исправлениях файловой системы.'
-        Write-Log ("Result: ATTENTION — {0}" -f $detail)
-        Add-Attention $detail
-        Set-CheckStatus -Key 'CHKDSK' -Status 'ATTENTION' -Detail $detail
-        Write-DiagResult -Status 'ATTENTION' -Message $detail
-    } elseif ($healthy) {
-        $detail = 'Windows проверила файловую систему и не обнаружила проблем.'
-        Write-Log ("Result: OK — {0}" -f $detail)
-        Set-CheckStatus -Key 'CHKDSK' -Status 'OK' -Detail $detail
-        Write-DiagResult -Status 'OK' -Message $detail
-    } elseif ($r.ExitCodeKnown -and $r.ExitCode -eq 0) {
-        $detail = 'CHKDSK завершился успешно; автоматических маркеров ошибки файловой системы не обнаружено.'
-        Write-Log ("Result: OK — {0}" -f $detail)
-        Set-CheckStatus -Key 'CHKDSK' -Status 'OK' -Detail $detail
-        Write-DiagResult -Status 'OK' -Message $detail
-    } elseif ($r.ExitCodeKnown -and $r.ExitCode -ne 0) {
-        $detail = "CHKDSK завершился с ExitCode {0}; итоговый текст не распознан." -f $r.ExitCode
-        Write-Log ("Result: ATTENTION — {0}" -f $detail)
-        Add-Attention $detail
-        Set-CheckStatus -Key 'CHKDSK' -Status 'ATTENTION' -Detail $detail
-        Write-DiagResult -Status 'ATTENTION' -Message $detail
-    } else {
-        $detail = 'Не удалось однозначно распознать итог CHKDSK.'
-        Write-Log ("Result: UNKNOWN — {0}" -f $detail)
-        Add-Attention $detail
-        Set-CheckStatus -Key 'CHKDSK' -Status 'UNKNOWN' -Detail $detail
-        Write-DiagResult -Status 'ATTENTION' -Message $detail
+    $detail='{0} [FindingClass={1}; Execution={2}; Mode={3}; Volume={4}]' -f (Get-WinDiagChkdskDetail $finding),$finding.Status,$finding.Execution,$finding.Mode,$drive
+    if ($nativeStatus -ne 'OK' -and $nativeStatus -ne 'SKIPPED') { Add-Attention $detail }
+    if ($finding.Counters.BadSectorKiB -gt 0) {
+        Add-Attention ('CHKDSK: повреждённые сектора, {0} КиБ по выводу Windows. Сверь SMART/NVMe.' -f $finding.Counters.BadSectorKiB)
     }
+    Write-Log ("Result: {0} — {1}" -f $nativeStatus,$detail)
+    Set-CheckStatus -Key 'CHKDSK' -Status $nativeStatus -Detail $detail
+    Write-DiagResult -Status $nativeStatus -Message $detail
 }
 
 if (-not $continue) { break Diagnostics }
@@ -3962,7 +3989,10 @@ Write-Log ('FindingsStatus : '+$findingsStatus)
 $jsonReport = [PSCustomObject][ordered]@{
     Tool='EXPC Diagnostic'; Version=$ScriptVersion; GeneratedAt=$EndTime.ToString('o'); StartedAt=$StartTime.ToString('o')
     ExecutionStatus=$executionStatus; CoverageStatus=$coverageStatus; FindingsStatus=$findingsStatus; CollectorVersion='1.5'; Steps=@($script:StepRuns); ApplicationGroups=@($script:ApplicationGroups); ApplicationEvents=@($script:ApplicationEvents); VssEvidence=$script:VssEvidence; DefenderEvidence=$script:DefenderEvidence; ServicingHistory=(Get-ServicingHistoryEvidence)
-    ReadOnly=$true; Company=$CompanyName; Station=$StationName; Computer=$ComputerName; Mode=$script:Mode
+    ReadOnly=(!$script:NtfsEvidence -or $script:NtfsEvidence.Mode -ne 'NTFS_ONLINE')
+    NtfsEvidence=$script:NtfsEvidence
+    A5DefenderStatus=$script:A5DefenderStatus
+    Company=$CompanyName; Station=$StationName; Computer=$ComputerName; Mode=$script:Mode
     Checks=@($script:Checks.GetEnumerator() | ForEach-Object { $_.Value }); Attention=@($script:Attention); TxtPath=$LogPath; JsonPath=$JsonPath
 }
 $jsonStream = [IO.File]::Open($JsonPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)

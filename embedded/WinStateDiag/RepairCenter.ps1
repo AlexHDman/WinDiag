@@ -52,11 +52,35 @@ function Decode-NativeBytes([byte[]]$Bytes){
  $sample=[Math]::Min($Bytes.Length,512);$odd=0
  for($i=1;$i -lt $sample;$i+=2){if($Bytes[$i] -le 4){$odd++}}
  if($sample -gt 16 -and $odd -gt $sample/4){return [Text.Encoding]::Unicode.GetString($Bytes)}
- try{$utf8=New-Object Text.UTF8Encoding($false,$true);return $utf8.GetString($Bytes).TrimStart([char]0xFEFF)}catch{return [Text.Encoding]::GetEncoding((Get-Culture).TextInfo.OEMCodePage).GetString($Bytes)}
+ try{
+  $utf8=New-Object Text.UTF8Encoding($false,$true)
+  return $utf8.GetString($Bytes).TrimStart([char]0xFEFF)
+ }catch{
+  $settings=(Get-Culture).TextInfo
+  $best=[Text.Encoding]::GetEncoding($settings.OEMCodePage).GetString($Bytes)
+  # Redirected Russian CHKDSK can produce ANSI output even under an OEM console.
+  # Require actual localized words before departing from the preferred OEM page.
+  $terms='(?i)\b(?:провер\p{L}*|файлов\p{L}*|систем\p{L}*|диск\p{L}*|проблем\p{L}*|ресурс\p{L}*|защит\p{L}*|загруз\p{L}*|перезагруз\p{L}*|том(?:а|е|ов)?|хранилищ\p{L}*|восстанов\p{L}*|длительност\p{L}*)\b'
+  $bestScore=[regex]::Matches($best,$terms).Count
+  foreach($codePage in @($settings.ANSICodePage,1251,866) | Select-Object -Unique) {
+   $candidate=[Text.Encoding]::GetEncoding($codePage).GetString($Bytes)
+   $score=[regex]::Matches($candidate,$terms).Count
+   if($score -gt $bestScore){$best=$candidate;$bestScore=$score}
+  }
+  return $best
+ }
 }
 # Results observed by these helpers are scoped to the selected object and action.
 function Write-RepairProgress([string]$Phase, $Percent=$null) {
- [Console]::WriteLine('WSD_REPAIR_PROGRESS '+(@{Phase=$Phase;Percent=$Percent}|ConvertTo-Json -Compress))
+ # Losing the GUI or its pipe is not permission to abandon servicing or a finally block.
+ try { [Console]::WriteLine('WSD_REPAIR_PROGRESS '+(@{Phase=$Phase;Percent=$Percent}|ConvertTo-Json -Compress)) } catch {}
+}
+function Send-RepairResult($Result) {
+ $line='WSD_REPAIR_CENTER '+($Result | ConvertTo-Json -Depth 12 -Compress)
+ if ($Operation -notin @('VolumeInventory','ProbeScheduled')) {
+  try {[IO.File]::WriteAllText((Join-Path $Evidence 'result.txt'), $line, [Text.UTF8Encoding]::new($false))}catch{}
+ }
+ $line
 }
 function Read-RepairTail([string]$Path) {
  $f=[IO.File]::Open($Path,'Open','Read','ReadWrite')
@@ -82,8 +106,21 @@ function Test-ScheduledAck([string]$Text) {
  $Text -match '(?i)(will be checked the next time|will be scheduled to run at the next|проверка (?:будет |этого тома )?выполнена при следующ|будет проверен[ао]? при следующ|проверка.{0,60}при следующ.{0,35}загруз.{0,40}запланирован)'
 }
 function Get-RepairVolumes {
- @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -OperationTimeoutSec 15 -ErrorAction Stop | ForEach-Object {
-  [pscustomobject]@{Drive=$_.DeviceID;FileSystem=$_.FileSystem;Size=[string]$_.Size;Free=[string]$_.FreeSpace;Label=$_.VolumeName;VolumeSerialNumber=[string]$_.VolumeSerialNumber}
+ $disks=@{};$partitions=@{};$media=@{};$dirty=@{};$encryption=@{}
+ try { foreach($volume in Get-CimInstance Win32_Volume -OperationTimeoutSec 6 -ErrorAction Stop){
+  if($volume.DriveLetter -and $null -ne $volume.DirtyBitSet){$dirty[[string]$volume.DriveLetter]=[string]$volume.DirtyBitSet}
+ } } catch {}
+ try { foreach($volume in Get-BitLockerVolume -ErrorAction Stop) {
+  if($volume.MountPoint){$encryption[[string]$volume.MountPoint]=[string]$volume.ProtectionStatus}
+ } } catch {}
+ try { foreach($disk in Get-Disk -ErrorAction Stop){ $disks[[int]$disk.Number]=$disk } } catch {}
+ try { foreach($p in Get-Partition -ErrorAction Stop){ if($p.DriveLetter -match '^[A-Z]$'){$partitions[[string]$p.DriveLetter]=$p.DiskNumber} } } catch {}
+ try { foreach($p in Get-PhysicalDisk -ErrorAction Stop){ if($p.UniqueId){$media[[string]$p.UniqueId]=[string]$p.MediaType} } } catch {}
+ @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2 OR DriveType=3' -OperationTimeoutSec 15 -ErrorAction Stop | ForEach-Object {
+  $letter=([string]$_.DeviceID).TrimEnd(':')
+  $disk=if($partitions.ContainsKey($letter)){$disks[[int]$partitions[$letter]]}
+  $kind=if($disk -and $disk.UniqueId){$media[[string]$disk.UniqueId]}
+  [pscustomobject]@{Drive=$_.DeviceID;FileSystem=$_.FileSystem;Size=[string]$_.Size;Free=[string]$_.FreeSpace;Label=$_.VolumeName;VolumeSerialNumber=[string]$_.VolumeSerialNumber;DriveType=[int]$_.DriveType;BusType=[string]$disk.BusType;MediaType=$kind;PhysicalModel=[string]$disk.FriendlyName;BitLocker=[string]$encryption[[string]$_.DeviceID];DirtyBit=[string]$dirty[[string]$_.DeviceID]}
  })
 }
 function Get-CleanupFootprint([string]$Path) {
@@ -156,6 +193,87 @@ function Assert-UpdateIdle {
   foreach($obj in @($installer,$session)){if($obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj)}}
  }
 }
+function Invoke-UpdateReset([string]$Kind) {
+ Assert-UpdateIdle
+ $before=Get-UpdateLocal
+ $before | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Evidence 'before-update.json') -Encoding UTF8
+ $roots=@('SoftwareDistribution\Download')
+ $names=@('wuauserv','bits')
+ if($Kind -in @('UpdateDeepCleanup','UpdateRepair')){$roots+='SoftwareDistribution\DataStore'}
+ if($Kind -eq 'UpdateRepair'){$roots+='System32\catroot2';$names+='cryptsvc'}
+ $targets=@(foreach($relative in $roots){
+  $path=Join-Path $env:windir $relative
+  foreach($parent in @($env:windir,(Split-Path -Parent $path))){
+   try{$item=Get-Item -LiteralPath $parent -Force -ErrorAction Stop}
+   catch{if($_.CategoryInfo.Category -eq 'ObjectNotFound'){continue};throw}
+   if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Подмена родительской папки Windows Update'}
+  }
+  try{$item=Get-Item -LiteralPath $path -Force -ErrorAction Stop}
+  catch{if($_.CategoryInfo.Category -eq 'ObjectNotFound'){continue};throw}
+  if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Подмена пути Windows Update'}
+  [pscustomobject]@{Path=$path;Backup=$path+'.WinDiag-'+[guid]::NewGuid().ToString('N')}
+ })
+ if(!$targets.Count){return @{Status='NO_CACHE';Local=$before;ReclaimedBytes='0'}}
+ $states=@(Get-Service -Name $names -ErrorAction Stop | Select-Object Name,Status)
+ if($states.Count -ne $names.Count -or ($states | Where-Object {$_.Status -notin @('Running','Stopped')})){throw 'Служба отсутствует или находится в переходном состоянии'}
+ $restore=[Collections.Generic.List[string]]::new()
+ $rollback=[Collections.Generic.List[string]]::new()
+ $backups=[Collections.Generic.List[object]]::new()
+ $stopped=[Collections.Generic.List[string]]::new()
+ $errorText=''
+ Write-RepairProgress 'TOOL'
+ try{
+  foreach($item in $states | Where-Object {$_.Status -eq 'Running'}){
+   $stopped.Add($item.Name)
+   Stop-Service -Name $item.Name -ErrorAction Stop
+   (Get-Service $item.Name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+  }
+  foreach($target in $targets){
+   if(Get-Service -Name $names -ErrorAction Stop | Where-Object {$_.Status -ne 'Stopped'}){throw 'Службы Windows Update возобновили работу'}
+   $item=Get-Item -LiteralPath $target.Path -Force -ErrorAction Stop
+   if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Целевой путь Windows Update изменился'}
+   Move-Item -LiteralPath $target.Path -Destination $target.Backup -ErrorAction Stop
+   $backups.Add($target)
+  }
+ }catch{
+  $errorText=$_.Exception.Message
+  for($j=$backups.Count-1;$j -ge 0;$j--){
+   $entry=$backups[$j]
+   try{
+    if(Test-Path -LiteralPath $entry.Path){throw 'Windows уже создала новую папку; резервная сохранена'}
+    Move-Item -LiteralPath $entry.Backup -Destination $entry.Path -ErrorAction Stop
+    $backups.RemoveAt($j)
+   }catch{$rollback.Add($entry.Path+': '+$_.Exception.Message)}
+  }
+ }finally{
+  Write-RepairProgress 'VERIFY'
+  for($j=$stopped.Count-1;$j -ge 0;$j--){
+   $name=$stopped[$j]
+   try{Start-Service -Name $name -ErrorAction Stop;(Get-Service $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))}
+   catch{$restore.Add($name+': '+$_.Exception.Message)}
+  }
+ }
+ $after=Get-UpdateLocal
+ foreach($item in $states){
+  $observed=@($after.Services | Where-Object {$_.Name -eq $item.Name})
+  if($observed.Count -ne 1 -or $observed[0].State -ne $item.Status){$restore.Add($item.Name+': исходное состояние не подтверждено')}
+ }
+ $status=if($rollback.Count -or $restore.Count){'PARTIAL'}elseif($errorText){'FAILED'}elseif($Kind -eq 'UpdateDeepCleanup'){'UPDATE_DEEP_CLEANED'}else{'CACHE_PRESERVED'}
+ $result=@{Status=$status;PreservedCache=if($backups.Count){$backups[0].Backup}else{''};PreservedPaths=@($backups.ToArray());BeforeCache=$before.Cache;Local=$after;ReclaimedBytes='0';Error=$errorText;RestoreErrors=@($restore.ToArray());RollbackErrors=@($rollback.ToArray());SearchStatus='NOT_RUN'}
+ if($Kind -eq 'UpdateRepair' -and $status -eq 'CACHE_PRESERVED'){
+  if (Test-RepairStopRequested) {
+   $result.Status='CANCELLED';$result.SearchStatus='CANCELLED';$result.CancelPhase='SERVICES_RESTORED'
+   return $result
+  }
+  Write-RepairProgress 'SEARCH'
+  try{
+   $search=Search-RepairUpdates
+   foreach($key in $search.Keys){$result[$key]=$search[$key]}
+   $result.Status=if($search.SearchStatus -eq 'SUCCEEDED' -and $after.Status -eq 'LOCAL_CHECKED'){'UPDATE_REPAIR_VERIFIED'}else{'PARTIAL'}
+  }catch{$result.Status='PARTIAL';$result.SearchStatus='FAILED';$result.SearchError=$_.Exception.Message;$result.SearchHResult='0x{0:X8}' -f $_.Exception.HResult}
+ }
+ return $result
+}
 function Get-RepairBootUtc {
  $boot=(Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop).LastBootUpTime
  if(!$boot){throw 'Не удалось установить время загрузки Windows'}
@@ -167,11 +285,16 @@ function Get-DiskScheduleScope($Volume) {
  if($last.Count -ne 1 -or !$last[0].RecordId){throw 'Не удалось определить исходную позицию журнала Application'}
  @{Drive=$Volume.DeviceID;VolumeSerialNumber=[string]$Volume.VolumeSerialNumber;BootUtc=(Get-RepairBootUtc).ToString('o');AfterRecordId=[long]$last[0].RecordId;RequestedUtc=[datetime]::UtcNow.ToString('o')}
 }
+function Convert-RepairUtc($Value) {
+ if($Value -is [datetime]){return $Value.ToUniversalTime()}
+ if($Value -is [datetimeoffset]){return $Value.UtcDateTime}
+ ([datetimeoffset]::Parse([string]$Value,[Globalization.CultureInfo]::InvariantCulture)).UtcDateTime
+}
 function Read-ScheduledDiskResult($expected) {
  if(!$expected -or $expected.Drive -notmatch '^[A-Z]:$' -or !$expected.VolumeSerialNumber -or !$expected.AfterRecordId){throw 'Отсутствует привязка операции CHKDSK'}
  $boot=Get-RepairBootUtc
- $previous=[datetimeoffset]::Parse([string]$expected.BootUtc).UtcDateTime
- $requested=[datetimeoffset]::Parse([string]$expected.RequestedUtc).UtcDateTime
+ $previous=Convert-RepairUtc $expected.BootUtc
+ $requested=Convert-RepairUtc $expected.RequestedUtc
  if($boot -le $previous){return @{Status='SCHEDULED';Detail='Windows ещё не перезагружалась';Drive=$expected.Drive}}
  $vol=Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='"+$expected.Drive+"'") -OperationTimeoutSec 10 -ErrorAction Stop
  if(!$vol -or [string]$vol.VolumeSerialNumber -ne [string]$expected.VolumeSerialNumber){return @{Status='SCHEDULE_UNVERIFIED';Detail='Том изменился или недоступен';Drive=$expected.Drive}}
@@ -221,13 +344,15 @@ function Is-BootRepairPending([string]$Drive,[string]$Serial) {
  }
  $false
 }
-function Native([string]$Name,[string[]]$Arguments,$Schedule=$null){
+function Native([string]$Name,[string[]]$Arguments,$Schedule=$null,[string]$ProgressPhase='TOOL'){
  $p=New-Object Diagnostics.Process
  $p.StartInfo.FileName=Join-Path ([Environment]::GetFolderPath('System')) $Name
  $p.StartInfo.Arguments=$Arguments -join ' '
+ $command=$Name+' '+$p.StartInfo.Arguments
  $p.StartInfo.UseShellExecute=$false;$p.StartInfo.CreateNoWindow=$true
  $p.StartInfo.RedirectStandardOutput=$true;$p.StartInfo.RedirectStandardError=$true;$p.StartInfo.RedirectStandardInput=$true
  $stage=[IO.Path]::GetFileNameWithoutExtension($Name)+'-'+[guid]::NewGuid().ToString('N')
+ $elapsed=[Diagnostics.Stopwatch]::StartNew()
  $outPath=Join-Path $Evidence ($stage+'-stdout.log');$errPath=Join-Path $Evidence ($stage+'-stderr.log')
  $outFile=[IO.FileStream]::new($outPath,'CreateNew','Write','Read',1,$true);$errFile=$null
  try {
@@ -255,7 +380,7 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null){
     $hits=[regex]::Matches($tail,'(?<!\d)(\d{1,3}(?:[.,]\d+)?)\s*%')
     if($hits.Count){
      $n=[double]::Parse($hits[$hits.Count-1].Groups[1].Value.Replace(',','.'),[Globalization.CultureInfo]::InvariantCulture)
-     if($n -ge 0 -and $n -le 100 -and $n -ne $lastPercent){Write-RepairProgress 'TOOL' $n;$lastPercent=$n}
+     if($n -ge 0 -and $n -le 100 -and $n -ne $lastPercent){Write-RepairProgress $ProgressPhase $n;$lastPercent=$n}
     }
    }
    if($Schedule -and !$answered -and $phaseTimer.Elapsed.TotalSeconds -ge 90){
@@ -266,7 +391,14 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null){
   [Threading.Tasks.Task]::WaitAll(@($outTask,$errTask))
   $outFile.Flush($true);$errFile.Flush($true);$code=$p.ExitCode
  } finally {$outFile.Dispose();if($errFile){$errFile.Dispose()};$p.Dispose()}
- # Raw streams are durable evidence. The UI/JSON receives a bounded readable excerpt.
+ if($Name -ieq 'chkdsk.exe' -and $Operation -eq 'CheckVolume') {
+  $out=Convert-WinDiagChkdskBytes ([IO.File]::ReadAllBytes($outPath))
+  $err=Convert-WinDiagChkdskBytes ([IO.File]::ReadAllBytes($errPath))
+  return [pscustomobject]@{ExitCode=$code;CaptureId=$stage;DurationSeconds=$elapsed.Elapsed.TotalSeconds
+   Command=$command;Stdout=$out.Text;Stderr=$err.Text;StdoutEncoding=$out.Encoding;StderrEncoding=$err.Encoding
+   Completed=$true;Decoded=($out.Valid -and $err.Valid)}
+ }
+ # Raw streams are durable evidence. Other tools retain their existing bounded excerpt.
  $text=''
  foreach($file in @($outPath,$errPath)){
   $stream=[IO.File]::Open($file,'Open','Read','ReadWrite')
@@ -279,33 +411,64 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null){
   }finally{$stream.Dispose()}
  }
 
- [pscustomobject]@{ExitCode=$code;Output=$text;RebootRequired=($code -in @(3010,1641));SchedulePrompt=($null -ne (Find-SchedulePrompt $text));Scheduled=($Schedule -and (Test-ScheduledAck $text))}
+ [pscustomobject]@{ExitCode=$code;Output=$text;Command=$command;DurationSeconds=$elapsed.Elapsed.TotalSeconds;RebootRequired=($code -in @(3010,1641));SchedulePrompt=($null -ne (Find-SchedulePrompt $text));Scheduled=($Schedule -and (Test-ScheduledAck $text))}
 }
 try {
- if($Operation -notin @('Analyze','AnalyzeProduct','AnalyzeInstaller','MsiInstall','UpdateCache','CheckVolume','RepairVolume','ScheduleVolume','ProbeScheduled','VolumeInventory','MsiRepair','MsiRemove','ComponentAnalysis','ComponentCleanup','ComponentResetBase','ThumbnailCleanup','CheckSfc','CheckDism','UpdateCheck','UpdateSearch','PreviousAnalysis','PreviousWindowsCleanup','VerifyPreviousWindows')){throw 'Неизвестная операция'}
- $mutating=$Operation -in @('MsiInstall','UpdateCache','RepairVolume','ScheduleVolume','MsiRepair','MsiRemove','ComponentCleanup','ComponentResetBase','ThumbnailCleanup')
+ if($Operation -notin @('Analyze','AnalyzeProduct','AnalyzeInstaller','MsiInstall','UpdateCache','UpdateDeepCleanup','UpdateRepair','CheckVolume','RepairVolume','ScheduleVolume','ProbeScheduled','VolumeInventory','MsiRepair','MsiRemove','ComponentAnalysis','ComponentCleanup','ComponentResetBase','ThumbnailCleanup','CheckSfc','CheckDism','UpdateCheck','UpdateSearch','PreviousAnalysis','PreviousWindowsCleanup','VerifyPreviousWindows','DismCheckHealth','DismSourceProbe','DismRestore','SfcVerifyFile','SfcRepairFile','SfcRestore','StabilizationCheck')){throw 'Неизвестная операция'}
+ $mutating=$Operation -in @('PreviousWindowsCleanup','MsiInstall','UpdateCache','UpdateDeepCleanup','UpdateRepair','RepairVolume','ScheduleVolume','MsiRepair','MsiRemove','ComponentCleanup','ComponentResetBase','ThumbnailCleanup','DismRestore','SfcRepairFile','SfcRestore')
  # Inventory/history require no servicing lock, while commands and checks share it.
  $lease=$null
- if($Operation -notin @('VolumeInventory','ProbeScheduled','PreviousAnalysis','PreviousWindowsCleanup','VerifyPreviousWindows')){
+ if($Operation -notin @('VolumeInventory','ProbeScheduled','PreviousAnalysis','VerifyPreviousWindows')){
   $lease=New-Object Threading.Mutex($false,'Global\EXPC.WinStateDiag.Servicing')
-  if(!$lease.WaitOne(0)){$lease.Dispose();throw 'Другой исполнитель Repair уже работает'}
+  try {$leaseHeld=$lease.WaitOne(0)}
+  catch [Threading.AbandonedMutexException] {
+   try {$lease.ReleaseMutex()} finally {$lease.Dispose()}
+   if($Operation -in @('ComponentResetBase','StabilizationCheck')){
+    Send-RepairResult (Save-StabilizationGate 'SERVICING_LOCK_UNCONFIRMED' $_.Exception.Message)
+    return
+   }
+   throw
+  }
+  if(!$leaseHeld){
+   $lease.Dispose()
+   if($Operation -in @('ComponentResetBase','StabilizationCheck')){
+    Send-RepairResult (Save-StabilizationGate 'WINDIAG_SERVICING_ACTIVE' '')
+    return
+   }
+   throw 'Другой исполнитель Repair уже работает'
+  }
  }
  try {
-  if($mutating){
+  if($mutating -and $Operation -ne "ComponentResetBase"){
    if(!(Test-RepairAdministrator)){throw 'Нужен запуск WinDiag с правами администратора через штатный UAC'}
    Assert-ServicingIdle ($Operation -in @("MsiInstall","MsiRemove","MsiRepair"))
   }
   $expected=if($ExpectedJSON){$ExpectedJSON|ConvertFrom-Json}else{$null}
   $result=$null
+  if (($mutating -or $Operation -eq 'CheckVolume') -and (Test-RepairStopRequested)) {
+   Send-RepairResult @{Status='CANCELLED'; CancelPhase='BEFORE_START'}
+   return
+  }
   Write-RepairProgress 'COLLECT'
   switch($Operation){
    'VolumeInventory' {
     $os=Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop
-    $result=@{Status='VOLUMES_READY';Volumes=@(Get-RepairVolumes);Workstation=([int]$os.ProductType -eq 1);Build=[int]$os.BuildNumber}
+    $result=@{Status='VOLUMES_READY';Volumes=@(Get-RepairVolumes);SystemDrive=[string]$os.SystemDrive;Workstation=([int]$os.ProductType -eq 1);Build=[int]$os.BuildNumber}
    }
-   {$_ -in @('CheckSfc','CheckDism')} {
+   'DismSourceProbe' {
+    $result=Invoke-RepairSource $expected.Source {
+     param($source,$candidate)
+     @{Status=if($source.Selected -or $source.Kind -eq 'WINDOWS_UPDATE'){'SOURCE_PROBED'}else{'SOURCE_REVIEW'};Source=$source;Detail=$source.Reason}
+    }
+   }
+   'DismRestore' {$result=Invoke-DismRestore $expected}
+   'StabilizationCheck' {$result=Invoke-StabilizationCheck}
+   {$_ -in @('SfcVerifyFile','SfcRepairFile','SfcRestore')} {
+    $result=Invoke-RepairSfc $Target ($Operation -ne 'SfcVerifyFile')
+   }
+   {$_ -in @('CheckSfc','CheckDism','DismCheckHealth')} {
     Write-RepairProgress 'TOOL'
-    $r=if($Operation -eq 'CheckSfc'){Native 'sfc.exe' @('/verifyonly')}else{Native 'dism.exe' @('/Online','/Cleanup-Image','/ScanHealth')}
+    $r=if($Operation -eq 'CheckSfc'){Native 'sfc.exe' @('/verifyonly')}else{Native 'dism.exe' @('/Online','/Cleanup-Image',$(if($Operation -eq 'DismCheckHealth'){'/CheckHealth'}else{'/ScanHealth'}))}
     $result=@{Status='SYSTEM_CHECK';Execution=$r}
    }
    {$_ -in @('UpdateCheck','UpdateSearch')} {
@@ -323,14 +486,23 @@ try {
    {$_ -in @('PreviousAnalysis','PreviousWindowsCleanup','VerifyPreviousWindows')} {
     $actual=Get-PreviousWindows
     $result=@{Status=if($actual.Status -eq 'UNKNOWN'){'PARTIAL'}else{'PREVIOUS_ANALYZED'};Previous=$actual}
-    if($Operation -eq 'PreviousWindowsCleanup'){
-     if($actual.Status -notin @('OBSERVED','PARTIAL')){throw 'Windows.old отсутствует или проверить его не удалось'}
-     $result.Status='AWAITING_WINDOWS_CLEANUP'
+    if($actual.Status -eq 'NOT_PRESENT' -and $Operation -ne 'VerifyPreviousWindows'){$result.Status='PREVIOUS_ABSENT'}
+    if($Operation -eq 'PreviousWindowsCleanup' -and $actual.Status -in @('OBSERVED','PARTIAL')){
+     if($env:SystemDrive -notmatch '^[A-Z]:$'){throw 'Системный том не определён'}
+     Write-RepairProgress 'TOOL'
+     $r=Native 'cleanmgr.exe' @('/autoclean','/d',$env:SystemDrive.TrimEnd(':'))
+     Write-RepairProgress 'VERIFY'
+     $remaining=Get-PreviousWindows
+     $delta=Compare-FreeSpace $actual.FreeBytes $remaining.FreeBytes
+     $result=@{
+      Status=if($r.RebootRequired){'REBOOT_REQUIRED'}elseif($r.ExitCode -ne 0){'FAILED'}elseif($remaining.Status -eq 'NOT_PRESENT' -and $delta -ne ''){'CLEANUP_VERIFIED'}else{'PARTIAL'}
+      Previous=$remaining;Before=$actual;Execution=$r;BeforeBytes=$actual.Bytes;FreeSpaceDelta=$delta
+     }
     }elseif($Operation -eq 'VerifyPreviousWindows'){
      if(!$expected -or !$expected.BeforePath -or $expected.BeforePath -ine $actual.Path){throw 'Нет сохранённой оценки этой операции Windows.old'}
-     $result.Status=if($actual.Status -eq 'NOT_PRESENT'){'CLEANUP_VERIFIED'}else{'PARTIAL'}
      $result.BeforeBytes=[string]$expected.BeforeBytes
      $result.FreeSpaceDelta=Compare-FreeSpace ([string]$expected.BeforeFree) $actual.FreeBytes
+     $result.Status=if($actual.Status -eq 'NOT_PRESENT' -and $result.FreeSpaceDelta -ne ''){'CLEANUP_VERIFIED'}else{'PARTIAL'}
     }
    }
    'ProbeScheduled' {$result=Read-ScheduledDiskResult $expected}
@@ -400,16 +572,46 @@ try {
     }catch{$errors.Add('Эскизы: '+$_.Exception.Message)}
     $result=@{CacheFiles=$cacheFiles;CacheSkipped=$cacheSkipped;Status=if($errors.Count -or $cacheSkipped -gt 0 -or @($cleanup|Where-Object {$_.Skipped -gt 0}).Count){'PARTIAL'}else{'ANALYZED'};Programs=$programs;Volumes=$volumes;UpdateErrors=$updates;Services=$services;Cleanup=$cleanup;Errors=@($errors.ToArray());Computer=$env:COMPUTERNAME;CollectedAt=(Get-Date).ToString('o')}
    }
-   {$_ -in @('CheckVolume','RepairVolume','ScheduleVolume')} {
+   'CheckVolume' {
+    if (!(Get-Command Get-WinDiagChkdskPlan -CommandType Function -ErrorAction SilentlyContinue)) {
+     . (Join-Path $PSScriptRoot 'NtfsDiagnostics.ps1')
+    }
+    $started=Get-Date
+    $admin=Test-RepairAdministrator
+    $volume=Get-WinDiagVolumeEvidence $Target
+    $plan=Get-WinDiagChkdskPlan $Target $volume $admin
+    $run=$null;$failure=''
+    if($plan.Status -eq 'READY') {
+     if($expected -and $expected.VolumeSerialNumber -and [string]$expected.VolumeSerialNumber -ne [string]$volume.VolumeSerialNumber){throw 'Том заменён после анализа; план устарел'}
+     if (Test-RepairStopRequested) {
+      $result=@{Status='CANCELLED';CancelPhase='BEFORE_CHKDSK'}
+      break
+     }
+     Write-RepairProgress 'TOOL'
+     try { $run=Native 'chkdsk.exe' $plan.Arguments } catch { $failure=$_.Exception.Message }
+    }
+    $ended=Get-Date
+    $finding=New-WinDiagChkdskResult $plan $volume $admin $started $ended $run $failure
+    $finding['Corroboration']=if($run){Get-WinDiagVolumeCorroboration $volume $started $ended}else{@{DirtyBit='UNKNOWN';Events=@();EventCoverage='NOT_RUN'}}
+    Update-WinDiagNtfsHistory $finding
+    $status=switch($finding.Status) {
+     'CLEAN' {'DISK_CLEAN'}
+     'REPAIRED_ONLINE' {'DISK_REPAIRED_ONLINE'}
+     {$_ -in @('REPAIR_REQUIRED','OFFLINE_REPAIR_REQUIRED')} {'PROBLEMS_FOUND';break}
+     'INCONCLUSIVE' {'DISK_UNKNOWN'}
+     'SCAN_FAILED' {'FAILED'}
+     default {$finding.Status}
+    }
+    $result=@{Status=$status;Before=@{DeviceID=$Target;VolumeSerialNumber=$volume.VolumeSerialNumber;FileSystem=$volume.FileSystem}
+     NtfsEvidence=$finding;Notice=(Get-WinDiagChkdskDetail $finding)}
+   }
+   {$_ -in @('RepairVolume','ScheduleVolume')} {
     if($Target -notmatch '^[A-Z]:$'){throw 'Некорректный том'}
     $v=Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='"+$Target+"'") -OperationTimeoutSec 12 -ErrorAction Stop
     if(!$v -or $v.DriveType -ne 3 -or $v.FileSystem -ne 'NTFS' -or !$v.VolumeSerialNumber){throw 'Нужен доступный локальный NTFS-том с подтверждённым идентификатором'}
     if($expected -and $expected.VolumeSerialNumber -and [string]$expected.VolumeSerialNumber -ne [string]$v.VolumeSerialNumber){throw 'Том заменён после анализа; план устарел'}
-    $args=@($Target)
-    if($Operation -ne 'CheckVolume'){
-     if(!$expected -or !$expected.VolumeSerialNumber){throw 'Нужна актуальная проверка этого тома перед ремонтом'}
-     $args+= '/spotfix'
-    }
+    if(!$expected -or !$expected.VolumeSerialNumber){throw 'Нужна актуальная проверка этого тома перед ремонтом'}
+    $args=@($Target,'/spotfix')
     $schedule=$null
     if($Operation -eq 'ScheduleVolume'){
      if(Is-BootRepairPending $Target ([string]$v.VolumeSerialNumber)){throw 'Для этого тома уже записано планирование CHKDSK на текущей загрузке'}
@@ -418,14 +620,13 @@ try {
     Write-RepairProgress 'TOOL'
     $r=Native 'chkdsk.exe' $args $schedule
     $verify=$null
-    if($Operation -ne 'CheckVolume' -and $r.ExitCode -in @(0,1) -and !$r.SchedulePrompt -and !$r.Scheduled) {
+    if($r.ExitCode -in @(0,1) -and !$r.SchedulePrompt -and !$r.Scheduled) {
      Write-RepairProgress 'VERIFY'
      $verify=Native 'chkdsk.exe' @($Target)
     }
     $status=if($r.Scheduled){'SCHEDULED'}elseif($r.SchedulePrompt){
      if($Operation -eq 'ScheduleVolume'){'SCHEDULE_UNVERIFIED'}else{'NEEDS_SCHEDULE'}
-    }elseif($Operation -eq 'CheckVolume' -and $r.ExitCode -in @(0,1,2)){'CHECK_COMPLETED'}
-    elseif($Operation -ne 'CheckVolume' -and $r.ExitCode -in @(0,1)){'COMPLETED_UNVERIFIED'}else{'FAILED'}
+    }elseif($r.ExitCode -in @(0,1)){'COMPLETED_UNVERIFIED'}else{'FAILED'}
     $result=@{Status=$status;Before=$v | Select-Object DeviceID,VolumeSerialNumber,FileSystem;Repair=$r;Verification=$verify;Schedule=if($r.Scheduled){$schedule}else{$null}}
    }
    {$_ -in @('MsiRepair','MsiRemove')} {
@@ -448,54 +649,68 @@ try {
     if(!$selected.Count -or $selected.Count -gt 128){throw 'Недопустимое количество объектов'}
     $selected | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'selected-files.json') -Encoding UTF8
     $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($thumbRoot));$freeBefore=$drive.AvailableFreeSpace
-    $deleted=[long]0;$done=0;$skipped=New-Object Collections.Generic.List[string]
+    $deleted=[long]0;$done=0;$skipped=New-Object Collections.Generic.List[string];$deletedFiles=New-Object Collections.Generic.List[object]
     foreach($file in $selected){try{
       $item=[WinDiagThumbnailCleanup]::Inspect($thumbRoot,[string]$file.Path,[string]$file.Hash,[string]$file.Identity,$true)
-      if($item.Deleted){$deleted+=$item.Bytes;$done++}
+      if($item.Deleted){$deleted+=$item.Bytes;$done++;$deletedFiles.Add(@{Path=$item.Path;Hash=$item.Hash;Identity=$item.Identity})}
      }catch{$skipped.Add([string]$file.Path+': '+$_.Exception.Message)}}
     $freeAfter=(New-Object IO.DriveInfo([IO.Path]::GetPathRoot($thumbRoot))).AvailableFreeSpace
-    $result=@{Status=if($skipped.Count){'PARTIAL'}else{'CLEANUP_COMPLETED'};Selected=$selected.Count;Deleted=$done;ProcessedBytes=[string]$deleted;FreeSpaceDelta=[string]($freeAfter-$freeBefore);Skipped=@($skipped.ToArray());Notice='Обработанные размеры и изменение свободного места независимы; параллельные записи Windows влияют на свободное место.'}
+    $result=@{Status=if($skipped.Count){'PARTIAL'}else{'CLEANUP_COMPLETED'};Selected=$selected.Count;Deleted=$done;DeletedFiles=@($deletedFiles.ToArray());ProcessedBytes=[string]$deleted;FreeSpaceDelta=[string]($freeAfter-$freeBefore);Skipped=@($skipped.ToArray());Notice='Обработанные размеры и изменение свободного места независимы; параллельные записи Windows влияют на свободное место.'}
    }
-   'UpdateCache' {
-    Assert-UpdateIdle
-    $before=Get-UpdateLocal
-    $before | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Evidence 'before-update.json') -Encoding UTF8
-    $states=@(Get-Service wuauserv,bits -ErrorAction Stop | Select-Object Name,Status)
-    if($states.Count -ne 2 -or ($states | Where-Object {$_.Status -notin @('Running','Stopped')})){throw 'Служба отсутствует или находится в переходном состоянии'}
-    $path=Join-Path $env:windir 'SoftwareDistribution\Download';$old=$path+'.WinDiag-'+[guid]::NewGuid().ToString('N')
-    $restore=[Collections.Generic.List[string]]::new()
-    $stopped=[Collections.Generic.List[string]]::new()
-    $errorText='';$moved=$false
-    if($before.Cache.Status -eq 'NOT_PRESENT'){$result=@{Status='NO_CACHE';Local=$before;ReclaimedBytes='0'};break}
+   {$_ -in @('UpdateCache','UpdateDeepCleanup','UpdateRepair')} {
+    $result=Invoke-UpdateReset $Operation
+   }
+   'ComponentResetBase' {
+    if (!$expected -or $expected.BackupConfirmed -isnot [bool] -or !$expected.BackupConfirmed -or
+        $expected.IrreversibleConfirmed -isnot [bool] -or !$expected.IrreversibleConfirmed) {
+     $result=Save-StabilizationGate 'RESETBASE_CONSENT_REQUIRED' ''
+     $result.Status='BLOCKED'
+     $result.Detail='RESETBASE_CONSENT_REQUIRED'
+     break
+    }
+    $preflight=Invoke-StabilizationCheck
+    if ($preflight.Status -ne 'STABILIZATION_READY') {
+     $result=$preflight
+     break
+    }
+    # Re-check the live servicing state after the potentially long integrity checks.
+    $fresh=Get-StabilizationReadiness
+    if (!$fresh.Ready) {
+     $result=Save-StabilizationGate $fresh.Reason $fresh.Error
+     $result.Readiness=$fresh
+     $result.Checks=$preflight.Checks
+     $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $result.SnapshotPath -Encoding UTF8 -ErrorAction Stop
+     break
+    }
+    if (Test-RepairStopRequested) {
+     $result=@{Status='CANCELLED';CancelPhase='BEFORE_RESETBASE';SnapshotPath=$preflight.SnapshotPath;Checks=$preflight.Checks}
+     break
+    }
+    $before=try{Get-RepairFreeSpace}catch{''}
     Write-RepairProgress 'TOOL'
-    try {
-     foreach($part in @($env:windir,(Split-Path $path),$path)){
-      $i=Get-Item -LiteralPath $part -Force -ErrorAction Stop
-      if(!$i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Подмена пути к кэшу; операция запрещена'}
-     }
-     foreach($item in $states | Where-Object {$_.Status -eq 'Running'}){
-      $stopped.Add($item.Name)
-      Stop-Service -Name $item.Name -ErrorAction Stop;(Get-Service $item.Name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
-     }
-     if(Get-Service wuauserv,bits | Where-Object {$_.Status -ne 'Stopped'}){throw 'Службы возобновили работу; кэш не перемещён'}
-     Move-Item -LiteralPath $path -Destination $old -ErrorAction Stop
-     $moved=$true
-    } catch {$errorText=$_.Exception.Message}
-    finally {
+    $run=Native 'dism.exe' @('/Online','/Cleanup-Image','/StartComponentCleanup','/ResetBase')
+    $after=try{Get-RepairFreeSpace}catch{''}
+    $verify=$null
+    $scan=$null
+    if (!$run.RebootRequired -and $run.ExitCode -eq 0) {
      Write-RepairProgress 'VERIFY'
-     for($j=$stopped.Count-1;$j -ge 0;$j--){
-      $name=$stopped[$j]
-      try{Start-Service $name -ErrorAction Stop;(Get-Service $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))}catch{$restore.Add($name+': '+$_.Exception.Message)}
+     $verify=Native 'dism.exe' @('/Online','/Cleanup-Image','/AnalyzeComponentStore') $null 'VERIFY'
+     if ($expected.VerifyAfter -eq $true) {
+      Write-RepairProgress 'SCAN_HEALTH'
+      $scan=Native 'dism.exe' @('/Online','/Cleanup-Image','/ScanHealth') $null 'SCAN_HEALTH'
      }
     }
-    $after=Get-UpdateLocal
-    $result=@{Status=if($restore.Count){'PARTIAL'}elseif(!$moved){'FAILED'}else{'CACHE_PRESERVED'};PreservedCache=if($moved){$old}else{''};BeforeCache=$before.Cache;Local=$after;ReclaimedBytes='0';Error=$errorText;RestoreErrors=@($restore.ToArray());SearchStatus='NOT_RUN'}
+    $status=if($run.RebootRequired -or ($verify -and $verify.RebootRequired) -or ($scan -and $scan.RebootRequired)){'REBOOT_REQUIRED'}
+      elseif($run.ExitCode -ne 0){'FAILED'}
+      elseif(!$verify -or !(Test-RepairComponentAnalysis $verify) -or ($scan -and !(Test-RepairHealthy $scan 'DISM'))){'VERIFICATION_FAILED'}
+      else{'CLEANUP_COMPLETED'}
+    $result=@{Status=$status;Execution=$run;Verification=$verify;VerificationScanHealth=$scan;
+      BeforeFree=$before;AfterFree=$after;FreeSpaceDelta=Compare-FreeSpace $before $after;SnapshotPath=$preflight.SnapshotPath;Checks=$preflight.Checks}
    }
-   {$_ -in @('ComponentAnalysis','ComponentCleanup','ComponentResetBase')} {
+   {$_ -in @('ComponentAnalysis','ComponentCleanup')} {
     $cleanup=$Operation -ne 'ComponentAnalysis'
     $before=if($cleanup){try{Get-RepairFreeSpace}catch{''}}else{''}
     $args=@('/Online','/Cleanup-Image',$(if($cleanup){'/StartComponentCleanup'}else{'/AnalyzeComponentStore'}))
-    if($Operation -eq 'ComponentResetBase'){$args+='/ResetBase'}
     Write-RepairProgress 'TOOL'
     $r=Native 'dism.exe' $args
     $verify=$null
@@ -507,8 +722,13 @@ try {
     $result=@{Status=if($r.RebootRequired){'REBOOT_REQUIRED'}elseif($r.ExitCode -ne 0){'FAILED'}elseif(!$cleanup){'COMPONENT_ANALYZED'}elseif($verify.ExitCode -eq 0){'CLEANUP_COMPLETED'}else{'PARTIAL'};Execution=$r;Verification=$verify;FreeSpaceDelta=Compare-FreeSpace $before $after}
    }
   }
-  'WSD_REPAIR_CENTER '+($result | ConvertTo-Json -Depth 10 -Compress)
+  Send-RepairResult $result
  }finally{if($lease){try{$lease.ReleaseMutex()}finally{$lease.Dispose()}}}
 }catch{
- 'WSD_REPAIR_CENTER '+(@{Status='FAILED';Error=$_.Exception.Message}|ConvertTo-Json -Compress)
+ $errorText=$_.Exception.Message
+ if($Operation -in @('ComponentResetBase','StabilizationCheck') -and !$result -and !$leaseHeld) {
+  Send-RepairResult (Save-StabilizationGate 'SERVICING_LOCK_UNCONFIRMED' $errorText)
+ }else{
+  Send-RepairResult @{Status='FAILED';Error=$errorText}
+ }
 }

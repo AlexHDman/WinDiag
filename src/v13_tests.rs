@@ -26,10 +26,10 @@ fn v3_additive_report_preserves_unknown_repair_and_version() {
     files.push(EvidenceFile::new("Hardware_synthetic.json",br#"{"Cpu":{"Models":["TEST CPU"]},"Ram":{"Total":"32 GB"},"Storage":{"Disks":[{"Model":"TEST SSD"}]}}"#.to_vec()));
     let reports = report_v3::build(&context(), &files).unwrap();
     let text = String::from_utf8_lossy(&reports[0].bytes);
-    assert!(text.contains("WinDiag: 1.27\n"));
+    assert!(text.contains(&format!("WinDiag: {}\n", crate::APP_VERSION)));
     assert!(text.contains("UNKNOWN"));
     assert!(text.contains("FAILED"));
-    assert!(!text.contains("1.27.0"));
+    assert!(!text.contains(env!("CARGO_PKG_VERSION")));
     let v = json::parse(&String::from_utf8_lossy(&reports[1].bytes)).unwrap();
     assert_eq!(v.get("service_closed"), Some(&Value::Bool(false)));
     assert!(text.contains("TEST CPU"));
@@ -55,8 +55,8 @@ fn incomplete_history_is_partial_not_an_incident_or_resolution() {
 }
 #[test]
 fn public_version_contract() {
-    assert_eq!(crate::APP_VERSION, "1.27");
-    assert_eq!(crate::manifest::PRODUCER_VERSION, "1.27");
+    assert_eq!(crate::APP_VERSION, "1.44");
+    assert_eq!(crate::manifest::PRODUCER_VERSION, crate::APP_VERSION);
     assert_eq!(crate::APP_VERSION.split('.').count(), 2);
 }
 #[test]

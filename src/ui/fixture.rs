@@ -88,8 +88,13 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
 
     DashboardVm {
         bios: BiosVm::default(),
+        drives: Default::default(),
         ai_export_enabled: true,
+        markdown_ready: true,
+        session_zip_ready: true,
+        session_zip_busy: false,
         ai_export_busy: false,
+        drivers_fraction: None,
         drivers_progress: String::new(),
         lang,
         controls_enabled: true,
@@ -184,6 +189,8 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
                 capacity: "1 TB (931 GB)".into(),
                 interface: "NVMe".into(),
                 serial: Some("S7PZNX0R123456B".into()),
+                free_bytes: None,
+                block_reason: None,
                 is_system: true,
                 has_target: true,
             },
@@ -194,6 +201,8 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
                 capacity: "1 TB".into(),
                 interface: "NVMe".into(),
                 serial: Some("NT2024081900001".into()),
+                free_bytes: None,
+                block_reason: None,
                 is_system: false,
                 has_target: true,
             },
@@ -204,6 +213,8 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
                 capacity: "2 TB".into(),
                 interface: "NVMe".into(),
                 serial: None,
+                free_bytes: None,
+                block_reason: None,
                 is_system: false,
                 has_target: true,
             },
@@ -228,7 +239,11 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
         time: 0.0,
         animate: false,
         page: Page::Diagnostics,
+
+        shell_hint: None,
         crash: CrashVm {
+            overview: crate::dump_manager::Counters::default(),
+            recent: Vec::new(),
             headline: d.crash_none.into(),
             tone: Tone::Success,
             counts: d
@@ -236,10 +251,7 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
                 .replace("{s}", "0")
                 .replace("{b}", "0")
                 .replace("{d}", "0"),
-            debugger: d.crash_dbg_missing.into(),
-            debugger_tone: Tone::Warning,
-            debugger_installed: false,
-            debugger_missing: true,
+            analyzer: super::vm::AnalyzerButtonVm::Missing,
             busy: false,
             can_analyze: false,
             has_details: true,
@@ -251,6 +263,7 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
         sensors: SensorsVm {
             hardware: Default::default(),
             aida: None,
+            highlights: (0., 0.),
             cooling: Vec::new(),
             board_voltages: Vec::new(),
             dimm_temperatures: Vec::new(),
@@ -369,6 +382,7 @@ fn master_drivers(lang: Language) -> DriversVm {
             d.driver_alert_warning_fmt.replace("{warnings}", "4"),
             d.driver_alert_warning_note.into(),
         )),
+        audit_summary: None,
         ok_line: String::new(),
     }
 }

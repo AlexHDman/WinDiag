@@ -310,7 +310,15 @@ fn post(
 pub fn worker() -> i32 {
     let mut stdout = std::io::stdout().lock();
     let result = (|| {
-        let (body, choice) = read_request(std::io::stdin().lock())?;
+        use std::io::BufRead;
+        let mut input = std::io::stdin().lock();
+        let mut proof = String::new();
+        let valid = (&mut input).take(8193).read_line(&mut proof).is_ok()
+            && crate::access::validate_worker(proof.trim_end(), "ai-analysis", None);
+        if !valid {
+            return Err(Error::Worker);
+        }
+        let (body, choice) = read_request(input)?;
         let j = Json::parse(&body).map_err(|_| Error::InvalidResponse)?;
         if !valid_model(string(&j, "model"))
             || string(&j, "instructions") != INSTRUCTIONS
@@ -519,7 +527,12 @@ pub(crate) fn execute(request: SendRequest) -> Result<Analysis, Error> {
     let output = process(
         &exe,
         &["--ai-analysis-worker"],
-        |pipe| write_request(pipe, &body, key),
+        |pipe| {
+            let ticket = crate::access::issue_worker("ai-analysis")
+                .map_err(|_| std::io::Error::other("Owner authorization required"))?;
+            writeln!(pipe, "{ticket}")?;
+            write_request(pipe, &body, key)
+        },
         &cancel,
         Duration::from_secs(135),
         Some(progress),

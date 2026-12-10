@@ -64,20 +64,24 @@ pub fn run_capture(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, RunEr
     let Some(mut stdout) = guard.child_mut().stdout.take() else {
         return Err(RunError::Io("no stdout".into()));
     };
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+        let result = stdout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(result);
     });
     let never = std::sync::atomic::AtomicBool::new(false);
-    match guard.wait_or_cancel(&never, Some(timeout)) {
-        Ok(_) => Ok(reader.join().unwrap_or_default()),
-        Err(crate::engine::WaitEnd::TimedOut) => {
-            // Whatever was printed before the kill is still useful evidence.
-            let _ = reader.join();
-            Err(RunError::TimedOut)
+    let waited = guard.wait_or_cancel(&never, Some(timeout));
+    drop(guard);
+    match waited {
+        Ok(_) => rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| RunError::Io("diagnostic stdout did not close".into()))?
+            .map_err(|e| RunError::Io(e.to_string())),
+        Err(crate::engine::WaitEnd::TimedOut) => Err(RunError::TimedOut),
+        Err(crate::engine::WaitEnd::Cancelled) => {
+            Err(RunError::Io("cancelled during shutdown".into()))
         }
-        Err(crate::engine::WaitEnd::Cancelled) => Err(RunError::TimedOut),
         Err(crate::engine::WaitEnd::Io(e)) => Err(RunError::Io(e.to_string())),
     }
 }
@@ -88,11 +92,30 @@ pub fn run_capture(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, RunEr
 /// cdb analysis and the WinDbg installer (no invented percentages). Returns
 /// the complete captured text; on a timeout the partial text is returned
 /// with `timed_out = true`.
+#[cfg(test)]
 pub fn run_capture_observed(
+    cmd: Command,
+    timeout: Duration,
+    observer: impl FnMut(&str) + Send + 'static,
+) -> Result<(String, bool), RunError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (text, exit) = run_capture_observed_controlled(cmd, timeout, &cancel, observer)?;
+    Ok((text, !matches!(exit, CaptureExit::Exited(_))))
+}
+
+#[derive(Debug)]
+pub(crate) enum CaptureExit {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+pub(crate) fn run_capture_observed_controlled(
     mut cmd: Command,
     timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
     mut observer: impl FnMut(&str) + Send + 'static,
-) -> Result<(String, bool), RunError> {
+) -> Result<(String, CaptureExit), RunError> {
     use std::io::BufRead;
     use std::sync::{Arc, Mutex};
     cmd.stdin(Stdio::null())
@@ -110,19 +133,24 @@ pub fn run_capture_observed(
             let mut reader = std::io::BufReader::new(pipe);
             let mut buf = Vec::new();
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        // winget redraws its progress bar with CR only.
-                        for part in String::from_utf8_lossy(&buf).split('\r') {
-                            let line = part.trim_end_matches(['\n', '\r']);
-                            if !line.trim().is_empty() && tx.send(line.to_string()).is_err() {
-                                return;
-                            }
-                        }
+                let chunk = match reader.fill_buf() {
+                    Ok(chunk) if !chunk.is_empty() => chunk,
+                    _ => break,
+                };
+                // Winget can redraw a progress line with only a carriage return.
+                let delimiter = chunk.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+                let count = delimiter.map_or(chunk.len(), |index| index + 1);
+                buf.extend_from_slice(&chunk[..count]);
+                reader.consume(count);
+                if delimiter.is_some() {
+                    if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                        return;
                     }
+                    buf.clear();
                 }
+            }
+            if !buf.is_empty() {
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
             }
         })
     };
@@ -137,16 +165,17 @@ pub fn run_capture_observed(
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         for line in rx {
-            observer(&line);
+            let message = line.trim_end_matches(['\r', '\n']);
+            if !message.trim().is_empty() {
+                observer(message);
+            }
             if let Ok(mut t) = collected.lock() {
                 t.push_str(&line);
-                t.push('\n');
             }
         }
         let _ = done_tx.send(());
     });
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let end = guard.wait_or_cancel(&never, Some(timeout));
+    let end = guard.wait_or_cancel(cancel, Some(timeout));
     drop(guard);
     // A grandchild that inherited the pipe must never block us: the drain
     // of the remaining output is bounded.
@@ -154,10 +183,9 @@ pub fn run_capture_observed(
     drop(readers);
     let out = text.lock().map(|t| t.clone()).unwrap_or_default();
     match end {
-        Ok(_) => Ok((out, false)),
-        Err(crate::engine::WaitEnd::TimedOut) | Err(crate::engine::WaitEnd::Cancelled) => {
-            Ok((out, true))
-        }
+        Ok(status) => Ok((out, CaptureExit::Exited(status))),
+        Err(crate::engine::WaitEnd::TimedOut) => Ok((out, CaptureExit::TimedOut)),
+        Err(crate::engine::WaitEnd::Cancelled) => Ok((out, CaptureExit::Cancelled)),
         Err(crate::engine::WaitEnd::Io(e)) => Err(RunError::Io(e.to_string())),
     }
 }
@@ -357,6 +385,31 @@ mod tests {
             assert!(got.iter().any(|l| l == want), "{got:?}");
             assert!(text.contains(want));
         }
+    }
+
+    #[test]
+    fn observed_capture_delivers_carriage_return_progress_before_the_next_line() {
+        let Some(host) = test_host() else { return };
+        let mut command = Command::new(host);
+        command.args([
+            "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::Write('first' + [char]13); [Console]::Out.Flush(); Start-Sleep -Milliseconds 1600; [Console]::WriteLine('last')",
+        ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out, timed_out) =
+            run_capture_observed(command, Duration::from_secs(30), move |line| {
+                let _ = tx.send((line.to_owned(), std::time::Instant::now()));
+            })
+            .unwrap();
+        assert!(!timed_out);
+        let (first, at_first) = rx.try_recv().unwrap();
+        let (last, at_last) = rx.try_recv().unwrap();
+        assert_eq!((first.as_str(), last.as_str()), ("first", "last"));
+        assert!(
+            at_last.duration_since(at_first) >= Duration::from_millis(900),
+            "{out:?}"
+        );
+        assert!(out.contains("first\rlast"));
     }
 
     #[test]

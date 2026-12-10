@@ -5,10 +5,12 @@
 pub mod capture;
 pub mod cpu_benchmark;
 pub mod dashboard;
+pub(crate) mod dialog;
 pub mod fixture;
 pub mod fonts;
 pub mod pages;
 pub mod paint;
+pub(crate) mod satin;
 pub mod sysinfo;
 pub mod tokens;
 pub mod vm;
@@ -23,3 +25,5 @@ pub fn fit_pixels_per_point(physical_w: f32, physical_h: f32) -> f32 {
 
 /// Lowest scale before the canvas starts scrolling instead of shrinking.
 pub const MIN_PIXELS_PER_POINT: f32 = 0.6;
+
+pub(crate) mod spectrum;

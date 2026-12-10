@@ -33,24 +33,29 @@ fn checked(status: i32) -> io::Result<()> {
         Ok(())
     }
 }
-pub fn sha256(mut input: impl Read) -> io::Result<String> {
-    let mut alg = std::ptr::null_mut();
-    let mut hash = std::ptr::null_mut();
-    let name: Vec<u16> = "SHA256\0".encode_utf16().collect();
-    // SAFETY: valid out-pointers; CNG-owned hash object is destroyed before its provider.
-    unsafe {
-        checked(BCryptOpenAlgorithmProvider(
-            &mut alg,
-            name.as_ptr(),
-            std::ptr::null(),
-            0,
-        ))?;
-    }
-    let result = (|| {
+pub(crate) struct Sha256 {
+    algorithm: Handle,
+    hash: Handle,
+}
+
+impl Sha256 {
+    pub(crate) fn new() -> io::Result<Self> {
+        let mut state = Self {
+            algorithm: std::ptr::null_mut(),
+            hash: std::ptr::null_mut(),
+        };
+        let name: Vec<u16> = "SHA256\0".encode_utf16().collect();
+        // CNG owns the hash object. Drop destroys it before closing the provider.
         unsafe {
+            checked(BCryptOpenAlgorithmProvider(
+                &mut state.algorithm,
+                name.as_ptr(),
+                std::ptr::null(),
+                0,
+            ))?;
             checked(BCryptCreateHash(
-                alg,
-                &mut hash,
+                state.algorithm,
+                &mut state.hash,
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
@@ -58,29 +63,53 @@ pub fn sha256(mut input: impl Read) -> io::Result<String> {
                 0,
             ))?;
         }
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = input.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            unsafe {
-                checked(BCryptHashData(hash, buffer.as_ptr(), n as u32, 0))?;
-            }
-        }
-        let mut digest = [0u8; 32];
-        unsafe {
-            checked(BCryptFinishHash(hash, digest.as_mut_ptr(), 32, 0))?;
-        }
-        Ok(digest.iter().map(|b| format!("{b:02X}")).collect())
-    })();
-    unsafe {
-        if !hash.is_null() {
-            BCryptDestroyHash(hash);
-        }
-        BCryptCloseAlgorithmProvider(alg, 0);
+        Ok(state)
     }
-    result
+
+    pub(crate) fn update(&mut self, data: &[u8]) -> io::Result<()> {
+        for chunk in data.chunks(u32::MAX as usize) {
+            unsafe {
+                checked(BCryptHashData(
+                    self.hash,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    0,
+                ))?
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> io::Result<String> {
+        let mut digest = [0u8; 32];
+        unsafe { checked(BCryptFinishHash(self.hash, digest.as_mut_ptr(), 32, 0))? };
+        Ok(digest.iter().map(|byte| format!("{byte:02X}")).collect())
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hash.is_null() {
+                BCryptDestroyHash(self.hash);
+            }
+            if !self.algorithm.is_null() {
+                BCryptCloseAlgorithmProvider(self.algorithm, 0);
+            }
+        }
+    }
+}
+
+pub fn sha256(mut input: impl Read) -> io::Result<String> {
+    let mut digest = Sha256::new()?;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return digest.finish();
+        }
+        digest.update(&buffer[..n])?;
+    }
 }
 #[cfg(test)]
 mod tests {

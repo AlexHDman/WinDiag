@@ -28,10 +28,12 @@ impl DumpAnalysis {
         let date = event
             .map_or(self.dump.modified.as_str(), |b| b.time.as_str())
             .replace('T', " ");
-        let confirmed = code.is_some();
+        let black_screen_capture = code == Some(0x1B8);
+        let confirmed = code.is_some() && !black_screen_capture;
         let conflict = data_conflicts(self);
         let symbols_incomplete = self.parsed.symbol_status() != SymbolStatus::Ok;
         let driver = if self.status == AnalysisStatus::Completed
+            && !black_screen_capture
             && !conflict
             && !symbols_incomplete
             && matches!(self.confidence, Confidence::High | Confidence::Medium)
@@ -42,6 +44,11 @@ impl DumpAnalysis {
             None
         };
         let description = match code {
+            // Microsoft documents 0x1B8 as VIDEO_MINIPORT_BLACK_SCREEN_LIVEDUMP.
+            Some(0x1B8) => choose(
+                "Windows сохранила живой дамп графической подсистемы для сценария чёрного экрана. Код 0x1B8 фиксирует тип дампа.",
+                "Windows captured a graphics live dump for a black-screen scenario. Code 0x1B8 identifies the dump type.",
+            ),
             Some(0x133) => match if conflict {
                 None
             } else {
@@ -99,7 +106,11 @@ impl DumpAnalysis {
             facts.push(choose("Сбой подтверждён", "Crash confirmed").into());
         }
         if let Some(code) = code {
-            facts.push(format!("BugCheck 0x{code:X}"));
+            facts.push(if black_screen_capture {
+                format!("LiveKernelEvent 0x{code:X}")
+            } else {
+                format!("BugCheck 0x{code:X}")
+            });
         }
         if event.is_none() && !date.is_empty() {
             facts.push(
@@ -153,7 +164,12 @@ impl DumpAnalysis {
             .into()
         };
         let mut limits = vec![];
-        if symbols_incomplete {
+        if self.parsed.symbol_status() == SymbolStatus::Failed {
+            limits.push(choose(
+                "Отладчик не подтвердил символы ядра. nt_wrong_symbols обозначает ограничение разбора, виновный модуль по этому признаку определить нельзя.",
+                "The debugger could not verify kernel symbols. nt_wrong_symbols is an analysis limitation and does not identify a failing module.",
+            ).into());
+        } else if symbols_incomplete {
             limits.push(choose("В анализе неполные символы.", "Symbols are incomplete.").into());
         }
         if conflict {
@@ -173,6 +189,13 @@ impl DumpAnalysis {
             )),
             AnalysisStatus::TimedOut => limits
                 .push(choose("cdb не завершился за отведённое время.", "cdb timed out.").into()),
+            AnalysisStatus::Cancelled => limits.push(
+                choose(
+                    "Анализ остановлен. Доступен частичный результат.",
+                    "Analysis stopped. Partial results are available.",
+                )
+                .into(),
+            ),
             AnalysisStatus::NotRun => {
                 limits.push(choose("Анализ ещё не выполнен.", "The analysis has not run.").into())
             }
@@ -323,6 +346,7 @@ mod tests {
             },
             event.map(|(code, params)| BugcheckEvent {
                 time: "2026-11-23T23:36:00".into(),
+                boot: String::new(),
                 source: BugcheckSource::Wer1001,
                 code,
                 params,
@@ -332,6 +356,23 @@ mod tests {
             raw.into(),
             None,
         )
+    }
+
+    #[test]
+    fn graphics_live_dump_with_wrong_symbols_does_not_assign_a_driver_or_confirm_bsod() {
+        let dump = analyzed(
+            "VIDEO_MINIPORT_BLACK_SCREEN_LIVEDUMP (1b8)\nBUGCHECK_CODE: 1b8\nMODULE_NAME: nt_wrong_symbols\nFAILURE_BUCKET_ID: WRONG_SYMBOLS_X64_nt_wrong_symbols",
+            None,
+            AnalysisStatus::Completed,
+        );
+        assert_eq!(dump.parsed.symbol_status(), SymbolStatus::Failed);
+        for ru in [true, false] {
+            let output = dump.explain(ru);
+            assert!(output.happened.contains("0x1B8"));
+            assert!(!output.confirmed);
+            assert!(output.driver.is_none());
+            assert!(output.limits.iter().any(|v| v.contains("nt_wrong_symbols")));
+        }
     }
 
     #[test]

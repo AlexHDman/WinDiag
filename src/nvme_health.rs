@@ -439,6 +439,7 @@ pub fn route(bus_type: &str) -> HealthRoute {
 pub struct StorageReliability {
     pub temperature_c: Option<f64>,
     pub wear_percent: Option<f64>,
+    pub reported_wear_percent: Option<f64>,
     pub power_on_hours: Option<f64>,
     pub read_errors_total: Option<f64>,
     pub read_errors_uncorrected: Option<f64>,
@@ -452,18 +453,37 @@ impl StorageReliability {
     }
 }
 
-/// Read-only Windows Storage Reliability reader for `PhysicalDrive{N}`.
-pub fn reliability_ps1(index: u32) -> String {
+/// Match the physical Storage Management object by exact, unique serial.
+/// DeviceId from Get-PhysicalDisk is not the Win32 PhysicalDrive index.
+fn reliability_ps1(disks: &[PhysicalDiskInfo]) -> String {
+    let requested = disks.iter()
+        .filter(|disk| !disk.serial.trim().is_empty())
+        .map(|disk| serde_json::json!({"index": disk.index, "serial": disk.serial.trim(), "bytes": disk.size_bytes}))
+        .collect::<Vec<_>>();
+    let input = serde_json::json!({"targets": requested})
+        .to_string()
+        .replace('\'', "''");
     format!(
-        r#"$ErrorActionPreference = 'Continue'
-$r = $null
+        r#"$ErrorActionPreference = 'Stop'
+$requests = (ConvertFrom-Json -InputObject '{input}').targets
 try {{
-    $d = Get-PhysicalDisk -ErrorAction Stop | Where-Object {{ [string]$_.DeviceId -eq '{index}' }} | Select-Object -First 1
-    if ($d) {{ $r = $d | Get-StorageReliabilityCounter -ErrorAction Stop }}
+    $physical = @(Get-PhysicalDisk -ErrorAction Stop)
+    $win32 = @(Get-CimInstance -ClassName Win32_DiskDrive -OperationTimeoutSec 5 -ErrorAction Stop)
+    foreach ($request in $requests) {{
+        $drive = @($win32 | Where-Object {{ $_.Index -eq $request.index -and ([string]$_.SerialNumber).Trim() -eq $request.serial }})
+        if ($drive.Count -ne 1) {{ continue }}
+        $matches = @($physical | Where-Object {{
+            ([string]$_.SerialNumber).Trim() -eq $request.serial -and
+                (!$request.bytes -or !$_.Size -or [uint64]$_.Size -eq [uint64]$request.bytes)
+        }})
+        if ($matches.Count -ne 1) {{ continue }}
+        try {{ $counter = @($matches[0] | Get-StorageReliabilityCounter -ErrorAction Stop) }} catch {{ continue }}
+        if ($counter.Count -ne 1) {{ continue }}
+        $o = [ordered]@{{ index=$request.index }}
+        foreach ($k in @('Temperature','Wear','PowerOnHours','ReadErrorsTotal','ReadErrorsUncorrected','WriteErrorsTotal','WriteErrorsUncorrected')) {{ $o[$k] = $counter[0].$k }}
+        Write-Output ('WSD_REL ' + (ConvertTo-Json -InputObject ([PSCustomObject]$o) -Compress))
+    }}
 }} catch {{ }}
-$o = [ordered]@{{}}
-if ($r) {{ foreach ($k in @('Temperature','Wear','PowerOnHours','ReadErrorsTotal','ReadErrorsUncorrected','WriteErrorsTotal','WriteErrorsUncorrected')) {{ $o[$k] = $r.$k }} }}
-Write-Output ('WSD_REL ' + (ConvertTo-Json -InputObject ([PSCustomObject]$o) -Compress))
 "#
     )
 }
@@ -482,6 +502,7 @@ pub fn parse_reliability(stdout: &str) -> Option<StorageReliability> {
         // drives that do not report wear at all — 0 is not "0 % worn".
         // Only a positive value is a reading; otherwise "no reliable data".
         wear_percent: pos(n("Wear")),
+        reported_wear_percent: n("Wear").filter(|wear| wear.is_finite() && *wear >= 0.0),
         power_on_hours: pos(n("PowerOnHours")),
         read_errors_total: n("ReadErrorsTotal"),
         read_errors_uncorrected: n("ReadErrorsUncorrected"),
@@ -490,17 +511,41 @@ pub fn parse_reliability(stdout: &str) -> Option<StorageReliability> {
     })
 }
 
-/// Reads the Storage Reliability counters of `PhysicalDrive{index}`
-/// (read-only `Get-StorageReliabilityCounter`). `None` when the host could
-/// not run or produced no result; an empty record means "no data".
-pub fn read_reliability(host: &str, index: u32) -> Option<StorageReliability> {
+/// One bounded Windows counter collection for the requested native devices.
+pub fn read_reliability(
+    host: &str,
+    disks: &[PhysicalDiskInfo],
+) -> std::collections::BTreeMap<u32, StorageReliability> {
+    if !disks.iter().any(|disk| !disk.serial.trim().is_empty()) {
+        return Default::default();
+    }
     let out = crate::ps_exec::run_powershell(
         host,
-        &reliability_ps1(index),
-        std::time::Duration::from_secs(60),
-    )
-    .ok()?;
-    parse_reliability(&out)
+        &reliability_ps1(disks),
+        std::time::Duration::from_secs(12),
+    );
+    let Ok(out) = out else {
+        return Default::default();
+    };
+    out.lines()
+        .filter_map(|line| {
+            let record = json::parse(line.trim().strip_prefix("WSD_REL ")?)?;
+            let json::Value::Num(index) = record.get("index")? else {
+                return None;
+            };
+            let id = *index as u32;
+            disks
+                .iter()
+                .any(|disk| disk.index == id && f64::from(id) == *index)
+                .then_some((id, parse_reliability(line)?))
+        })
+        .collect()
+}
+
+pub fn wear_disagreement(health: &NvmeHealth) -> Option<(f64, u8)> {
+    let windows = health.reliability.as_ref()?.reported_wear_percent?;
+    let nvme = health.smart.as_ref()?.percentage_used;
+    (windows != f64::from(nvme)).then_some((windows, nvme))
 }
 
 pub const WINDOWS_API_SOURCE: &str = "IOCTL_STORAGE_QUERY_PROPERTY + STORAGE_PROTOCOL_SPECIFIC_DATA (ProtocolTypeNvme, NVMeDataTypeLogPage) on \\\\.\\PhysicalDriveN";
@@ -907,9 +952,10 @@ pub fn to_json(h: &NvmeHealth) -> String {
         Some(r) => {
             let n = |v: Option<f64>| v.map(|x| format!("{x}")).unwrap_or_else(|| "null".into());
             format!(
-                "  \"storage_reliability\": {{\"source\": \"MSFT_StorageReliabilityCounter\", \"temperature_c\": {}, \"wear_percent\": {}, \"power_on_hours\": {}, \"read_errors_total\": {}, \"read_errors_uncorrected\": {}, \"write_errors_total\": {}, \"write_errors_uncorrected\": {}}}",
+                "  \"storage_reliability\": {{\"source\": \"MSFT_StorageReliabilityCounter\", \"temperature_c\": {}, \"wear_percent\": {}, \"reported_wear_percent\": {}, \"power_on_hours\": {}, \"read_errors_total\": {}, \"read_errors_uncorrected\": {}, \"write_errors_total\": {}, \"write_errors_uncorrected\": {}}}",
                 n(r.temperature_c),
                 n(r.wear_percent),
+                n(r.reported_wear_percent),
                 n(r.power_on_hours),
                 n(r.read_errors_total),
                 n(r.read_errors_uncorrected),
@@ -1735,7 +1781,10 @@ pub(crate) mod tests {
     /// (empty when the host has no Storage cmdlets / no such disk).
     #[test]
     fn reliability_reader_runs_and_never_invents_values() {
-        let script = reliability_ps1(0);
+        let absent = disk(9999, "Fixture", "SYNTHETIC-MISSING-DISK", "SATA");
+        let script = reliability_ps1(std::slice::from_ref(&absent));
+        assert!(script.contains("Win32_DiskDrive"));
+        assert!(!script.contains("DeviceId"));
         for verb in [
             "Set-",
             "Remove-",
@@ -1750,7 +1799,7 @@ pub(crate) mod tests {
         let Some(host) = crate::ps_exec::test_host() else {
             return;
         };
-        let rel = read_reliability(&host, 9999).expect("marker line");
+        let rel = read_reliability(&host, &[absent]);
         assert!(rel.is_empty(), "no disk 9999 → no values: {rel:?}");
     }
 

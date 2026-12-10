@@ -238,6 +238,15 @@ impl StartupLog {
     /// this log into its own package); if that is not writable,
     /// `%TEMP%\WinStateDiag\startup_graphics.log`.
     pub fn open(tag: &str) -> Self {
+        if crate::lifecycle::active() {
+            let path = crate::app_paths::data_root(Path::new(""))
+                .join("Logs")
+                .join(LOG_FILE_NAME);
+            return Self {
+                path,
+                tag: tag.to_owned(),
+            };
+        }
         let exe_reports = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("Reports")));
@@ -295,10 +304,6 @@ impl StartupLog {
     }
 
     pub fn line(&self, text: &str) {
-        let path = self.path();
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         let now = crate::ui::sysinfo::local_time();
         let line = format!(
             "{} {} [{} pid {}] {}\r\n",
@@ -308,8 +313,19 @@ impl StartupLog {
             std::process::id(),
             text
         );
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = f.write_all(line.as_bytes());
+        if crate::lifecycle::active() {
+            crate::lifecycle::graphics_line(line);
+        } else {
+            if let Some(dir) = self.path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
         }
     }
 }
@@ -398,11 +414,12 @@ impl ChildProcess for Child {
 
 /// Waits until the child is ready (handshake file exists), exits, or the
 /// timeout passes (then the child is terminated).
-pub fn wait_for_ready(
+fn wait_for_ready(
     child: &mut dyn ChildProcess,
     handshake: &Path,
     timeout: Duration,
     poll: Duration,
+    mut feedback: impl FnMut(Duration),
 ) -> AttemptOutcome {
     let started = Instant::now();
     loop {
@@ -420,10 +437,12 @@ pub fn wait_for_ready(
             Ok(None) => {}
             Err(e) => return AttemptOutcome::SpawnFailed(e),
         }
-        if started.elapsed() >= timeout {
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
             child.terminate();
             return AttemptOutcome::TimedOut;
         }
+        feedback(elapsed);
         std::thread::sleep(poll);
     }
 }
@@ -435,21 +454,25 @@ fn spawn_renderer(
     handshake: &Path,
 ) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    Command::new(exe)
-        .args(child_args(user_args, mode))
-        .env(ENV_HANDSHAKE, handshake)
-        .spawn()
-        .map_err(|e| e.to_string())
+    let mut cmd = Command::new(exe);
+    cmd.args(child_args(user_args, mode))
+        .env(ENV_HANDSHAKE, handshake);
+    crate::lifecycle::propagate(&mut cmd);
+    crate::lifecycle::measure(crate::lifecycle::Log::Startup, "spawn-renderer", || {
+        cmd.spawn()
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// The supervisor loop with an injectable spawner (unit tested).
 /// Returns the exit code for this process and the mode that worked.
-pub fn run_attempts<S>(
+fn run_attempts<S>(
     log: &StartupLog,
     handshake_dir: &Path,
     mut spawn: S,
     timeout: Duration,
     poll: Duration,
+    show_startup_feedback: bool,
 ) -> (i32, Option<GraphicsMode>)
 where
     S: FnMut(GraphicsMode, &Path) -> Result<Box<dyn ChildProcess>, String>,
@@ -467,7 +490,14 @@ where
         ));
         let outcome = match spawn(mode, &handshake) {
             Ok(mut child) => {
-                let outcome = wait_for_ready(child.as_mut(), &handshake, timeout, poll);
+                let mut feedback = StartupFeedback::default();
+                let outcome =
+                    wait_for_ready(child.as_mut(), &handshake, timeout, poll, |elapsed| {
+                        if show_startup_feedback && elapsed >= Duration::from_secs(1) {
+                            feedback.show(mode);
+                        }
+                    });
+                drop(feedback);
                 match decide(mode, &outcome) {
                     Decision::Supervise => {
                         let detail = fs::read_to_string(&handshake).unwrap_or_default();
@@ -477,7 +507,15 @@ where
                             mode.name(),
                             detail.trim()
                         ));
+                        crate::lifecycle::mark(
+                            crate::lifecycle::Log::Startup,
+                            "renderer-ready-ack",
+                        );
                         let code = child.wait_exit();
+                        crate::lifecycle::mark(
+                            crate::lifecycle::Log::Shutdown,
+                            "renderer-process-exited",
+                        );
                         log.line(&format!("application exited: {}", describe_exit_code(code)));
                         return (code.unwrap_or(0), Some(mode));
                     }
@@ -529,6 +567,97 @@ where
     }
 }
 
+/// A graphics startup delay is visible without activating a second window.
+#[derive(Default)]
+struct StartupFeedback {
+    #[cfg(windows)]
+    window: windows_sys::Win32::Foundation::HWND,
+    #[cfg(windows)]
+    attempted: bool,
+}
+
+impl StartupFeedback {
+    #[cfg(not(windows))]
+    fn show(&mut self, _mode: GraphicsMode) {}
+
+    #[cfg(windows)]
+    fn show(&mut self, mode: GraphicsMode) {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject, UpdateWindow},
+            UI::WindowsAndMessaging::*,
+        };
+        if !self.attempted {
+            self.attempted = true;
+            let exe = std::env::current_exe().unwrap_or_default();
+            let directory = exe.parent().unwrap_or_else(|| Path::new(""));
+            let ru =
+                crate::i18n::load_at_startup(&crate::app_paths::data_root(directory), directory)
+                    == crate::i18n::Language::Ru;
+            let message = match (ru, mode) {
+                (true, GraphicsMode::Normal) => "WinDiag · Запуск графического интерфейса…",
+                (true, GraphicsMode::Safe) => "WinDiag · Запуск безопасного графического режима…",
+                (false, GraphicsMode::Normal) => "WinDiag · Starting the graphical interface…",
+                (false, GraphicsMode::Safe) => "WinDiag · Starting the safe graphics mode…",
+            };
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+            // SAFETY: built-in STATIC class, temporary strings valid through CreateWindowExW.
+            // The bootstrap owns this HWND and pumps its messages without activating it.
+            unsafe {
+                let width = 440;
+                let height = 70;
+                self.window = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    wide("STATIC").as_ptr(),
+                    wide(message).as_ptr(),
+                    WS_POPUP | WS_BORDER | 0x0201, // SS_CENTERIMAGE | SS_CENTER
+                    (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+                    (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+                    width,
+                    height,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if !self.window.is_null() {
+                    SendMessageW(
+                        self.window,
+                        WM_SETFONT,
+                        GetStockObject(DEFAULT_GUI_FONT) as usize,
+                        1,
+                    );
+                    ShowWindow(self.window, SW_SHOWNOACTIVATE);
+                    UpdateWindow(self.window);
+                    crate::lifecycle::mark(
+                        crate::lifecycle::Log::Startup,
+                        "graphics-startup-feedback",
+                    );
+                }
+            }
+        }
+        if !self.window.is_null() {
+            // SAFETY: only messages for the bootstrap's own window are dispatched.
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, self.window, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StartupFeedback {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.window.is_null() {
+            // SAFETY: this window belongs to this bootstrap thread.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window) };
+        }
+    }
+}
+
 /// Bootstrap entry point. Returns the process exit code.
 pub fn run_bootstrap(user_args: &[String]) -> i32 {
     let log = StartupLog::open("bootstrap");
@@ -542,6 +671,9 @@ pub fn run_bootstrap(user_args: &[String]) -> i32 {
         },
         READY_TIMEOUT,
         Duration::from_millis(50),
+        !user_args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--visual-reference" | "--qa-offscreen")),
     );
     if mode.is_none() && code == EXIT_NO_RENDERER {
         show_native_error(&format!(
@@ -734,6 +866,7 @@ mod tests {
             },
             Duration::from_millis(80),
             Duration::from_millis(1),
+            false,
         );
         let text = fs::read_to_string(log.path()).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);

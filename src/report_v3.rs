@@ -28,6 +28,7 @@ pub fn build(ctx: &ManifestContext, files: &[EvidenceFile]) -> Option<Vec<Eviden
     let mut name = String::new();
     let mut generated = String::new();
     let mut hardware = None;
+    let mut driver_source = None::<(&str, String)>;
     for f in files.iter().filter(|f| f.name.ends_with(".json")) {
         let text = String::from_utf8_lossy(&f.bytes);
         let Some(v) = json::parse(text.trim_start_matches('\u{feff}')) else {
@@ -40,6 +41,15 @@ pub fn build(ctx: &ManifestContext, files: &[EvidenceFile]) -> Option<Vec<Eviden
             generated = s(&v, "GeneratedAt").into();
             source = Some(v.clone());
             name = f.name.clone();
+        }
+        if f.name.starts_with("DriverAudit_") {
+            let key = (f.name.as_str(), s(&v, "generated").to_owned());
+            if driver_source
+                .as_ref()
+                .is_none_or(|(path, time)| (key.1.as_str(), key.0) >= (time.as_str(), *path))
+            {
+                driver_source = Some(key);
+            }
         }
         if f.name.starts_with("Hardware_") && v.get("Cpu").is_some() {
             hardware = Some(v);
@@ -142,7 +152,34 @@ pub fn build(ctx: &ManifestContext, files: &[EvidenceFile]) -> Option<Vec<Eviden
         let Some(j) = json::parse(t.trim_start_matches('\u{feff}')) else {
             continue;
         };
-        if f.name.starts_with("DriverAudit_") {
+        if let Some(version) = crate::dump_manager::report_version(s(&j, "schema"))
+            && files
+                .iter()
+                .rev()
+                .find(|file| file.name.starts_with("IntelliBSOD") && file.name.ends_with(".json"))
+                .is_some_and(|latest| latest.name == f.name)
+        {
+            rows.push((
+                format!("IntelliBSOD {version}"),
+                "READ-ONLY".into(),
+                s(&j, "coverage").into(),
+                format!(
+                    "Инциденты и события: {}. {} → {}. {}",
+                    j.get("confirmed_incidents")
+                        .map(compact)
+                        .unwrap_or_default(),
+                    s(&j, "observation_start"),
+                    s(&j, "observation_end"),
+                    s(&j, "conclusion")
+                ),
+                s(&j, "recommendation").into(),
+                f.name.clone(),
+            ));
+        }
+        let newest_a5 = driver_source
+            .as_ref()
+            .is_some_and(|(path, _)| *path == f.name);
+        if newest_a5 {
             rows.push((
                 "PnP/A5/Code Integrity".into(),
                 "READ-ONLY".into(),
@@ -151,6 +188,20 @@ pub fn build(ctx: &ManifestContext, files: &[EvidenceFile]) -> Option<Vec<Eviden
                 "Текущие PnP отдельно от исторических/защитных событий; подробности в JSON".into(),
                 f.name.clone(),
             ));
+        }
+        if newest_a5
+            && let Some(Value::Arr(findings)) = j.get("analysis").and_then(|a| a.get("findings"))
+        {
+            for finding in findings.iter().filter(|r| s(r, "timing") == "CURRENT") {
+                rows.push((
+                    format!("A5 · {}", s(finding, "component")),
+                    "READ-ONLY".into(),
+                    s(finding, "severity").into(),
+                    s(finding, "explanation").into(),
+                    s(finding, "recommendation").into(),
+                    format!("{} · {}", f.name, s(finding, "rule_id")),
+                ));
+            }
         }
         if f.name.starts_with("Repair_") && j.get("repair_id").is_some() {
             rows.push((

@@ -32,7 +32,7 @@ SCRIPT_HASHES = {
     "2881a9f160a24ccd4282e43b861bd727e33562a4a230401343b590d10e890272",
 }
 PATH_PATTERN = re.compile(r"(?:intel|amd)/20(?:2[0-6])/(?:consumer|enterprise)/[^/]+\.json")
-MEMORY_TYPE = r"(?:LP)?DDR[345]X?|GDDR6"
+MEMORY_TYPE = r"(?:LP)?DDR[345][LX]?|GDDR6"
 MEMORY_RATE = rf"\b({MEMORY_TYPE})\s*[-: ]?\s*(\d{{3,5}})\b"
 FIELDS = (
     "generation", "socket", "cores", "threads", "p_cores", "e_cores",
@@ -292,7 +292,7 @@ def amd_specs(fields, source):
     return spec
 
 
-def estimate(values):
+def retained_runs(values):
     kept = values
     if len(values) >= 5:
         center = statistics.median(values)
@@ -300,6 +300,11 @@ def estimate(values):
         if mad > 0:
             limit = 3 * 1.482602218505602 * mad
             kept = [v for v in values if abs(v - center) <= limit]
+    return kept
+
+
+def estimate(values):
+    kept = retained_runs(values)
     return round(statistics.fmean(kept), 4), len(kept), len(values) - len(kept)
 
 
@@ -380,23 +385,24 @@ def aggregate(submissions):
         observations[key].append(sum(samples * 60 / seconds for samples, seconds in scenes))
     scores = {}
     for key, scores_ in observations.items():
-        mean, accepted, excluded = estimate(scores_)
+        kept = retained_runs(scores_)
         scores[key] = {
-            "mean": mean, "accepted": accepted, "excluded": excluded,
+            "mean": round(statistics.fmean(kept), 4), "min": round(min(kept), 4), "max": round(max(kept), 4),
+            "accepted": len(kept), "excluded": len(scores_) - len(kept),
             "duplicates": duplicates[key], "version": BLENDER_VERSION,
         }
     return scores
 
 
-def benchmark(path, models, aliases):
-    if sha256(path) != BLENDER_ZIP_SHA256:
+def benchmark(path, models, aliases, *, date=BLENDER_DATE, expected_sha=BLENDER_ZIP_SHA256):
+    if sha256(path) != expected_sha:
         raise ValueError("Blender snapshot checksum mismatch")
     submissions = {}
     duplicate_ids = []
     observed_ids = set()
     conflicts = set()
     with zipfile.ZipFile(path) as snapshot:
-        member = snapshot.getinfo(f"opendata-{BLENDER_DATE}-000000+0000.jsonl")
+        member = snapshot.getinfo(f"opendata-{date}-000000+0000.jsonl")
         if member.file_size > 3_000_000_000:
             raise ValueError("Uncompressed snapshot exceeds limit")
         with snapshot.open(member) as stream:

@@ -144,7 +144,7 @@ impl Platform for Local {
         decode_ansi(&bytes).map(Some)
     }
 
-    fn close(&self, child: Child) {
+    fn close(&self, child: Child) -> bool {
         // The stored process handle belongs to the process we created. Never
         // send exit to a reused PID or to a borrowed instance.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -161,6 +161,8 @@ impl Platform for Local {
             }
             thread::sleep(Duration::from_millis(40));
         }
+        // A failed wait or a process still running must not be marked stopped.
+        unsafe { WaitForSingleObject(child.handle.as_raw_handle(), 0) == 0 }
     }
 }
 

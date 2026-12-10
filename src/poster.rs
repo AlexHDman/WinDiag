@@ -84,6 +84,8 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn DrawTextW(h: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
 }
+mod comparison;
+pub(crate) use comparison::from_pair;
 mod dark;
 mod dark_render;
 mod layout;

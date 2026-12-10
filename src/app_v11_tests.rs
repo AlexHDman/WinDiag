@@ -214,6 +214,8 @@ fn phase03_b1_disk_ok_without_sensors_is_partial_not_fault() {
     app.sensors = Some(sensors::Snapshot::default());
     assert_eq!(app.state_codes().1, "NO_DATA");
     app.ata_scan = Some(vec![AtaDisk {
+        physical_identity: String::new(),
+        captured_at: String::new(),
         index: 0,
         model: "Fixture SATA".into(),
         bus: "SATA".into(),
@@ -978,34 +980,44 @@ fn auto_cryptopro_never_rehashes_and_its_check_is_read_only() {
 #[test]
 fn auto_windbg_detection_states() {
     let (mut app, exe) = app_in("windbg");
-    let d = &i18n::RU;
-    assert_eq!(
-        app.crash_vm().debugger,
-        d.windbg_unknown,
-        "before detection"
+    use crate::{dump_manager::analyzer::AnalyzerCheck, ui::vm::AnalyzerButtonVm as Button};
+
+    assert_eq!(app.crash_vm().analyzer, Button::Check);
+    app.start_crash_scan_as(CheckOrigin::Preflight);
+    deliver_scan(
+        &mut app,
+        inventory(crash_dump::DebuggerStatus::Installed {
+            cdb: "C:\\cdb.exe".into(),
+        }),
     );
-    for (status, expected) in [
+    assert_eq!(
+        app.crash_vm().analyzer,
+        Button::Check,
+        "a discovered path is not a readiness check"
+    );
+    for (check, expected) in [
+        (AnalyzerCheck::Missing, Button::Missing),
         (
-            crash_dump::DebuggerStatus::Installed {
-                cdb: "C:\\cdb.exe".into(),
+            AnalyzerCheck::Ready {
+                path: "C:\\cdb.exe".into(),
+                version: "10.0.1.2".into(),
             },
-            "cdb готов к анализу",
+            Button::Ready,
         ),
         (
-            crash_dump::DebuggerStatus::PackageOnly {
-                package: "Microsoft.WinDbg 1.2506".into(),
+            AnalyzerCheck::Damaged {
+                reason: "missing CDB".into(),
+                registered_package: true,
             },
-            "Анализ недоступен: cdb.exe не найден",
+            Button::Damaged("missing CDB".into()),
         ),
-        (crash_dump::DebuggerStatus::NotInstalled, d.windbg_not_found),
         (
-            crash_dump::DebuggerStatus::Error("x".into()),
-            "WinDbg: ошибка проверки — x",
+            AnalyzerCheck::Unavailable("query failed".into()),
+            Button::Unavailable("query failed".into()),
         ),
     ] {
-        app.start_crash_scan_as(CheckOrigin::Preflight);
-        deliver_scan(&mut app, inventory(status));
-        assert_eq!(app.crash_vm().debugger, expected);
+        app.dump_manager.apply_analyzer_check(check);
+        assert_eq!(app.crash_vm().analyzer, expected);
     }
     // No install is ever started by the detection.
     assert!(!app.collector_requests.contains(&"windbg_install"));
@@ -1343,10 +1355,26 @@ fn closing_the_app_cancels_background_processes() {
     }
     // The real app close calls it with the global flag.
     let src = include_str!("app.rs").replace("\r\n", "\n");
-    assert!(src.contains("    fn on_exit(&mut self) {\n        self.powerlab.shutdown();\n        self.shutdown(&engine::SHUTDOWN);"));
+    assert!(src.contains("self.advance_exit(ctx)"));
+    let exit = include_str!("app_lifecycle.rs").replace("\r\n", "\n");
+    assert!(
+        exit.contains("self.finish_exit_callback") || src.contains("self.finish_exit_callback()")
+    );
+    assert!(exit.contains("self.shutdown(&engine::SHUTDOWN);"));
+    let start = exit.find("fn start_exit_jobs(").unwrap();
+    let job = &exit[start..exit[start..].find("fn advance_exit(").unwrap() + start];
+    assert!(
+        job.find("self.stop_exit_readers()").unwrap() < job.find("monitor.shutdown()").unwrap()
+    );
     let lib = include_str!("lib.rs").replace("\r\n", "\n");
     let on_exit = &lib[lib.find("    fn on_exit(&mut self) {").unwrap()..];
-    assert!(on_exit[..200].contains("self.inner.on_exit();"));
+    assert!(
+        on_exit
+            .split("    fn logic")
+            .next()
+            .unwrap()
+            .contains("inner.on_exit();")
+    );
     cleanup(&exe);
 }
 
@@ -1702,6 +1730,7 @@ fn preflight_results_never_feed_report_states_or_correlation() {
     let mut inv = inventory(crash_dump::DebuggerStatus::NotInstalled);
     inv.bugchecks = vec![crash_dump::BugcheckEvent {
         time: local_iso(sysinfo::local_time()),
+        boot: String::new(),
         code: 0x139,
         params: Vec::new(),
         dump_path: None,
@@ -2153,7 +2182,6 @@ fn v1210_gui_execution_and_raw_journal_contract() {
             .contains("Проверка дат драйверов: 48 из 53 · 31 с")
     );
     // The production synchronization path feeds the same summary to all report formats.
-    app.manifest_states_checked = None;
     app.sync_manifest_states();
     let zip = {
         let mut package = report_package::lock(&app.package);
@@ -2302,7 +2330,6 @@ fn v1211_repair_request_gate_and_immutable_zip_evidence() {
             .iter()
             .any(|c| c.key == "SFC" && c.status == "ATTENTION")
     );
-    app.manifest_states_checked = None;
     app.sync_manifest_states();
     let mut pkg = report_package::lock(&app.package);
     pkg.finalize().unwrap();
@@ -2542,11 +2569,7 @@ fn passport_a1_benchmark_click_opens_actual_catalog_for_windows_name() {
     super::apply_theme(&context);
     crate::ui::fonts::install(&context);
     let [left, top, width, _] = crate::ui::tokens::layout::PASSPORT_CARD;
-    let button = crate::ui::tokens::mpos(
-        egui::Pos2::ZERO,
-        left + width - 119. + 39.,
-        top + 56. + 21. - 6.,
-    );
+    let button = crate::ui::tokens::mpos(egui::Pos2::ZERO, left + width - 72., top + 20.);
     let input = |events| egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -2581,7 +2604,7 @@ fn passport_a1_benchmark_click_opens_actual_catalog_for_windows_name() {
         "Core i7-11700K",
         "Blender · CPU-рендеринг",
         "LGA1200",
-        "193,3 · 0 %",
+        "193,3 · 100 %",
         "Ваш процессор",
     ] {
         assert!(
@@ -2672,7 +2695,7 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
     };
     let locate = required_benchmark_text;
     let mut frame = render(vec![]);
-    locate(&frame, "614,3 · 0 %");
+    locate(&frame, "614,3 · 100 %");
     locate(&frame, "Выбрано 0 из 5");
     let charts = ["AMD Ryzen 9 9950X3D", "Intel Core Ultra 9 285K"];
     for name in charts {
@@ -2683,7 +2706,7 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
     locate(&frame, "Выбрано 2 из 5");
     for captions in [
         ["614,3", "642,8", "558,4"],
-        ["0 %", "+4,6 %", "−9,1 %"],
+        ["100 %", "104,6 %", "90,9 %"],
         ["16", "757", "227"],
     ] {
         let cells = captions.map(|value| locate(&frame, value).center());
@@ -2726,8 +2749,8 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
     locate(&frame, "Выбрано 5 из 5");
     let mut remove: Vec<_> = benchmark_texts(&frame, "×").collect();
     remove.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-    assert_eq!(remove.len(), 5);
-    frame = benchmark_click(&mut render, remove[2].center());
+    assert_eq!(remove.len(), 6);
+    frame = benchmark_click(&mut render, remove[3].center());
     locate(&frame, "Выбрано 4 из 5");
     let scores = ["614,3", "642,8", "558,4", "540,3", "199,1"];
     let positions = scores.map(|v| locate(&frame, v).center());
@@ -2736,7 +2759,7 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
 
     let amd = locate(&frame, "AMD").center();
     frame = benchmark_click(&mut render, amd);
-    assert!(visible_benchmark_text(&frame, "614,3 · 0 %").is_none());
+    assert!(visible_benchmark_text(&frame, "614,3 · 100 %").is_none());
     for value in scores {
         locate(&frame, value);
     }
@@ -2747,13 +2770,13 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
     }
     let home = locate(&frame, "К моему CPU").center();
     frame = benchmark_click(&mut render, home);
-    let own = locate(&frame, "614,3 · 0 %").center();
+    let own = locate(&frame, "614,3 · 100 %").center();
     render(benchmark_wheel(own, vec2(0., -970.)));
     frame = render(vec![]);
-    assert!(visible_benchmark_text(&frame, "614,3 · 0 %").is_none());
+    assert!(visible_benchmark_text(&frame, "614,3 · 100 %").is_none());
     let home = locate(&frame, "К моему CPU").center();
     frame = benchmark_click(&mut render, home);
-    locate(&frame, "614,3 · 0 %");
+    locate(&frame, "614,3 · 100 %");
     for value in scores {
         locate(&frame, value);
     }
@@ -2805,6 +2828,223 @@ fn benchmark_270k_comparison_adds_five_and_removes_the_middle_column() {
     locate(&frame, "Характеристика");
     locate(&frame, "Базовая мощность");
     locate(&frame, "250 Вт · Intel");
+}
+
+#[test]
+fn benchmark_search_offers_desktop_cpu_even_with_mobile_amd_ranking() {
+    let harness = NativeDetailsHarness::new();
+    super::apply_theme(&harness.ctx);
+    let mut app = WinStateDiagApp {
+        language: Language::Ru,
+        passport: Some(Ok(
+            crate::passport::parse_output(BENCHMARK_270K_PASSPORT).unwrap()
+        )),
+        ..Default::default()
+    };
+    app.apply(Action::OpenCpuBenchmark);
+    let mut render = |events| {
+        harness.render(vec2(1340., 940.), false, events, |ctx| {
+            app.client_report_windows(ctx)
+        })
+    };
+    let mut frame = render(vec![]);
+    for label in ["Мобильные", "AMD", "Найти процессор для сравнения…"]
+    {
+        let point = required_benchmark_text(&frame, label).center();
+        frame = benchmark_click(&mut render, point);
+    }
+    assert!(
+        crate::cpu_catalog::embedded()
+            .unwrap()
+            .find("Intel Core i7-14700K")
+            .is_some()
+    );
+    render(vec![egui::Event::Text("14700k".into())]);
+    frame = render(vec![]);
+    assert!(
+        visible_benchmark_text(&frame, "Intel Core i7-14700K").is_some(),
+        "Search for existing catalog entry under mobile AMD chart filter: {:?}",
+        native_texts(&frame)
+            .into_iter()
+            .filter(|(s, _)| s.contains("14700") || s.contains("Модели не"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn benchmark_both_pickers_update_per_character_backspace_and_offer_typo_matches() {
+    let harness = NativeDetailsHarness::new();
+    super::apply_theme(&harness.ctx);
+    harness
+        .ctx
+        .all_styles_mut(|style| style.animation_time = 0.);
+    let mut app = WinStateDiagApp {
+        language: Language::Ru,
+        passport: Some(Ok(
+            crate::passport::parse_output(BENCHMARK_270K_PASSPORT).unwrap()
+        )),
+        ..Default::default()
+    };
+    app.apply(Action::OpenCpuBenchmark);
+    let mut render = |events| {
+        harness.render(vec2(1340., 940.), false, events, |ctx| {
+            app.client_report_windows(ctx)
+        })
+    };
+    let mut frame = render(vec![]);
+    for label in ["×", "Мобильные", "AMD"] {
+        let point = required_benchmark_text(&frame, label).center();
+        frame = benchmark_click(&mut render, point);
+    }
+
+    let key_events = |key| {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                pressed,
+                physical_key: Some(key),
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    };
+    let hint_texts = ["Найти базовый процессор…", "Найти процессор для сравнения…"];
+    let catalog = crate::cpu_catalog::embedded().unwrap();
+    let popup_option = |frame: &egui::FullOutput, field: Rect, caption: &str| {
+        benchmark_texts(frame, caption).find(|rect| {
+            (rect.left() - field.left()).abs() < 16.
+                && rect.top() > field.bottom()
+                && rect.top() < field.bottom() + 35.
+        })
+    };
+    let first_result = |frame: &egui::FullOutput, field: Rect, prefix: &str| {
+        let cpu = &catalog.models()[catalog.search(prefix)[0]];
+        let caption = if cpu.score.is_some() {
+            cpu.name.clone()
+        } else {
+            format!("{} · Без оценки", cpu.name)
+        };
+        assert!(
+            popup_option(frame, field, &caption).is_some(),
+            "query {prefix:?} should show {caption} in popup at {field:?}; observed {:?}",
+            native_texts(frame)
+                .into_iter()
+                .filter(|(_, rect)| (rect.left() - field.left()).abs() < 40.
+                    && (rect.top() - field.top()).abs() < 80.)
+                .collect::<Vec<_>>()
+        );
+    };
+    for (hint, typo, expected, click) in [
+        (hint_texts[0], "i5 12355u", "Intel Core i5-1235U", false),
+        (
+            hint_texts[1],
+            "14409f",
+            "Intel Core i5-14490F · Без оценки",
+            true,
+        ),
+    ] {
+        let field = required_benchmark_text(&frame, hint);
+        benchmark_click(&mut render, field.center());
+        for (typed, prefix) in [("1", "1"), ("4", "14"), ("4", "144"), ("9", "1449")] {
+            render(vec![egui::Event::Text(typed.into())]);
+            frame = render(vec![]);
+            first_result(&frame, field, prefix);
+        }
+        render(key_events(egui::Key::Backspace));
+        frame = render(vec![]);
+        first_result(&frame, field, "144");
+        for _ in 0..3 {
+            render(key_events(egui::Key::Backspace));
+        }
+        frame = render(vec![]);
+        required_benchmark_text(&frame, hint);
+        render(vec![egui::Event::Text(typo.into())]);
+        frame = render(vec![]);
+        let result = popup_option(&frame, field, expected)
+            .unwrap_or_else(|| panic!("missing typo result {expected} for {typo}"));
+        frame = if click {
+            benchmark_click(&mut render, result.center())
+        } else {
+            render(key_events(egui::Key::Enter));
+            render(vec![])
+        };
+        required_benchmark_text(&frame, hint);
+    }
+
+    required_benchmark_text(&frame, "Выбрано 2 из 6");
+    let added = required_benchmark_text(&frame, "Intel Core i5-14490F");
+    for value in ["63,8", "100 %"] {
+        let scored = required_benchmark_text(&frame, value);
+        assert!(
+            benchmark_texts(&frame, "Нет данных").any(|missing| {
+                (missing.left() - added.left()).abs() < 4.
+                    && (missing.center().y - scored.center().y).abs() < 3.
+            }),
+            "the i5-14490F column must show missing data on the row where the base displays {value}"
+        );
+    }
+}
+
+#[test]
+fn benchmark_mobile_pair_rebases_and_restores_my_cpu_through_gui() {
+    let harness = NativeDetailsHarness::new();
+    super::apply_theme(&harness.ctx);
+    harness
+        .ctx
+        .all_styles_mut(|style| style.animation_time = 0.);
+    let mut app = WinStateDiagApp {
+        language: Language::Ru,
+        passport: Some(Ok(
+            crate::passport::parse_output(BENCHMARK_270K_PASSPORT).unwrap()
+        )),
+        ..Default::default()
+    };
+    app.apply(Action::OpenCpuBenchmark);
+    let mut render = |events| {
+        harness.render(vec2(1340., 940.), false, events, |ctx| {
+            app.client_report_windows(ctx)
+        })
+    };
+    let mut frame = render(vec![]);
+    let click_text = |render: &mut _, frame: &egui::FullOutput, name: &str| {
+        benchmark_click(render, required_benchmark_text(frame, name).center())
+    };
+    frame = click_text(&mut render, &frame, "×");
+    required_benchmark_text(&frame, "Добавьте процессоры для сравнения");
+    frame = click_text(&mut render, &frame, "Мобильные");
+    let enter = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for (brand, query) in [("Intel", "i5 1235u"), ("AMD", "7530u")] {
+        frame = click_text(&mut render, &frame, brand);
+        let field = required_benchmark_text(&frame, "Найти процессор для сравнения…");
+        benchmark_click(&mut render, field.center());
+        render(vec![egui::Event::Text(query.into())]);
+        render(vec![enter.clone()]);
+        frame = render(vec![]);
+    }
+    required_benchmark_text(&frame, "Выбрано 2 из 6");
+    let intel = required_benchmark_text(&frame, "63,8").center();
+    let amd = required_benchmark_text(&frame, "80,3").center();
+    assert!(intel.x < amd.x && (intel.y - amd.y).abs() < 2.);
+    required_benchmark_text(&frame, "125,8 %");
+    let last_base = benchmark_texts(&frame, "База")
+        .max_by(|a, b| a.left().total_cmp(&b.left()))
+        .unwrap();
+    frame = benchmark_click(&mut render, last_base.center());
+    required_benchmark_text(&frame, "79,5 %");
+    frame = click_text(&mut render, &frame, "×");
+    required_benchmark_text(&frame, "100 %");
+    frame = click_text(&mut render, &frame, "×");
+    required_benchmark_text(&frame, "Добавьте процессоры для сравнения");
+    frame = click_text(&mut render, &frame, "Мой процессор");
+    required_benchmark_text(&frame, "614,3");
+    required_benchmark_text(&frame, "Выбрано 0 из 5");
 }
 
 #[test]

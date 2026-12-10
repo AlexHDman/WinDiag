@@ -67,7 +67,7 @@ fn frame(app: &mut WinStateDiagApp, ctx: &egui::Context) {
     app.poll_crash_redetect();
     app.poll_events();
     app.poll_ata_scan();
-    app.poll_disk_selector();
+    app.poll_drive_optimizer(ctx);
     app.finalize_report_if_idle();
     let vm = app.build_vm(0.016, 1.0);
     let mut actions = Vec::new();
@@ -303,7 +303,7 @@ fn the_launch_code_path_starts_only_the_read_only_preflight() {
     // Sources may be checked out with CRLF (core.autocrlf): slice on LF.
     let src = &include_str!("app.rs").replace("\r\n", "\n");
     let start = src
-        .find("impl Default for WinStateDiagApp {")
+        .find("    pub(crate) fn new(repaint: Option<egui::Context>) -> Self {")
         .expect("constructor");
     let end = start + src[start..].find("\nimpl WinStateDiagApp {").unwrap();
     let ctor = &src[start..end];
@@ -323,13 +323,15 @@ fn the_launch_code_path_starts_only_the_read_only_preflight() {
     ] {
         assert!(!ctor.contains(forbidden), "launch code calls `{forbidden}`");
     }
-    assert_eq!(ctor.matches("app.enumerate_disk_selector();").count(), 1);
-    assert_eq!(ctor.matches("app.start_preflight();").count(), 1);
-    assert_eq!(
-        ctor.matches("app.start_").count(),
-        1,
-        "only start_preflight"
+    assert!(
+        !ctor.contains("ensure_inventory"),
+        "drive inventory starts on the Hardware page"
     );
+    assert!(!ctor.contains("start_preflight"));
+    assert!(!ctor.contains("migrate_legacy"));
+    let deferred = include_str!("app_lifecycle.rs");
+    assert_eq!(deferred.matches("self.start_preflight();").count(), 1);
+    assert!(deferred.contains("self.startup_started.is_some()"));
     let at = src.find("    fn start_preflight(&mut self) {").unwrap();
     let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
     for needed in [
@@ -359,26 +361,30 @@ fn the_launch_code_path_starts_only_the_read_only_preflight() {
     ] {
         assert!(!body.contains(forbidden), "preflight calls `{forbidden}`");
     }
-    let at = src
-        .find("    fn enumerate_disk_selector(&mut self) {")
+    let storage = include_str!("drive_optimizer.rs").replace("\r\n", "\n");
+    let refresh = storage
+        .find("    pub fn refresh(&mut self, reset_health: bool)")
         .unwrap();
-    let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
-    assert!(body.contains("thread::spawn"), "never on the UI thread");
-    assert!(body.contains("LaunchTopologySource"));
+    let refresh = &storage[refresh..refresh + storage[refresh..].find("\n    }\n").unwrap()];
     assert!(
-        !body.contains("WindowsTopologySource"),
-        "no write probe at launch"
+        refresh.contains("thread::spawn"),
+        "drive collection stays off the UI thread"
     );
-    let topo = &include_str!("storage_topology.rs").replace("\r\n", "\n");
-    let at = topo
-        .find("impl TopologySource for LaunchTopologySource")
-        .unwrap();
-    let launch = &topo[at..at + topo[at..].find("\n    }\n").unwrap()];
-    assert!(launch.contains("fixed_volumes(false)"));
-    assert!(!launch.contains("probe_writable"));
+    assert!(refresh.contains("\"drive-topology\", inventory"));
+    assert!(refresh.contains("tx.send(InventoryUpdate"));
+    let worker = storage.find("fn inventory()").unwrap();
+    let worker = &storage[worker..worker + storage[worker..].find("\n}\n").unwrap()];
+    assert!(worker.contains("inventory::read()"));
+    let production = include_str!("drive_optimizer/inventory.rs");
+    assert!(production.contains(r#""mode": "inventory""#));
+    assert!(production.contains("LaunchTopologySource"));
+    assert!(!production.contains("probe_writable"));
     // The renderer entry builds the app the same way.
     let lib = include_str!("lib.rs");
-    assert!(lib.contains("let mut inner = app::WinStateDiagApp::default();"));
+    assert!(lib.contains("self.inner.is_none() && self.gate.tick()"));
+    assert!(lib.contains("app::WinStateDiagApp::new(Some("));
+    assert!(lib.contains("if self.dashboard_drawn {"));
+    assert!(lib.contains("inner.enable_background_startup();"));
 }
 
 #[test]

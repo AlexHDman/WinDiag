@@ -10,6 +10,7 @@ pub enum RowState {
     Pending,
     Running,
     Done,
+    Partial,
     Skipped,
     Error,
 }
@@ -55,6 +56,7 @@ pub enum Page {
     Diagnostics,
     Hardware,
     Repair,
+    Maintenance,
 }
 
 /// One label/value line of a compact card.
@@ -103,14 +105,13 @@ pub enum TestBlockVm {
 /// Crash Dump / BSOD Analyzer card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrashVm {
+    pub overview: crate::dump_manager::Counters,
+    pub recent: Vec<crate::dump_manager::RecentIncident>,
     pub headline: String,
     pub tone: Tone,
     /// v0.4.5 "Unexpected shutdowns: N · BugCheck / BSOD: N · Dumps: N".
     pub counts: String,
-    pub debugger: String,
-    pub debugger_tone: Tone,
-    pub debugger_missing: bool,
-    pub debugger_installed: bool,
+    pub analyzer: AnalyzerButtonVm,
     pub busy: bool,
     pub can_analyze: bool,
     pub has_details: bool,
@@ -121,6 +122,17 @@ pub struct CrashVm {
     pub outcome: Option<(String, Tone)>,
     /// v1.0 embedded WinDbg installer status (shown above the button).
     pub install: Option<InstallVm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnalyzerButtonVm {
+    Check,
+    Missing,
+    Ready,
+    Damaged(String),
+    Unavailable(String),
+    Progress { label: String, percent: Option<u8> },
+    Failed(String),
 }
 
 /// v1.0 one stage line of the running dump analysis.
@@ -239,6 +251,7 @@ pub struct AidaSensorVm {
 pub struct SensorsVm {
     pub hardware: HardwareSupportVm,
     pub aida: Option<AidaSensorVm>,
+    pub highlights: (f32, f32),
     pub cooling: Vec<SensorReadingVm>,
     pub board_voltages: Vec<SensorReadingVm>,
     pub dimm_temperatures: Vec<SensorReadingVm>,
@@ -386,6 +399,8 @@ pub struct DiskEntryVm {
     pub interface: String,
     /// `None` when Windows did not report a serial for this device.
     pub serial: Option<String>,
+    pub free_bytes: Option<u64>,
+    pub block_reason: Option<&'static str>,
     /// True only for the physical disk that backs `SystemDrive` — shown
     /// with the small Windows-logo glyph; every other SSD/NVMe gets the
     /// neutral disk glyph.
@@ -501,6 +516,7 @@ pub enum DriversVm {
         alert: Option<(Tone, String, String)>,
         /// Green state line when nothing was found.
         ok_line: String,
+        audit_summary: Option<String>,
     },
 }
 
@@ -508,8 +524,12 @@ pub enum DriversVm {
 pub struct DashboardVm {
     pub bios: BiosVm,
     pub ai_export_enabled: bool,
+    pub markdown_ready: bool,
+    pub session_zip_ready: bool,
+    pub session_zip_busy: bool,
     pub ai_export_busy: bool,
     pub drivers_progress: String,
+    pub drivers_fraction: Option<f32>,
     pub controls_enabled: bool,
     /// Stop button: shown and enabled only while EXPC Diagnostic runs.
     pub stop_enabled: bool,
@@ -557,12 +577,14 @@ pub struct DashboardVm {
     pub lang: Language,
     /// v0.4.4 page navigation and Hardware/Diagnostics page modules.
     pub page: Page,
+    pub shell_hint: Option<String>,
     pub crash: CrashVm,
     pub sensors: SensorsVm,
     pub gpo: GpoVm,
     pub system_state: SystemStateVm,
     /// SMART / NVMe Health facts of the selected disk.
     pub smart: Vec<InfoRow>,
+    pub drives: crate::drive_optimizer::Panel,
     /// v0.4.5 compact passport rows (Windows, CPU, RAM, motherboard).
     pub passport: Vec<InfoRow>,
 }
@@ -605,6 +627,17 @@ pub enum BlockId {
 #[derive(Clone, Debug)]
 pub enum Action {
     About,
+    OpenPowerShell,
+    OpenPowerShellOptions,
+    OpenSettings,
+    OpenAccess,
+    ShowRamDetails,
+    OpenDriveOptimizer,
+    OpenDrive(u32),
+    RefreshDrives,
+    ManageDumps,
+    OpenCrashIncident(String),
+    RefreshCrashOverview,
     RequestRepair(usize),
     RequestWindowsRepair,
     /// «Выполнить ReHash» (CryptoPro Details): open the warning /
@@ -634,6 +667,10 @@ pub enum Action {
     /// Open the FINAL verified report of the completed session (the app
     /// resolves the path from its own state; the UI never supplies one).
     OpenReport,
+    OpenMarkdown,
+    SaveMarkdown,
+    SnapshotMarkdown,
+    ExportReportZip,
     ExportAi,
     OpenAiAnalysis,
     CreatePoster,
@@ -661,6 +698,7 @@ pub enum Action {
     ShowAnalyzerLog,
     /// Explicit user click: official Microsoft WinDbg installation.
     InstallAnalyzer,
+    RestoreAnalyzer,
     /// v0.4.5: re-sample the hardware sensors (writes evidence).
     RefreshSensors,
     InstallPawnIo,

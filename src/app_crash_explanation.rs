@@ -2,44 +2,144 @@ use super::*;
 
 impl WinStateDiagApp {
     pub(super) fn analyzer_log_window(&mut self, ctx: &egui::Context) {
+        use crate::dump_manager::analyzer::AnalyzerCheck;
+
         if !self.crash.install_log_open {
             return;
         }
         let ru = self.language == Language::Ru;
-        let lines = self.install_journal_lines();
-        egui::Window::new(hardware_ui_text(
-            ru,
-            "Журнал установки WinDbg",
-            "WinDbg installation log",
-        ))
-        .id(egui::Id::new("windbg_install_log"))
-        .default_width(500.)
-        .open(&mut self.crash.install_log_open)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(360.)
-                .show(ui, |ui| {
-                    for line in lines {
-                        ui.label(line);
-                    }
-                    if self.crash.install_log.is_empty() {
-                        ui.label(hardware_ui_text(
-                            ru,
-                            "WinDbg обнаружен при проверке компьютера.",
-                            "WinDbg was found during discovery.",
-                        ));
-                    } else {
-                        ui.collapsing(
-                            hardware_ui_text(ru, "Подробный журнал", "Full log"),
-                            |ui| {
-                                for line in &self.crash.install_log {
-                                    ui.monospace(line);
+        let tr = |ru_label, en_label| hardware_ui_text(ru, ru_label, en_label);
+        let lines = if self.crash.install_log.is_empty() {
+            Vec::new()
+        } else {
+            self.install_journal_lines()
+        };
+        let mut open = self.crash.install_log_open;
+        let mut action = None;
+        let busy = self.crash.busy != CrashBusy::Idle
+            || self.dump_manager.busy()
+            || matches!(
+                self.crash.install,
+                InstallState::Running { .. } | InstallState::Verifying
+            );
+        let ready = matches!(
+            self.dump_manager.analyzer_check(),
+            Some(AnalyzerCheck::Ready { .. })
+        );
+        let title = if ready {
+            tr("Анализатор CDB", "CDB analyzer")
+        } else {
+            tr("Установка анализатора дампов", "Install the dump analyzer")
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("windbg_install_log"))
+            .default_width(500.)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(360.)
+                    .show(ui, |ui| {
+                        if !ready {
+                            ui.add(egui::Label::new(tr(
+                                "Для расширенного анализа аварий Windows используется Microsoft CDB. WinDiag проверяет установленный компонент и предлагает официальный пакет WinDbg.",
+                                "Advanced Windows crash analysis uses Microsoft CDB. WinDiag checks the installed component and offers the official WinDbg package."
+                            )).wrap());
+                        }
+                        if let Some(progress) = self.install_vm().filter(|vm| vm.running) {
+                            if let Some(percent) = progress.percent {
+                                ui.add(egui::ProgressBar::new(f32::from(percent) / 100.).show_percentage());
+                            } else {
+                                ui.spinner();
+                            }
+                            if let Some((title, _)) = progress.lines.iter().find(|(_, stage)| *stage == StageMark::Active) {
+                                ui.label(title);
+                            }
+                        }
+                        let retry = match self.dump_manager.analyzer_check() {
+                            Some(AnalyzerCheck::Ready { path, version }) => {
+                                ui.label(format!("{} {version}", tr("Версия CDB", "CDB version")));
+                                ui.label(tr("Путь к анализатору", "Analyzer path"));
+                                ui.add(egui::Label::new(path).wrap().selectable(true));
+                                ui.label(tr(
+                                    "Проверка пройдена · cdb -version, код 0",
+                                    "Check passed · cdb -version, exit code 0",
+                                ));
+                                ui.label(tr("Подпись Microsoft проверена", "Microsoft signature verified"));
+                                Some((tr("Проверить повторно", "Check again"), Action::RefreshCrashOverview))
+                            }
+                            Some(AnalyzerCheck::Missing) => {
+                                ui.label(tr("Анализатор отсутствует", "Analyzer missing"));
+                                Some((
+                                    tr("Установить анализатор", "Install analyzer"),
+                                    Action::InstallAnalyzer,
+                                ))
+                            }
+                            Some(AnalyzerCheck::Damaged { reason, .. }) => {
+                                ui.label(tr(
+                                    "Проверка анализатора завершилась ошибкой",
+                                    "Analyzer check failed",
+                                ));
+                                ui.add(egui::Label::new(reason).wrap());
+                                Some((
+                                    tr("Восстановить анализатор", "Repair analyzer"),
+                                    Action::RestoreAnalyzer,
+                                ))
+                            }
+                            state => {
+                                if let Some(AnalyzerCheck::Unavailable(reason)) = state {
+                                    ui.add(egui::Label::new(reason).wrap());
+                                } else {
+                                    ui.label(tr(
+                                        "Проверка CDB ещё не завершена",
+                                        "CDB has not been checked yet",
+                                    ));
                                 }
-                            },
-                        );
-                    }
-                });
-        });
+                                Some((
+                                    tr("Повторить проверку", "Retry check"),
+                                    Action::RefreshCrashOverview,
+                                ))
+                            }
+                        };
+                        if let InstallState::Failed(reason) = &self.crash.install {
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{} · {reason}",
+                                    tr("Ошибка установки", "Installation failed")
+                                ))
+                                .wrap(),
+                            );
+                        }
+                        if let Some((label, retry)) = retry
+                            && ui.add_enabled(!busy, egui::Button::new(label)).clicked()
+                        {
+                            action = Some(retry);
+                        }
+                        if !ready {
+                            ui.hyperlink_to(
+                                tr("Официальные варианты установки Microsoft", "Official Microsoft installation options"),
+                                "https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/debugger-download-tools",
+                            );
+                        }
+                        for line in lines {
+                            ui.label(line);
+                        }
+                        if !self.crash.install_log.is_empty() {
+                            ui.collapsing(
+                                tr("Журнал отладчика", "Debugger log"),
+                                |ui| {
+                                    for line in &self.crash.install_log {
+                                        ui.monospace(line);
+                                    }
+                                },
+                            );
+                        }
+                    });
+            });
+        self.crash.install_log_open = open;
+        if let Some(action) = action {
+            self.apply(action);
+        }
     }
 
     pub(super) fn crash_explanation_ui(&mut self, ui: &mut egui::Ui) {

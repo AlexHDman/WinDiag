@@ -14,6 +14,7 @@ mod placement;
 mod report;
 mod storage_identity;
 mod supervisor;
+mod timed_refresh;
 mod trace;
 mod view;
 use crate::ui::tokens::color as c;
@@ -100,12 +101,13 @@ pub struct Monitor {
     pub english: bool,
     pub pending: bool,
     rx: Option<Receiver<MonitorEvent>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<std::thread::JoinHandle<bool>>,
     ui: Option<egui::Context>,
     refresh_hardware: Arc<AtomicBool>,
     sample_now: Arc<AtomicBool>,
     aida: Arc<aida::Link>,
     aida_requested: bool,
+    aida_refresh: timed_refresh::Sequence,
     restart: bool,
     generation: u64,
     failed: Option<String>,
@@ -114,6 +116,7 @@ pub struct Monitor {
     series: BTreeMap<String, Series>,
     last_ts: BTreeMap<String, u64>,
     history: VecDeque<Arc<Sample>>,
+    timing: SamplingTiming,
     captures: VecDeque<CaptureFrame>,
     channels: channels::Channels,
     completed: u32,
@@ -143,6 +146,69 @@ pub struct Monitor {
     trace: trace::Trace,
 }
 
+#[derive(Default)]
+struct SamplingTiming {
+    first: Option<u64>,
+    last: Option<u64>,
+    min_interval: Option<u64>,
+    max_interval: Option<u64>,
+    valid: u32,
+    invalid: u32,
+    gaps: u32,
+}
+
+impl SamplingTiming {
+    fn observe(&mut self, sample: &Sample) {
+        let valid = !sample.warmup
+            && sample.metrics.iter().any(|metric| {
+                channels::quantity(metric).is_some() && metric.usable_value().is_some()
+            });
+        if sample.warmup {
+            return;
+        }
+        if !valid || self.last.is_some_and(|last| last >= sample.timestamp_ms) {
+            self.invalid = self.invalid.saturating_add(1);
+            return;
+        }
+        if let Some(last) = self.last {
+            let delta = sample.timestamp_ms - last;
+            self.min_interval = Some(self.min_interval.map_or(delta, |min| min.min(delta)));
+            self.max_interval = Some(self.max_interval.map_or(delta, |max| max.max(delta)));
+            if delta as u128 > MONITOR_INTERVAL.as_millis() * 3 / 2 {
+                self.gaps = self.gaps.saturating_add(1);
+            }
+        } else {
+            self.first = Some(sample.timestamp_ms);
+        }
+        self.last = Some(sample.timestamp_ms);
+        self.valid = self.valid.saturating_add(1);
+    }
+
+    fn evidence(&self) -> powerlab_core::json::Json {
+        use powerlab_core::json::Json as J;
+        let count = |value: Option<u64>| value.map_or(J::Null, |v| J::Float(v as f64));
+        let duration = self.first.zip(self.last).map(|(first, last)| last - first);
+        let mean = duration.filter(|_| self.valid > 1).map_or(J::Null, |ms| {
+            J::Float(ms as f64 / f64::from(self.valid - 1))
+        });
+        J::Object(vec![
+            ("valid_frames".into(), J::Float(f64::from(self.valid))),
+            ("invalid_frames".into(), J::Float(f64::from(self.invalid))),
+            ("first_valid_unix_ms".into(), count(self.first)),
+            ("last_valid_unix_ms".into(), count(self.last)),
+            ("elapsed_ms".into(), count(duration)),
+            ("mean_interval_ms".into(), mean),
+            ("min_interval_ms".into(), count(self.min_interval)),
+            ("max_interval_ms".into(), count(self.max_interval)),
+            ("gaps".into(), J::Float(f64::from(self.gaps))),
+            (
+                "nominal_interval_ms".into(),
+                J::Float(MONITOR_INTERVAL.as_millis() as f64),
+            ),
+        ])
+    }
+}
+
 #[derive(Clone)]
 struct CaptureFrame {
     generation: u64,
@@ -163,6 +229,7 @@ impl Default for Monitor {
             sample_now: Arc::default(),
             aida: Arc::default(),
             aida_requested: false,
+            aida_refresh: Default::default(),
             restart: false,
             generation: 0,
             failed: None,
@@ -171,6 +238,7 @@ impl Default for Monitor {
             series: BTreeMap::new(),
             last_ts: BTreeMap::new(),
             history: VecDeque::new(),
+            timing: SamplingTiming::default(),
             captures: VecDeque::new(),
             channels: channels::Channels::default(),
             completed: 0,
@@ -214,9 +282,15 @@ fn monitoring_config(program: impl AsRef<std::path::Path>) -> SupervisorConfig {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.shutdown();
+        if self.worker.is_some() {
+            self.shutdown();
+        }
         if let Some(g) = self.geometry {
-            placement::save(g);
+            crate::lifecycle::measure(
+                crate::lifecycle::Log::Shutdown,
+                "save-powerlab-placement",
+                || placement::save(g),
+            );
         }
     }
 }
@@ -285,6 +359,39 @@ impl Monitor {
                     )
                 }),
         )
+    }
+
+    pub(crate) fn begin_aida_refresh(&mut self) {
+        self.aida_refresh.arm(self.completed, Instant::now());
+        self.sample_immediately();
+    }
+
+    pub(crate) fn poll_aida_refresh(&mut self, ctx: &egui::Context, visible: bool) {
+        let now = Instant::now();
+        let aida_connected = self
+            .aida_status()
+            .is_some_and(|(status, _)| status == AidaStatus::Reading);
+        let complete = self.history.back().is_some_and(|frame| {
+            !frame.warmup
+                && frame
+                    .metrics
+                    .iter()
+                    .any(|m| m.id != aida::STATUS_ID && m.usable_value().is_some())
+        });
+        if self
+            .aida_refresh
+            .advance(self.completed, aida_connected, complete, now)
+        {
+            self.refresh();
+            self.sample_immediately();
+        }
+        if visible && self.aida_refresh.animating(now) {
+            ctx.request_repaint_after(Duration::from_millis(35));
+        }
+    }
+
+    pub(crate) fn b3_highlights(&self) -> (f32, f32) {
+        self.aida_refresh.highlights(Instant::now())
     }
 
     pub(crate) fn sample_immediately(&mut self) {
@@ -399,7 +506,11 @@ impl Monitor {
                     return elevation::run(tx.clone(), stop.clone(), refresh, sample_now);
                 }
                 let prepared = if runtime_override.is_none() {
-                    Some(crate::portable::prepare()?)
+                    Some(crate::lifecycle::measure(
+                        crate::lifecycle::Log::Startup,
+                        "portable-powerlab-runtime",
+                        crate::portable::prepare,
+                    )?)
                 } else {
                     None
                 };
@@ -412,8 +523,16 @@ impl Monitor {
                 });
                 let mut config = monitoring_config(program);
                 config.fault = fault;
-                let _runtime = verify_runtime(&config.program)?;
-                let mut s = Supervisor::start_cancellable(config, &stop)?;
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                use crate::lifecycle::{self, Log};
+                let _runtime = lifecycle::measure(Log::Startup, "verify-powerlab-runtime", || {
+                    verify_runtime(&config.program, prepared.as_ref())
+                })?;
+                let mut s = lifecycle::measure(Log::Startup, "powerlab-provider-start", || {
+                    Supervisor::start_cancellable(config, &stop)
+                })?;
                 if let Some(v) = s.sampler_version() {
                     tx.send(Ok(SamplerEvent::Hello {
                         sampler_version: v,
@@ -425,7 +544,11 @@ impl Monitor {
                     if stop.load(Ordering::Acquire) {
                         let verdict = s.stop();
                         let _ = tx.send(Ok(SamplerEvent::Stopped(verdict)));
-                        break;
+                        return lifecycle::measure(
+                            Log::Shutdown,
+                            "confirm-sampler-job-empty",
+                            || s.confirm_owned_exit(),
+                        );
                     }
                     if refresh.swap(false, Ordering::AcqRel) {
                         s.refresh_hardware()?;
@@ -437,7 +560,11 @@ impl Monitor {
                         let ended = matches!(event, SamplerEvent::Stopped(_));
                         if tx.send(Ok(event)).is_err() {
                             let _ = s.stop();
-                            break;
+                            return lifecycle::measure(
+                                Log::Shutdown,
+                                "confirm-sampler-job-empty",
+                                || s.confirm_owned_exit(),
+                            );
                         }
                         if ended {
                             break;
@@ -448,6 +575,9 @@ impl Monitor {
             })();
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
+                false
+            } else {
+                true
             }
         }));
     }
@@ -463,6 +593,7 @@ impl Monitor {
         if !self.owns_reader() && self.export.is_none() {
             self.latest.clear();
             self.history.clear();
+            self.timing = SamplingTiming::default();
             self.captures.clear();
             self.series.clear();
             self.channels = channels::Channels::default();
@@ -574,6 +705,7 @@ impl Monitor {
                 let mut sample = *sample;
                 self.completed = self.completed.saturating_add(1);
                 sample.index = self.completed;
+                self.timing.observe(&sample);
                 self.channels.update(&sample);
                 if self.aida_requested {
                     let retained: std::collections::BTreeSet<_> = sample
@@ -717,19 +849,24 @@ impl Monitor {
         self.message = "Опрос…".into();
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> bool {
+        use crate::lifecycle::{self, Log};
         self.stop();
         self.rx.take();
-        if let Some(worker) = self.worker.take() {
+        let stopped = lifecycle::measure(Log::Shutdown, "powerlab-reader-join", || {
+            let Some(worker) = self.worker.take() else {
+                return true;
+            };
             let deadline = Instant::now() + Duration::from_secs(8);
             while !worker.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
-        }
-        self.aida.close();
+            worker.is_finished() && worker.join().unwrap_or(false)
+        });
+        let aida = lifecycle::measure(Log::Shutdown, "aida64-owned-close", || {
+            self.aida.try_close()
+        });
+        stopped && aida
     }
 
     pub fn next_generation(&self) -> u64 {
@@ -1081,6 +1218,7 @@ impl Monitor {
             ("sample_index".into(), frame.map_or(J::Null, |s| J::Float(f64::from(s.index)))),
             ("sample_window_ms".into(), frame.map_or(J::Null, |s| J::Float(s.window_ms))),
             ("sample_generation".into(), J::Float(self.generation as f64)),
+            ("series_timing".into(), self.timing.evidence()),
             ("sample_window_start_ms".into(), frame.map_or(J::Null, |s| J::Float(
                 s.timestamp_ms.saturating_sub(s.window_ms.max(0.0).round() as u64) as f64
             ))),
@@ -1336,37 +1474,48 @@ fn sample_memory(sample: &Sample) -> usize {
 }
 
 const PINNED_RUNTIME: &str = include_str!("../../third_party/powerlab-runtime/SHA256SUMS.json");
-fn verify_runtime(program: &std::path::Path) -> Result<Vec<std::fs::File>, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    if !program.is_file() {
-        return Err(
-            "В комплекте отсутствует внутренний sampler PowerLab. Повтори автоматическую подготовку зависимостей."
-                .into(),
-        );
+fn verify_runtime(
+    program: &std::path::Path,
+    prepared: Option<&crate::portable::Prepared>,
+) -> Result<Vec<std::fs::File>, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    if program.file_name().and_then(|name| name.to_str()) != Some("powerlab-sampler.exe") {
+        return Err("Не подтверждён файл запуска PowerLab".into());
     }
     let root = program.parent().ok_or("Каталог sampler недоступен")?;
     let manifest = powerlab_core::json::Json::parse(PINNED_RUNTIME).map_err(|e| e.to_string())?;
     let items = manifest.as_object().ok_or("Invalid pinned manifest")?;
-    let mut locks = Vec::with_capacity(items.len());
-    for (name, _) in items {
-        locks.push(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1)
-                .open(root.join(name))
-                .map_err(|e| format!("Компонент PowerLab {name}: {e}"))?,
-        );
-    }
-    let script = format!(
-        "$ErrorActionPreference='Stop';$root='{}';$m=ConvertFrom-Json -InputObject @'\n{}\n'@;foreach($p in $m.PSObject.Properties){{if((Get-FileHash -LiteralPath (Join-Path $root $p.Name) -Algorithm SHA256).Hash -ne $p.Value){{throw ('Component hash mismatch: '+$p.Name)}}}};'WSD_POWERLAB_VERIFIED'",
-        root.to_string_lossy().replace('\'', "''"),
-        PINNED_RUNTIME
-    );
-    let output =
-        crate::ps_exec::run_powershell_compact("powershell.exe", &script, Duration::from_secs(30))
-            .map_err(|e| e.to_string())?;
-    if !output.contains("WSD_POWERLAB_VERIFIED") {
-        return Err("Не подтверждена целостность PowerLab".into());
+    let mut locks = Vec::new();
+    for (name, value) in items {
+        let expected = value.as_str().ok_or("Invalid pinned SHA256")?;
+        let path = root.join(name);
+        if let Some(prepared) = prepared {
+            // The prepared payload already holds read handles on these exact
+            // bytes. Require agreement between both independently pinned manifests.
+            if !prepared.has_verified_hash(&path, expected) {
+                return Err(format!("Манифесты PowerLab не совпадают: {name}"));
+            }
+            continue;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(|e| format!("Компонент PowerLab {name}: {e}"))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !crate::content_hash::sha256(&mut file)
+                .map_err(|e| e.to_string())?
+                .eq_ignore_ascii_case(expected)
+        {
+            return Err(format!("Не подтверждена целостность PowerLab: {name}"));
+        }
+        locks.push(file);
     }
     Ok(locks)
 }
@@ -1374,6 +1523,31 @@ fn verify_runtime(program: &std::path::Path) -> Result<Vec<std::fs::File>, Strin
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    #[test]
+    fn engineering_timing_uses_valid_frames_and_exposes_sampling_gaps() {
+        let mut timing = SamplingTiming::default();
+        let mut sample = fixture_sample();
+        let start = sample.timestamp_ms;
+        for ordinal in 0..288 {
+            sample.timestamp_ms = start + ordinal * 3_000;
+            timing.observe(&sample);
+        }
+        let data: serde_json::Value = serde_json::from_str(&timing.evidence().render()).unwrap();
+        assert_eq!(data["elapsed_ms"].as_f64(), Some(861_000.0));
+        assert_eq!(data["mean_interval_ms"].as_f64(), Some(3_000.0));
+        let last = sample.timestamp_ms;
+        sample.metrics.clear();
+        sample.timestamp_ms = last + 3_000;
+        timing.observe(&sample);
+        sample = fixture_sample();
+        sample.timestamp_ms = last + 6_400;
+        timing.observe(&sample);
+        let data: serde_json::Value = serde_json::from_str(&timing.evidence().render()).unwrap();
+        assert_eq!(data["gaps"].as_f64(), Some(1.0));
+        assert_eq!(data["invalid_frames"].as_f64(), Some(1.0));
+        assert_eq!(data["max_interval_ms"].as_f64(), Some(6_400.0));
+    }
+
     #[test]
     #[ignore = "Read-only actual Windows sampler; explicit opt-in"]
     fn actual_embedded_reader_spike() {

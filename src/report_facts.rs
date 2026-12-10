@@ -209,12 +209,21 @@ pub fn documents(text: &str) -> Vec<(String, Json)> {
 impl Facts {
     pub fn parse(text: &str) -> Self {
         let docs = documents(text);
+        let latest_a5 = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, j))| j.get("driver_audit_revision").is_some())
+            .max_by_key(|(i, (_, j))| (s(j, "generated"), *i))
+            .map(|(i, _)| i);
+        let latest_intellibsod = docs
+            .iter()
+            .rposition(|(_, j)| crate::dump_manager::report_version(s(j, "schema")).is_some());
         let mut out = Self::default();
         let mut history = vec![];
         let mut disk_by_identity = BTreeMap::<String, usize>::new();
         let mut sensor_by_identity = BTreeMap::<(&str, &str, &str, &str), usize>::new();
         let mut checks = std::collections::BTreeSet::new();
-        for (source, j) in &docs {
+        for (index, (source, j)) in docs.iter().enumerate() {
             if j.get("System").is_some() && j.get("Cpu").is_some() {
                 let get = |k| j.get(k).unwrap_or(&Json::Null);
                 out.cpu = strings(get("Cpu"), "Models");
@@ -258,6 +267,61 @@ impl Facts {
                 out.computer = s(j, "computer_name").into();
                 out.date = s(j, "created_at").into();
             }
+            if Some(index) == latest_a5
+                && let Some(analysis) = j.get("analysis")
+            {
+                if s(j, "verdict") == "INCOMPLETE" || s(j, "pnp_status") == "NO_DATA" {
+                    out.limitations
+                        .push("A5: последнее наблюдение имеет неполное покрытие".into());
+                }
+                for finding in a(analysis, "findings")
+                    .iter()
+                    .filter(|f| s(f, "timing") == "CURRENT")
+                {
+                    out.findings.push(Finding {
+                        severity: if s(finding, "severity") == "PROBLEM" {
+                            2
+                        } else {
+                            1
+                        },
+                        title: format!("A5 · {}", s(finding, "component")),
+                        when: s(finding, "last_seen").into(),
+                        why: s(finding, "explanation").into(),
+                        check: s(finding, "recommendation").into(),
+                        evidence: format!(
+                            "{} · {} · {}",
+                            source,
+                            s(finding, "rule_id"),
+                            s(finding, "source")
+                        ),
+                    });
+                }
+            }
+            if Some(index) == latest_intellibsod {
+                let count = n(j, "confirmed_incidents").unwrap_or(0.);
+                if count > 0. {
+                    out.findings.push(Finding {
+                        severity: 1,
+                        title: format!(
+                            "IntelliBSOD · {count:.0} зарегистрированных инцидентов и событий"
+                        ),
+                        when: s(j, "observation_end").into(),
+                        why: s(j, "conclusion").into(),
+                        check: s(j, "recommendation").into(),
+                        evidence: format!(
+                            "{source} · {} → {} · {}",
+                            s(j, "observation_start"),
+                            s(j, "observation_end"),
+                            s(j, "coverage")
+                        ),
+                    });
+                }
+                if s(j, "coverage") == "PARTIAL" {
+                    out.limitations.push(
+                        "IntelliBSOD: часть источников, файлов или символов недоступна".into(),
+                    );
+                }
+            }
             if j.get("incidents").is_some() {
                 for incident in a(j, "incidents") {
                     out.findings.push(Finding{severity:2,title:"Неожиданное завершение работы".into(),when:s(incident,"last_activity").into(),why:"Зафиксирован инцидент выключения. Причина не установлена; события 41/6008 не доказывают неисправность питания.".into(),check:"Проверить повторяемость, связанные BugCheck/WHEA и журналы за тот же интервал.".into(),evidence:format!("{} · sources={} · BSOD={}",source,strings(incident,"sources"),s(incident,"bsod"))});
@@ -283,13 +347,15 @@ impl Facts {
                     } else if check.effective_result() != crate::deep_checks::CheckResult::Ok {
                         use crate::deep_checks::ChkdskFinding;
                         let title = match check.finding_class() {
-                            Some(ChkdskFinding::Repaired) => {
+                            Some(ChkdskFinding::Repaired | ChkdskFinding::RepairedOnline) => {
                                 "CHKDSK сообщил об исправлении. Нужна повторная проверка тома."
                                     .into()
                             }
-                            Some(ChkdskFinding::ProblemsFound) => {
-                                "CHKDSK обнаружил проблемы. Исправление не подтверждено.".into()
-                            }
+                            Some(
+                                ChkdskFinding::ProblemsFound
+                                | ChkdskFinding::RepairRequired
+                                | ChkdskFinding::OfflineRepairRequired,
+                            ) => "CHKDSK обнаружил проблемы. Исправление не подтверждено.".into(),
                             _ => format!("{name}: {detail}"),
                         };
                         out.findings.push(Finding {

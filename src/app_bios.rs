@@ -253,7 +253,11 @@ impl WinStateDiagApp {
             return;
         }
         let Some(Ok(p)) = &self.passport else { return };
+        let mut files: Vec<_> = crate::ram_details::evidence(&p.dimms).into_iter().collect();
         if p.bios_identity.version.is_empty() && p.bios_identity.date.is_empty() {
+            if !files.is_empty() {
+                self.contribute_evidence_to(package, "RAM", files);
+            }
             return;
         }
         let id = p.bios_identity.json();
@@ -285,18 +289,15 @@ impl WinStateDiagApp {
             check_json,
             self.bios_cached().is_some()
         );
-        self.contribute_evidence_to(
-            package,
-            "BIOS",
-            vec![
+        files.extend([
                 EvidenceFile::new("BIOS_Identity.json", json.into_bytes()),
                 EvidenceFile::new(
                     "BIOS_Update.txt",
                     format!("Установлено: {display}\n{result}\nИсходные данные: {id}\n")
                         .into_bytes(),
                 ),
-            ],
-        );
+        ]);
+        self.contribute_evidence_to(package, "BIOS / RAM", files);
     }
 }
 

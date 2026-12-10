@@ -205,7 +205,7 @@ fn ai_analysis_dpi_screenshots() {
                 capacity: Some((24 << 30, 107 << 30)),
             },
         ];
-        space.scan = Some(scan);
+        space.scan = Some(scan.into());
         space.open = true;
         space.refresh_rows();
     }
@@ -274,7 +274,8 @@ fn ai_analysis_dpi_screenshots() {
             continue;
         }
         if scene.starts_with("benchmark") {
-            // A new viewport must open with the installed model in view.
+            // Each DPI run replays an independent interaction sequence.
+            app.client_report.benchmark = Default::default();
             app.apply(Action::OpenCpuBenchmark);
         }
         let context = egui::Context::default();
@@ -311,8 +312,8 @@ fn ai_analysis_dpi_screenshots() {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let mut catalog_state =
-            (scene == "benchmark-catalog").then(crate::ui::cpu_benchmark::catalog_capture_state);
+        let mut catalog_state = matches!(scene.as_str(), "benchmark-catalog" | "benchmark-mobile")
+            .then(|| crate::ui::cpu_benchmark::catalog_capture_state(scene == "benchmark-mobile"));
         let comparison = scene == "benchmark-270k-table";
         let frames = if comparison {
             23
@@ -408,7 +409,9 @@ fn ai_analysis_dpi_screenshots() {
                             ui.style_mut(),
                             ui::paint::ButtonKind::Secondary,
                         );
-                        let _ = draw_c8(ui, &mut app.repair_center.tools, true);
+                        let bounds = rg::Rect::new(0, 0, ui.available_width() as i32, 774);
+                        let origin = ui.cursor().min;
+                        let _ = draw_c8(ui, &mut app.repair_center.tools, bounds, origin, true);
                     });
                 } else if let Some(state) = &mut catalog_state {
                     egui::CentralPanel::default().show(ui, |ui| {
@@ -446,7 +449,7 @@ fn ai_analysis_dpi_screenshots() {
                 };
                 match frame_index {
                     2 => {
-                        position("614,3 · 0 %");
+                        position("614,3 · 100 %");
                         target = benchmark_add_button(&output, "AMD Ryzen 9 9950X3D").unwrap();
                     }
                     7 => {
@@ -457,10 +460,10 @@ fn ai_analysis_dpi_screenshots() {
                         position("Выбрано 2 из 5");
                         position("642,8");
                         position("558,4");
-                        target = position("614,3 · 0 %");
+                        target = position("614,3 · 100 %");
                     }
                     16 => {
-                        assert!(visible_benchmark_text(&output, "614,3 · 0 %").is_none());
+                        assert!(visible_benchmark_text(&output, "614,3 · 100 %").is_none());
                         target = position("К моему CPU");
                     }
                     _ => {}
@@ -513,17 +516,31 @@ fn ai_analysis_dpi_screenshots() {
                         "Licenses",
                     ],
                     "benchmark" => &["Core i7-11700K", "Blender · CPU-рендеринг", "Ваш CPU"],
-                    "benchmark-270k" => &["Intel Core Ultra 7 270K Plus", "Ваш CPU", "614,3 · 0 %"],
+                    "benchmark-270k" => {
+                        &["Intel Core Ultra 7 270K Plus", "Ваш CPU", "614,3 · 100 %"]
+                    }
                     "benchmark-270k-table" => &[
-                        "614,3 · 0 %",
+                        "614,3 · 100 %",
                         "Выбрано 2 из 5",
                         "Характеристика",
                         "614,3",
                         "642,8",
                         "558,4",
-                        "0 %",
-                        "+4,6 %",
-                        "−9,1 %",
+                        "100 %",
+                        "104,6 %",
+                        "90,9 %",
+                    ],
+                    "benchmark-mobile" => &[
+                        "Мобильные",
+                        "Мой процессор",
+                        "Выбрано 2 из 6",
+                        "Intel Core i5-1235U",
+                        "AMD Ryzen 5 7530U",
+                        "63,8",
+                        "80,3",
+                        "79,5 %",
+                        "100 %",
+                        "55,9–103,8",
                     ],
                     "benchmark-catalog" => &[
                         "Intel Core Ultra 7 270K Plus",
@@ -557,7 +574,8 @@ fn ai_analysis_dpi_screenshots() {
                 fn visible(shape: &egui::Shape, clip: egui::Rect, expected: &str) -> bool {
                     match shape {
                         egui::Shape::Text(t) => {
-                            clip.contains(t.pos) && t.galley.text().contains(expected)
+                            clip.intersects(shape.visual_bounding_rect())
+                                && t.galley.text().contains(expected)
                         }
                         egui::Shape::Vec(items) => {
                             items.iter().any(|item| visible(item, clip, expected))

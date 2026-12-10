@@ -118,7 +118,7 @@ trait Platform: Default {
     fn alive(&self, child: &Self::Child) -> bool;
     fn minimize_new(&self, child: &mut Self::Child);
     fn read(&self) -> io::Result<Option<String>>;
-    fn close(&self, child: Self::Child);
+    fn close(&self, child: Self::Child) -> bool;
 }
 
 #[cfg(windows)]
@@ -147,7 +147,9 @@ impl Platform for Local {
     fn read(&self) -> io::Result<Option<String>> {
         Ok(None)
     }
-    fn close(&self, _: ()) {}
+    fn close(&self, _: ()) -> bool {
+        true
+    }
 }
 
 struct Reader<P: Platform> {
@@ -292,10 +294,10 @@ impl<P: Platform> Reader<P> {
         Ok(sensors)
     }
 
-    fn close(&mut self) {
-        if let Some(child) = self.owned.take() {
-            self.platform.close(child);
-        }
+    fn close(&mut self) -> bool {
+        self.owned
+            .take()
+            .is_none_or(|child| self.platform.close(child))
     }
 }
 
@@ -339,11 +341,12 @@ impl Link {
         }
     }
 
-    pub(super) fn close(&self) {
-        self.reader
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .close();
+    pub(super) fn try_close(&self) -> bool {
+        match self.reader.try_lock() {
+            Ok(mut reader) => reader.close(),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner().close(),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
     }
 }
 
@@ -363,7 +366,10 @@ fn append_readings(sample: &mut Sample, readings: Vec<Metric>, observed_at: u64)
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.close();
+        self.reader
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .close();
     }
 }
 
@@ -690,10 +696,11 @@ mod tests {
         fn read(&self) -> io::Result<Option<String>> {
             Ok(self.block.borrow().clone())
         }
-        fn close(&self, child: Self::Child) {
+        fn close(&self, child: Self::Child) -> bool {
             assert_eq!(child, 123);
             self.own_running.set(false);
             self.closes.set(self.closes.get() + 1);
+            true
         }
     }
 

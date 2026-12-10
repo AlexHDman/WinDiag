@@ -82,6 +82,7 @@ fn tab_events(page: Page, d: &i18n::Dict) -> Vec<Vec<egui::Event>> {
         Page::Diagnostics => rects[0].center(),
         Page::Hardware => rects[1].center(),
         Page::Repair => rects[2].center(),
+        Page::Maintenance => rects[3].center(),
     })
 }
 
@@ -122,8 +123,18 @@ fn page_tabs_switch_between_diagnostics_and_hardware() {
         assert_eq!(app.page, Page::Diagnostics, "default page");
         let (texts, _) = frame(&mut app, &ctx, vec![]);
         // Both tabs always visible (common header).
-        assert!(texts.iter().any(|t| t == d.page_diagnostics), "{lang:?}");
-        assert!(texts.iter().any(|t| t == d.page_hardware), "{lang:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.to_lowercase() == d.page_diagnostics.to_lowercase()),
+            "{lang:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.to_lowercase() == d.page_hardware.to_lowercase()),
+            "{lang:?}"
+        );
         // Diagnostics page: stage table + passport with the thin GPO row,
         // the compact report row; no crash / power cards.
         assert!(texts.iter().any(|t| t == d.stages_table_title));
@@ -131,12 +142,11 @@ fn page_tabs_switch_between_diagnostics_and_hardware() {
         assert!(texts.iter().any(|t| t == d.gpo_row_label));
         // v1.0: report actions live in the journal header; the idle
         // "Диагностика не выполнялась" block is gone.
-        assert!(texts.iter().any(|t| t
-            == if lang == Language::Ru {
-                "Отчёт ИИ"
-            } else {
-                "AI report"
-            }));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == if lang == Language::Ru { "ИИ" } else { "AI" })
+        );
         assert!(!texts.iter().any(|t| t == d.result_idle));
         // GPO / ADMX is a very small secondary card (title + one line).
         assert!(l::GPO_COMPACT_CARD[3] <= 60.0);
@@ -202,7 +212,7 @@ fn switching_pages_preserves_every_module_state() {
 }
 
 #[test]
-fn crash_analysis_preserves_the_original_dump_and_lands_in_the_report() {
+fn crash_analysis_reports_findings_and_preserves_the_unbundled_original() {
     let (mut app, exe) = app_in("crash");
     let dump_dir = exe.join("Minidump");
     std::fs::create_dir_all(&dump_dir).unwrap();
@@ -232,7 +242,6 @@ fn crash_analysis_preserves_the_original_dump_and_lands_in_the_report() {
         bugcheck: None,
         status: crash_dump::AnalysisStatus::Completed,
         raw: crash_dump::tests::NVIDIA_ANALYZE.to_string(),
-        bytes: Some(std::fs::read(&dump_path).unwrap()),
         module_info: None,
         resolution: None,
     }]));
@@ -254,11 +263,11 @@ fn crash_analysis_preserves_the_original_dump_and_lands_in_the_report() {
             .any(|n| n.starts_with("CrashDump_Summary_") && n.ends_with(".json")),
         "{names:?}"
     );
-    let copy = files
-        .iter()
-        .find(|f| f.name.ends_with(".dmp"))
-        .expect("original dump copied into the report");
-    assert_eq!(copy.bytes, original);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_ascii_lowercase().ends_with(".dmp"))
+    );
     let manifest = files
         .iter()
         .find(|f| f.name == crate::manifest::MANIFEST_FILE)
@@ -280,7 +289,14 @@ fn analyze_without_debugger_does_nothing_and_install_is_explicit() {
     assert!(app.crash_rx.is_none());
     assert_eq!(app.crash.busy, CrashBusy::Idle);
     let vm = app.crash_vm();
-    assert!(vm.debugger_missing && !vm.can_analyze);
+    assert!(!vm.can_analyze);
+    assert_eq!(vm.analyzer, crate::ui::vm::AnalyzerButtonVm::Check);
+    app.dump_manager
+        .apply_analyzer_check(crate::dump_manager::analyzer::AnalyzerCheck::Missing);
+    assert_eq!(
+        app.crash_vm().analyzer,
+        crate::ui::vm::AnalyzerButtonVm::Missing
+    );
     // v1.0: nothing is installed until the explicit click; the click starts
     // the embedded (hidden, observed) install — no blind re-scan loop.
     assert_eq!(app.crash.install, InstallState::Idle);

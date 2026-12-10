@@ -429,17 +429,7 @@ fn lkr_signal(_r: &LiveKernelReport) -> Signal {
 
 /// Seconds since 0000 of an ISO `YYYY-MM-DDTHH:MM:SS` (comparison only).
 fn secs(t: &str) -> Option<i64> {
-    let b = t.as_bytes();
-    if b.len() < 19 {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (h, mi, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    // Days from a simple civil calendar (exact enough for ordering and
-    // minute windows inside a year boundary).
-    let days = y * 372 + mo * 31 + d;
-    Some(((days * 24 + h) * 60 + mi) * 60 + s)
+    crate::dump_manager::epoch_of_evidence(t)
 }
 
 /// Live kernel reports written within the incident window (10 minutes
