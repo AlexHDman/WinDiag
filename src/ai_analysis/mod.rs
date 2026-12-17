@@ -465,7 +465,7 @@ pub fn save(analysis: &Analysis, source: &Path) -> Result<PathBuf, Error> {
     text.push_str(&record.render());
     if text.len() > MAX_SAVED_ANALYSIS {
         return Err(Error::Source(
-            "Заключение превышает безопасный предел 3 МиБ".into(),
+            "Заключение превышает безопасный предел 3145728 B".into(),
         ));
     }
     for n in 0..10000 {

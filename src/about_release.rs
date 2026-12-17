@@ -120,6 +120,9 @@ fn version(raw: &str) -> Option<[u32; 3]> {
 }
 
 pub fn installed() -> &'static str {
+    if cfg!(feature = "satin-soft") {
+        return crate::APP_VERSION;
+    }
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
         #[cfg(windows)]
@@ -192,7 +195,12 @@ fn stable(value: &Json, current: &str) -> Result<Record, Failure> {
     }
     let tag = string(value, "tag_name");
     let published = version(tag).ok_or(Failure::Invalid)?;
-    let current = version(current).ok_or(Failure::Invalid)?;
+    let base = if current == "1.47a" && cfg!(feature = "satin-soft") {
+        "1.47"
+    } else {
+        current
+    };
+    let current = version(base).ok_or(Failure::Invalid)?;
     let relation = match published.cmp(&current) {
         std::cmp::Ordering::Less => Relation::Ahead,
         std::cmp::Ordering::Equal => Relation::Current,
@@ -450,7 +458,8 @@ fn fetch_release() -> Release {
 
 #[cfg(test)]
 pub(crate) fn fixture() -> Release {
-    let tag = format!("v{}", crate::APP_VERSION);
+    // Releases use numeric tags even when the local preview has a letter suffix.
+    let tag = format!("v{}", crate::APP_VERSION.trim_end_matches('a'));
     parse_latest(
         &format!(
             r#"{{"draft":false,"prerelease":false,"tag_name":"{tag}","published_at":"2026-11-19T14:00:00Z","body":"Offline Blender CPU catalog\nGitHub release download","html_url":"{RELEASES_PAGE}/tag/{tag}","assets":[{{"name":"WinDiag.exe","state":"uploaded","browser_download_url":"{RELEASES_PAGE}/download/{tag}/WinDiag.exe"}}]}}"#

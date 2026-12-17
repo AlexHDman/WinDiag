@@ -105,6 +105,8 @@ pub enum TestBlockVm {
 /// Crash Dump / BSOD Analyzer card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrashVm {
+    pub windbg: String,
+    pub newer: bool,
     pub overview: crate::dump_manager::Counters,
     pub recent: Vec<crate::dump_manager::RecentIncident>,
     pub headline: String,
@@ -671,9 +673,10 @@ pub enum Action {
     SaveMarkdown,
     SnapshotMarkdown,
     ExportReportZip,
+    ShareCounts,
     ExportAi,
     OpenAiAnalysis,
-    CreatePoster,
+    CreatePoster(bool),
     OpenCpuBenchmark,
     CopyPassportRow(usize),
     SelectAiArchive,
@@ -698,6 +701,8 @@ pub enum Action {
     ShowAnalyzerLog,
     /// Explicit user click: official Microsoft WinDbg installation.
     InstallAnalyzer,
+    UpdateAnalyzer,
+    CheckAnalyzer,
     RestoreAnalyzer,
     /// v0.4.5: re-sample the hardware sensors (writes evidence).
     RefreshSensors,

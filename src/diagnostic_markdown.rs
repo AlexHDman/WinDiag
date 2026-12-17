@@ -241,11 +241,14 @@ struct PrimaryEvidence {
 
 #[derive(Default)]
 struct Projection {
+    measured: Vec<usize>,
     blocks: BTreeMap<usize, Vec<String>>,
     status: Status,
     checks: Vec<(String, Status, usize)>,
     findings: Vec<Finding>,
     state_summary: Option<BTreeMap<String, String>>,
+    repair: Option<(String, String, bool)>,
+    repair_started: Option<String>,
     coverage: Coverage,
     encoding: String,
     items: Option<usize>,
@@ -774,9 +777,83 @@ impl Report {
                     || (self.operations.is_empty() && note.observation >= self.run_start)
             })
             .collect();
+        let mut available = summary_notes.clone();
+        available.extend(
+            notes
+                .iter()
+                .copied()
+                .filter(|n| n.operation == operations::SHARED),
+        );
+        // Only top-level receipts from this session can supersede checks.
+        // A later failed attempt or new diagnostic invalidates an earlier success.
+        let mut repairs = BTreeMap::new();
+        for n in notes {
+            if n.operation == operations::HISTORICAL_REPAIR {
+                continue;
+            }
+            if let Some((check, at, ok)) = &n.data.repair
+                && let Some(op) = last_complete
+                && let Some(end) = op.finished.as_deref()
+                && let (Some(end), Some(at_key)) = (local_clock(end), local_clock(at))
+                && at_key >= end
+                && self.operations.last().is_some_and(|o| o.id == op.id)
+            {
+                let e = repairs
+                    .entry(check.as_str())
+                    .or_insert((at_key, *ok, n.name.as_str()));
+                if at_key > e.0 {
+                    *e = (at_key, *ok, n.name.as_str());
+                } else if at_key == e.0 {
+                    e.1 &= *ok;
+                }
+            }
+        }
+        let resolved = |label: &str| repairs.get(label).is_some_and(|(_, verified, _)| *verified);
+        let combined_status = |area: usize| {
+            let checks = summary_notes
+                .iter()
+                .flat_map(|n| n.data.checks.iter())
+                .filter(|(_, _, s)| *s == area);
+            // A verified SFC may share section 18 with healthy DISM and CHKDSK.
+            // Keep independent findings, including unverified or missing checks.
+            if checks.clone().any(|(label, _, _)| resolved(label))
+                && checks.clone().all(|(label, status, _)| {
+                    resolved(label) || matches!(status, Status::Ok | Status::Info)
+                })
+                && !summary_notes.iter().any(|n| {
+                    n.data
+                        .findings
+                        .iter()
+                        .any(|f| f.section == area && !resolved(&f.label))
+                })
+            {
+                return Status::Ok;
+            }
+            if matches!(area, 8 | 10 | 11 | 12) {
+                let reported = area_status(&available, area);
+                if !reported.is_issue()
+                    && available.iter().any(|n| n.data.measured.contains(&area))
+                    && matches!(
+                        reported,
+                        Status::Unavailable
+                            | Status::Unknown
+                            | Status::NotSupported
+                            | Status::NotRun
+                            | Status::Skipped
+                    )
+                {
+                    Status::Partial
+                } else {
+                    reported
+                }
+            } else {
+                area_status(&summary_notes, area)
+            }
+        };
         let mut findings: Vec<_> = summary_notes
             .iter()
             .flat_map(|n| n.data.findings.iter())
+            .filter(|f| !resolved(&f.label))
             .collect();
         findings.sort_by_key(|v| std::cmp::Reverse(v.status.weight()));
         let state = summary_notes
@@ -819,10 +896,12 @@ impl Report {
         }
         let source_start = notes
             .iter()
+            .filter(|n| n.data.adapter == "intellibsod")
             .filter_map(|n| n.data.source_times.0.as_deref())
             .min();
         let source_end = notes
             .iter()
+            .filter(|n| n.data.adapter == "intellibsod")
             .filter_map(|n| n.data.source_times.1.as_deref())
             .max();
         writeln!(out, "# EXPC WinDiag Diagnostic Report")?;
@@ -872,19 +951,52 @@ impl Report {
                             "| Проверки в момент снимка | RUNNING · в отчёте сохранены завершённые результаты |"
                         )?;
                     }
-                    if let Some(start) = source_start {
+                    if let Some(op) = last_complete
+                        && let Some(end) = &op.finished
+                    {
                         writeln!(
                             out,
-                            "| Начало проверки в первичных данных | {} |",
-                            Cell(start)
+                            "| {} {} | {} → {} · {} |",
+                            if op.id.starts_with("archive:") {
+                                "Только модуль EXPC"
+                            } else {
+                                "Диагностика"
+                            },
+                            op.mode,
+                            Cell(&op.started),
+                            Cell(end),
+                            span_text(&op.started, end)
                         )?;
                     }
+                    for n in notes {
+                        if let Some((check, end, _)) = &n.data.repair {
+                            let id = n
+                                .name
+                                .strip_prefix("Repair_")
+                                .and_then(|v| v.strip_suffix(".json"))
+                                .unwrap_or_default();
+                            let path = format!("Repair/{id}/{check}/repair-command.json");
+                            if let Some(start) = notes
+                                .iter()
+                                .find(|x| x.name == path)
+                                .and_then(|x| x.data.repair_started.as_ref())
+                            {
+                                writeln!(
+                                    out,
+                                    "| Ремонт {} | {} → {} · {} |",
+                                    Cell(check),
+                                    Cell(start),
+                                    Cell(end),
+                                    span_text(start, end)
+                                )?;
+                            }
+                        }
+                    }
+                    if let Some(start) = source_start {
+                        writeln!(out, "| Исторический охват событий с | {} |", Cell(start))?;
+                    }
                     if let Some(end) = source_end {
-                        writeln!(
-                            out,
-                            "| Окончание проверки в первичных данных | {} |",
-                            Cell(end)
-                        )?;
+                        writeln!(out, "| Исторический охват событий по | {} |", Cell(end))?;
                     }
                     for (label, value) in &passport {
                         writeln!(out, "| {label} | {} |", Cell(value))?;
@@ -895,6 +1007,42 @@ impl Report {
                             "| Закрытие | {end} |\n| Продолжительность | {} с |",
                             self.clock.elapsed().as_secs()
                         )?;
+                    }
+                    if phase == "PARTIAL" {
+                        // Keep the cause visible in the compact two-file ZIP, even
+                        // when the long source inventory is moved to Evidence.json.
+                        if notes.is_empty() {
+                            writeln!(out, "| Ограничение | Источники пока не поступили |")?;
+                        }
+                        if self.running_snapshot {
+                            writeln!(out, "| Ограничение | Снимок во время диагностики |")?;
+                        }
+                        if self.problem {
+                            writeln!(
+                                out,
+                                "| Ограничение | Сбор прерван или завершился с ошибкой |"
+                            )?;
+                        }
+                        if let Some(op) = self.operations.last()
+                            && (matches!(op.coverage, "LIMITED" | "UNAVAILABLE")
+                                || matches!(op.state, "RUNNING" | "CANCELLED" | "COLLECTION_ERROR"))
+                        {
+                            writeln!(
+                                out,
+                                "| Покрытие операции | {} · {} · {} · сведения о проверках в §03 |",
+                                Cell(&op.id),
+                                op.state,
+                                op.coverage
+                            )?;
+                        }
+                        for n in notes.iter().filter(|n| n.data.coverage.is_loss()) {
+                            writeln!(
+                                out,
+                                "| Ограничение источника | {} · {} |",
+                                Cell(&n.name),
+                                n.data.coverage.label()
+                            )?;
+                        }
                     }
                 }
                 1 => {
@@ -951,7 +1099,17 @@ impl Report {
                         aggregate.code(),
                         code("system").code(),
                         hardware.code(),
-                        code("repair_status").code()
+                        state
+                            .and_then(|s| s.get("repair_status"))
+                            .map(String::as_str)
+                            .filter(|s| *s != "NOT_RUN")
+                            .unwrap_or_else(|| if repairs.is_empty() {
+                                "NOT_RUN"
+                            } else if repairs.values().all(|(_, ok, _)| *ok) {
+                                "REPAIR_SUCCESS"
+                            } else {
+                                "RESULT_UNKNOWN"
+                            })
                     )?;
                     for (label, sec) in [
                         ("Накопители", 10),
@@ -963,7 +1121,7 @@ impl Report {
                         ("Аварийные выключения", 16),
                         ("Выполненные работы", 26),
                     ] {
-                        let status = area_status(&summary_notes, sec);
+                        let status = combined_status(sec);
                         writeln!(out, "| {label} | {} · §{sec:02} |", status.code())?;
                     }
                     writeln!(
@@ -991,6 +1149,16 @@ impl Report {
                 }
                 2 => {
                     let mut seen = BTreeSet::new();
+                    for (check, (_, ok, file)) in &repairs {
+                        if *ok {
+                            writeln!(
+                                out,
+                                "- **{} · исправлено и проверено** · SUCCESS_VERIFIED · {}. Исходная находка сохранена в истории.",
+                                Cell(check),
+                                Cell(file)
+                            )?;
+                        }
+                    }
                     for item in &findings {
                         if seen.insert((
                             item.section,
@@ -1039,7 +1207,13 @@ impl Report {
                                 "| {} | {} | {} | {} | §{section:02} | {} | {} |",
                                 Cell(label),
                                 status.execution(),
-                                status.finding(),
+                                if resolved(label)
+                                    && last_complete.is_some_and(|op| op.id == entry.operation)
+                                {
+                                    "RESOLVED · SUCCESS_VERIFIED"
+                                } else {
+                                    status.finding()
+                                },
                                 if phase == "VERIFYING" {
                                     "VERIFYING"
                                 } else {
@@ -1051,7 +1225,7 @@ impl Report {
                         }
                     }
                     for (i, title) in HEADINGS.iter().enumerate().take(28).skip(4) {
-                        let status = area_status(&summary_notes, i);
+                        let status = combined_status(i);
                         let mut sources = notes
                             .iter()
                             .filter(|n| n.data.blocks.contains_key(&i))
@@ -1066,7 +1240,11 @@ impl Report {
                         writeln!(
                             out,
                             "| {title} | {} | {} | {export} | §{i:02} | Наличие результатов |",
-                            status.execution(),
+                            if status == Status::Partial {
+                                "PARTIAL"
+                            } else {
+                                status.execution()
+                            },
                             status.finding()
                         )?;
                     }
@@ -1218,6 +1396,23 @@ fn write_fenced(out: &mut impl Write, evidence: &PrimaryEvidence) -> io::Result<
     writeln!(out, "{fence}")
 }
 
+fn local_clock(s: &str) -> Option<i64> {
+    // Native command receipts use local wall time, without an offset.
+    let local = s.get(..19)?;
+    if local.as_bytes().get(10) != Some(&b'T') {
+        return None;
+    }
+    crate::dump_manager::epoch_of_evidence(&format!("{local}Z"))
+}
+fn span_text(start: &str, end: &str) -> String {
+    let span = crate::dump_manager::epoch_of_evidence(start)
+        .zip(crate::dump_manager::epoch_of_evidence(end))
+        .or_else(|| local_clock(start).zip(local_clock(end)));
+    match span {
+        Some((a, b)) if b >= a => format!("{} мин {} с", (b - a) / 60, (b - a) % 60),
+        _ => "длительность неизвестна".into(),
+    }
+}
 fn area_status(notes: &[&Note], section: usize) -> Status {
     let mut present = false;
     let mut incomplete = false;

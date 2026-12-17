@@ -439,6 +439,7 @@ pub struct SessionPackage {
     markdown_passport_recorded: bool,
     markdown_runs: usize,
     markdown_only: bool,
+    embedded_receipt: Option<crate::diagnostic_markdown::Published>,
     #[cfg(test)]
     pub fail_next_replace: bool,
 }
@@ -489,6 +490,7 @@ impl SessionPackage {
             markdown_passport_recorded: false,
             markdown_runs: 0,
             markdown_only: false,
+            embedded_receipt: None,
             #[cfg(test)]
             fail_next_replace: false,
         }
@@ -511,8 +513,13 @@ impl SessionPackage {
         }
         let session = self.session.clone().ok_or("Diagnostic session required")?;
         let name = self.resolve(&session.client, &session.computer, date)?.base;
+        let root = if self.deferred {
+            logs_dir(&self.reports_root).join("MarkdownWork")
+        } else {
+            self.reports_root.clone()
+        };
         self.markdown = Some(
-            crate::diagnostic_markdown::writer::Writer::new(&self.reports_root, &name, &session)
+            crate::diagnostic_markdown::writer::Writer::new(&root, &name, &session)
                 .map_err(|e| e.to_string())?,
         );
         Ok(())
@@ -542,6 +549,38 @@ impl SessionPackage {
             .markdown
             .as_ref()
             .ok_or("Материалы Markdown ещё не собраны.")?;
+        if self.deferred
+            && let Some(target) = copy
+        {
+            use std::io::Write;
+            use std::sync::atomic::Ordering;
+            let zip = self
+                .final_zip()
+                .ok_or("Сначала дождитесь сохранения отчёта ZIP.")?;
+            let embedded = read_zip(&zip)?
+                .into_iter()
+                .find(|file| file.name == "AI.md")
+                .ok_or("В архиве нет AI.md.")?;
+            let hash = crate::content_hash::sha256(embedded.bytes.as_slice())
+                .map_err(|error| error.to_string())?;
+            let receipt = self
+                .embedded_receipt
+                .as_ref()
+                .filter(|receipt| receipt.hash == hash)
+                .ok_or("Контрольная сумма AI.md не соответствует сохранённой ревизии.")?;
+            crate::diagnostic_markdown::write_atomic(target, false, |out| {
+                out.write_all(&embedded.bytes)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "Markdown export cancelled",
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+            return Ok((target.to_path_buf(), receipt.clone()));
+        }
         report
             .snapshot(pending, copy, cancel)
             .map_err(|error| error.to_string())
@@ -1193,7 +1232,10 @@ impl SessionPackage {
                 .is_some_and(|status| matches!(status, "ERROR" | "CANCELLED"));
         if self.markdown_only && self.pending.is_empty() {
             self.trace_finalization("markdown", "verify_started", None);
-            let result = self
+            if self.deferred {
+                self.rebuild_inner(true)?;
+            } else {
+                let result = self
                 .markdown
                 .as_ref()
                 .ok_or_else(|| "Markdown session unavailable".to_owned())
@@ -1205,15 +1247,16 @@ impl SessionPackage {
                         Err("Markdown: экспорт части источников не подтверждён; оригиналы сохранены.".into())
                     }
                 });
-            match result {
-                Ok(()) => {
-                    self.needs_finalize = false;
-                    self.last_error = None;
-                    return Ok(Vec::new());
-                }
-                Err(error) => {
-                    self.markdown_error = Some(error);
-                    self.rebuild_inner(true)?;
+                match result {
+                    Ok(()) => {
+                        self.needs_finalize = false;
+                        self.last_error = None;
+                        return Ok(Vec::new());
+                    }
+                    Err(error) => {
+                        self.markdown_error = Some(error);
+                        self.rebuild_inner(true)?;
+                    }
                 }
             }
         }
@@ -1696,6 +1739,17 @@ impl SessionPackage {
             windows_product,
             windows_build,
         };
+        if let Some((sid, _)) = &ctx.session
+            && let Some(index) = storage_analysis::build(
+                &entries,
+                sid,
+                self.markdown_operation_id().as_deref(),
+                &crate::app::local_iso(ctx.created_at),
+            )
+        {
+            entries.retain(|f| f.name != "StorageAnalysis.json");
+            entries.push(index);
+        }
         if let Some(report) = crate::report_v3::build(&ctx, &entries) {
             entries.extend(report);
         }
@@ -1722,6 +1776,17 @@ impl SessionPackage {
                 return Ok(id.zip_path);
             }
         }
+        let receipt = if self.deferred
+            && let Some(report) = &self.markdown
+        {
+            Some(embed_session_markdown(
+                &mut entries,
+                report,
+                self.execution_override.as_deref(),
+            )?)
+        } else {
+            None
+        };
         #[cfg(test)]
         let fail = std::mem::replace(&mut self.fail_next_replace, false);
         #[cfg(not(test))]
@@ -1749,7 +1814,9 @@ impl SessionPackage {
         }
         // ZIP staging borrows the evidence. Markdown can take ownership once
         // that borrow ends, without duplicating the entire diagnostic snapshot.
-        if let Some(report) = &self.markdown
+        if let Some(receipt) = receipt {
+            self.embedded_receipt = Some(receipt);
+        } else if let Some(report) = &self.markdown
             && let Err(error) = report.record(entries)
         {
             self.markdown_error = Some(error.to_string());
@@ -1759,6 +1826,118 @@ impl SessionPackage {
         self.state_reasons_dirty = false;
         Ok(id.zip_path)
     }
+}
+
+/// Keep a manifest mapping to the original logical paths while storing a
+/// repeated payload once. SHA-256 identifies candidates; full equality is
+/// checked before choosing the first path as the physical entry.
+fn add_evidence_aliases(entries: &mut [EvidenceFile]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let mut sizes = BTreeMap::new();
+    for file in entries.iter() {
+        *sizes.entry(file.bytes.len()).or_insert(0usize) += 1;
+    }
+    let mut identities = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for file in entries
+        .iter()
+        .filter(|f| f.name != "manifest.json" && f.name != "AI.md")
+    {
+        if sizes[&file.bytes.len()] < 2 {
+            continue;
+        }
+        let digest =
+            crate::content_hash::sha256(file.bytes.as_slice()).map_err(|e| e.to_string())?;
+        let first = identities.entry(digest.clone()).or_insert(file);
+        if first.name != file.name && first.bytes == file.bytes {
+            aliases.insert(
+                file.name.clone(),
+                serde_json::json!({
+                    "entry": first.name, "sha256": digest, "bytes": file.bytes.len(),
+                }),
+            );
+        }
+    }
+    let manifest = entries
+        .iter_mut()
+        .find(|file| file.name == "manifest.json")
+        .ok_or("Missing manifest")?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&manifest.bytes).map_err(|e| e.to_string())?;
+    let object = value.as_object_mut().ok_or("Invalid manifest object")?;
+    object.insert(
+        "evidence_aliases".to_owned(),
+        serde_json::to_value(aliases).map_err(|e| e.to_string())?,
+    );
+    manifest.bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn evidence_aliases(
+    entries: &[EvidenceFile],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let Some(manifest) = entries.iter().find(|file| file.name == "manifest.json") else {
+        return Ok(Default::default());
+    };
+    // Legacy callers may parse a ZIP independently of manifest validation.
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&manifest.bytes) else {
+        return Ok(Default::default());
+    };
+    match value
+        .as_object_mut()
+        .and_then(|value| value.remove("evidence_aliases"))
+    {
+        None => Ok(Default::default()),
+        Some(serde_json::Value::Object(aliases)) => Ok(aliases),
+        Some(_) => Err("Invalid evidence alias map".into()),
+    }
+}
+
+#[path = "storage_analysis.rs"]
+mod storage_analysis;
+#[path = "two_file.rs"]
+mod two_file;
+
+/// Separate, opt-in public summary. Only numeric aggregates cross this boundary.
+pub(crate) fn share_counts(source: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let entries = read_zip(source)?;
+    let files = two_file::anonymous(&entries)?;
+    let path = dir.join(format!(
+        "WinDiag-summary-{}.zip",
+        crate::repair::operation_id()
+    ));
+    write_zip_staged(&path, dir, &files, false, false)?;
+    Ok(path)
+}
+
+fn embed_session_markdown(
+    entries: &mut Vec<EvidenceFile>,
+    report: &crate::diagnostic_markdown::writer::Writer,
+    execution: Option<&str>,
+) -> Result<crate::diagnostic_markdown::Published, String> {
+    // One derived document per package, even when reopening a two-file archive.
+    // Never feed the previous Markdown back to its own writer.
+    entries.retain(|f| f.name != "AI.md");
+    add_evidence_aliases(entries)?;
+    report.record(entries.clone()).map_err(|e| e.to_string())?;
+    report
+        .set_output(matches!(execution, Some("ERROR" | "CANCELLED")), false)
+        .map_err(|e| e.to_string())?;
+    if let Some(error) = report.take_error() {
+        return Err(error);
+    }
+    let (path, mut receipt) = report
+        .snapshot(false, None, std::sync::Arc::default())
+        .map_err(|e| e.to_string())?;
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if crate::content_hash::sha256(bytes.as_slice()).map_err(|e| e.to_string())? != receipt.hash {
+        return Err("AI.md snapshot changed before packaging".into());
+    }
+    let bytes = two_file::compact(entries, &bytes, &receipt.status)?;
+    receipt.hash = crate::content_hash::sha256(bytes.as_slice()).map_err(|e| e.to_string())?;
+    receipt.bytes = bytes.len() as u64;
+    entries.push(EvidenceFile::new("AI.md", bytes));
+    Ok(receipt)
 }
 
 /// Writes each file into `dir` (flat). An identical existing file is kept
@@ -1850,6 +2029,7 @@ fn restore_loose(id: &PackageIdentity) -> Result<(), String> {
     })?;
     for mut e in packaged {
         e.name = match e.name.as_str() {
+            "AI.md" | "StorageAnalysis.json" => continue,
             _ if servicing_parts(&e.name.replace('/', "__")).is_some() => e.name.replace('/', "__"),
             "Logs/Servicing/dism.log" => "Servicing_dism.log".into(),
             "Logs/Servicing/CBS.log" => "Servicing_CBS.log".into(),
@@ -2065,7 +2245,22 @@ fn write_zip_staged(
         ".{}.candidate",
         final_zip.file_name().unwrap_or_default().to_string_lossy()
     ));
-    let bytes = build_zip(entries, crate::ui::sysinfo::local_time())?;
+    let aliases = evidence_aliases(entries)?;
+    let time = crate::ui::sysinfo::local_time();
+    let bytes = if entries.iter().any(|e| e.name == "AI.md")
+        && entries.iter().any(|e| e.name == "manifest.json")
+    {
+        build_zip(&two_file::pack(entries)?, time)?
+    } else if aliases.is_empty() {
+        build_zip(entries, time)?
+    } else {
+        build_zip_iter(
+            entries
+                .iter()
+                .filter(|entry| !aliases.contains_key(&entry.name)),
+            time,
+        )?
+    };
     let result = (|| {
         (|| -> std::io::Result<()> {
             use std::io::Write;
@@ -2145,8 +2340,16 @@ pub fn build_zip(
     entries: &[EvidenceFile],
     now: crate::ui::sysinfo::LocalTime,
 ) -> Result<Vec<u8>, String> {
+    build_zip_iter(entries.iter(), now)
+}
+
+fn build_zip_iter<'a>(
+    entries: impl Iterator<Item = &'a EvidenceFile> + Clone,
+    now: crate::ui::sysinfo::LocalTime,
+) -> Result<Vec<u8>, String> {
+    let count = entries.clone().count();
     const FLAG_UTF8: u16 = 0x0800;
-    if entries.len() >= u16::MAX as usize {
+    if count >= u16::MAX as usize {
         return Err("Слишком много файлов для ZIP.".into());
     }
     let (time, date) = dos_time(now);
@@ -2173,7 +2376,7 @@ pub fn build_zip(
         let payload = if text {
             use std::io::Write;
             let mut encoder =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
             encoder.write_all(&e.bytes).map_err(|e| e.to_string())?;
             encoder.finish().map_err(|e| e.to_string())?
         } else {
@@ -2222,8 +2425,8 @@ pub fn build_zip(
     put32(&mut out, 0x0605_4b50);
     put16(&mut out, 0);
     put16(&mut out, 0);
-    put16(&mut out, entries.len() as u16);
-    put16(&mut out, entries.len() as u16);
+    put16(&mut out, count as u16);
+    put16(&mut out, count as u16);
     put32(&mut out, cd_size);
     put32(&mut out, cd_offset);
     put16(&mut out, 0);
@@ -2276,6 +2479,16 @@ pub fn parse_zip(data: &[u8]) -> Result<Vec<EvidenceFile>, String> {
         if !safe_archive_name(&name) || out.iter().any(|e: &EvidenceFile| e.name == name) {
             return Err(bad("unsafe or duplicate entry name"));
         }
+        if usize_ > 512 * 1024 * 1024
+            || out
+                .iter()
+                .map(|e| e.bytes.len())
+                .sum::<usize>()
+                .saturating_add(usize_)
+                > 1024 * 1024 * 1024
+        {
+            return Err(bad("ZIP expansion limit"));
+        }
         if !matches!(method, 0 | 8) || (method == 0 && csize != usize_) {
             return Err(bad("неподдерживаемое сжатие"));
         }
@@ -2312,6 +2525,45 @@ pub fn parse_zip(data: &[u8]) -> Result<Vec<EvidenceFile>, String> {
         out.push(EvidenceFile { name, bytes });
         p += 46 + nlen + elen + clen;
     }
+    if out.iter().any(|e| e.name == "Evidence.json") && out.iter().any(|e| e.name == "AI.md") {
+        return two_file::unpack(out);
+    }
+    let aliases = evidence_aliases(&out)?;
+    if aliases.len().saturating_add(out.len()) > u16::MAX as usize {
+        return Err(bad("too many logical paths"));
+    }
+    let physical: std::collections::BTreeMap<_, _> = out
+        .iter()
+        .map(|entry| (entry.name.as_str(), &entry.bytes))
+        .collect();
+    let mut expanded = Vec::new();
+    let mut expanded_bytes = 0usize;
+    for (name, descriptor) in aliases {
+        let target = descriptor["entry"]
+            .as_str()
+            .ok_or_else(|| bad("alias entry"))?;
+        let bytes = physical
+            .get(target)
+            .ok_or_else(|| bad("alias target missing"))?;
+        if !safe_archive_name(&name)
+            || physical.contains_key(name.as_str())
+            || descriptor["bytes"].as_u64() != Some(bytes.len() as u64)
+            || descriptor["sha256"].as_str()
+                != Some(
+                    crate::content_hash::sha256(bytes.as_slice())
+                        .map_err(|e| e.to_string())?
+                        .as_str(),
+                )
+        {
+            return Err(bad("invalid evidence alias"));
+        }
+        expanded_bytes = expanded_bytes.saturating_add(bytes.len());
+        if expanded_bytes > 512 * 1024 * 1024 {
+            return Err(bad("evidence alias expansion limit"));
+        }
+        expanded.push(EvidenceFile::new(name, (*bytes).clone()));
+    }
+    out.extend(expanded);
     Ok(out)
 }
 
@@ -2357,8 +2609,12 @@ pub fn validate_zip(path: &Path, expected: &[EvidenceFile]) -> Result<(), String
             expected.len()
         ));
     }
-    for (g, e) in got.iter().zip(expected) {
-        if g != e {
+    let by_name: std::collections::BTreeMap<_, _> = got
+        .iter()
+        .map(|file| (file.name.as_str(), &file.bytes))
+        .collect();
+    for e in expected {
+        if by_name.get(e.name.as_str()).copied() != Some(&e.bytes) {
             return Err(format!("ZIP: файл {} не совпадает с источником", e.name));
         }
     }
@@ -2436,8 +2692,23 @@ mod tests {
         assert!(package.reserve_finalization().is_none());
 
         let md = package.markdown_path().unwrap().to_path_buf();
-        let source = package.export_zip().unwrap();
+        assert!(
+            !md.starts_with(root.join("Reports")) || md.to_string_lossy().contains("MarkdownWork")
+        );
+        let source = package
+            .final_zip()
+            .expect("normal finalization publishes ZIP");
         let entries = read_zip(&source).unwrap();
+        let embedded = entries.iter().find(|file| file.name == "AI.md").unwrap();
+        let separate = root.join("saved.AI.md");
+        package.snapshot_markdown(false, Some(&separate)).unwrap();
+        assert_eq!(fs::read(&separate).unwrap(), embedded.bytes);
+        assert!(
+            !fs::read_dir(root.join("Reports"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|file| file.file_name().to_string_lossy().ends_with(".AI.md"))
+        );
         let manifest = entries
             .iter()
             .find(|entry| entry.name == "manifest.json")
@@ -4498,4 +4769,77 @@ mod fieldfix_tests {
         assert!(error.contains("stage=enumerate"));
         assert!(error.contains("os_code="));
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local confidential MSI ZIP copy"]
+fn private_single_zip_export_replay() {
+    let input = std::path::PathBuf::from(std::env::var_os("WSD_SINGLE_ZIP_INPUT").unwrap());
+    let output = std::path::PathBuf::from(std::env::var_os("WSD_SINGLE_ZIP_OUTPUT").unwrap());
+    let mut entries = read_zip(&input).unwrap();
+    // Rebuild the derived index, retaining the immutable original as evidence.
+    if let Some(index) = storage_analysis::build(&entries, "replay", None, "replay") {
+        if let Some(old) = entries
+            .iter_mut()
+            .find(|f| f.name == "StorageAnalysis.json")
+        {
+            old.name = "Original_StorageAnalysis.json".into();
+        }
+        entries.push(index);
+    }
+    let original_manifest = entries
+        .iter()
+        .find(|file| file.name == "manifest.json")
+        .unwrap()
+        .bytes
+        .clone();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+    let session_id = manifest
+        .pointer("/session/session_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("private-replay");
+    let session = SessionIdentity::new(session_id, "Replay", "Local");
+    let root = output.parent().unwrap();
+    let writer =
+        crate::diagnostic_markdown::writer::Writer::new(&root.join("md-work"), "Replay", &session)
+            .unwrap();
+    writer.replay_dispatch(entries.clone()).unwrap();
+    if let Some(previous) = entries.iter_mut().find(|f| f.name == "AI.md") {
+        previous.name = "Original_AI.md".into();
+    }
+    let names = entries
+        .iter()
+        .filter(|file| file.name.starts_with("RepairHistory/"))
+        .map(|file| file.name.clone())
+        .collect();
+    writer
+        .contributed(
+            names,
+            Some(crate::diagnostic_markdown::HISTORICAL_REPAIR.into()),
+        )
+        .unwrap();
+    manifest["producer_version"] = serde_json::json!(crate::APP_VERSION);
+    manifest["replay_original_manifest"] = serde_json::json!("Original_manifest.json");
+    if entries.iter().any(|f| f.name == "Original_AI.md") {
+        manifest["replay_original_markdown"] = serde_json::json!("Original_AI.md");
+    }
+    if entries
+        .iter()
+        .any(|f| f.name == "Original_StorageAnalysis.json")
+    {
+        manifest["replay_original_storage"] = serde_json::json!("Original_StorageAnalysis.json");
+    }
+    entries
+        .iter_mut()
+        .find(|file| file.name == "manifest.json")
+        .unwrap()
+        .bytes = serde_json::to_vec(&manifest).unwrap();
+    entries.push(EvidenceFile::new(
+        "Original_manifest.json",
+        original_manifest,
+    ));
+    embed_session_markdown(&mut entries, &writer, None).unwrap();
+    write_zip_staged(&output, root, &entries, false, false).unwrap();
+    validate_manifest_inventory(&read_zip(&output).unwrap()).unwrap();
 }

@@ -313,7 +313,25 @@ impl StartupLog {
             std::process::id(),
             text
         );
-        if crate::lifecycle::active() {
+        // The asynchronous channel can be full or still queued when panic=abort
+        // terminates the process. A fatal marker must reach the file synchronously.
+        if text.starts_with("PANIC (process aborts)") {
+            if let Some(dir) = self.path.parent() {
+                let _ = fs::create_dir_all(dir);
+                if crate::lifecycle::append_named(dir, LOG_FILE_NAME, &line, 512 * 1024, ".old")
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&self.path)
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        } else if crate::lifecycle::active() {
             crate::lifecycle::graphics_line(line);
         } else {
             if let Some(dir) = self.path.parent() {
@@ -1129,4 +1147,21 @@ mod tests {
         assert!(src.contains("log.session_start(\"auto (normal first, safe fallback)\");"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn panic150_line_is_synchronous() {
+    let dir = std::env::temp_dir().join(format!("wd150-panic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = StartupLog::at(&dir, "fixture");
+    log.line("PANIC (process aborts) build=test RVA:0xabc");
+    let path = dir.join(LOG_FILE_NAME);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("build=test RVA:0xabc")
+    );
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir(dir);
 }

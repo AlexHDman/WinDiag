@@ -1,6 +1,6 @@
 [package]
 name = "win_state_diag"
-version = "1.44.0"
+version = "1.50.0"
 edition = "2024"
 authors = ["EXPC Design and Production"]
 description = "Portable Windows state diagnostic center"
@@ -15,7 +15,14 @@ name = "win_state_diag"
 path = "src/main.rs"
 test = false
 
+[features]
+default = ["production"]
+production = []
+satin-soft = []
+development = []
+
 [dependencies]
+clipboard-win = "=5.4.1"
 powerlab-core = { path = "third_party/powerlab-core" }
 egui = "0.36"
 eframe = "0.36"

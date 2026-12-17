@@ -31,10 +31,10 @@ pub(super) fn parse(out: &str) -> Result<Snapshot, String> {
     })
 }
 
-fn powershell() -> Result<Snapshot, String> {
+fn powershell(budget: Duration) -> Result<Snapshot, String> {
     let cmd = command(serde_json::json!({"mode": "inventory"}))?;
     let (out, exit) =
-        ps_exec::run_capture_observed_controlled(cmd, READ_LIMIT, &AtomicBool::new(false), |_| {})
+        ps_exec::run_capture_observed_controlled(cmd, budget, &AtomicBool::new(false), |_| {})
             .map_err(|e| format!("STORAGE_SOURCE_UNAVAILABLE: {e}"))?;
     match exit {
         ps_exec::CaptureExit::Exited(status) if status.success() => parse(&out),
@@ -55,12 +55,58 @@ fn powershell() -> Result<Snapshot, String> {
 }
 
 pub(super) fn read() -> Result<Snapshot, String> {
-    let powershell = powershell();
+    let first = powershell(READ_LIMIT * 2 / 3);
+    let reason = match &first {
+        Err(e) if !e.contains("CANCELLED") => Some(e.clone()),
+        Ok(s) if s.disks.is_empty() => Some("EMPTY_STORAGE_RESPONSE".to_string()),
+        _ => None,
+    };
+    let powershell = if let Some(reason) = reason {
+        std::thread::sleep(Duration::from_millis(180));
+        match powershell(READ_LIMIT / 3) {
+            Ok(mut s) if !s.disks.is_empty() => {
+                s.warnings
+                    .push(format!("STORAGE_RETRY_RECOVERED: {reason}"));
+                Ok(s)
+            }
+            retry => match first {
+                Ok(mut s) => {
+                    s.warnings.push("STORAGE_RETRY_INCOMPLETE".into());
+                    Ok(s)
+                }
+                Err(_) => Err(format!(
+                    "STORAGE_RETRY_FAILED: {reason} / {}",
+                    retry.err().unwrap_or_else(|| "EMPTY".into())
+                )),
+            },
+        }
+    } else {
+        first
+    };
     #[cfg(windows)]
     {
         use crate::storage_topology::{TopologySource, windows_source::LaunchTopologySource};
         let source = LaunchTopologySource;
-        let mut snapshot = merge(powershell, &source.physical_disks(), &source.volumes())?;
+        let profiles: Vec<_> = (0..32)
+            .filter_map(crate::storage_topology::windows_source::query_profile)
+            .collect();
+        let devices = profiles.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+        let mut snapshot = merge(powershell, &devices, &source.volumes())?;
+        for d in &mut snapshot.disks {
+            if let Some((_, seek, firmware)) =
+                profiles.iter().find(|p| d.matches_native_device(&p.0))
+            {
+                if d.firmware.is_empty() {
+                    d.firmware.clone_from(firmware);
+                }
+                if d.media == Media::Unknown
+                    && *seek == Some(true)
+                    && nvme_health::is_ata_bus(&d.bus)
+                {
+                    d.media = Media::Hdd;
+                }
+            }
+        }
         for volume in &mut snapshot.volumes {
             if volume.ready && volume.free.is_none() && valid_letter(&volume.letter) {
                 let root = PathBuf::from(format!("{}:\\", volume.letter));
@@ -88,6 +134,7 @@ fn native_disk(device: &PhysicalDiskInfo) -> Disk {
         },
         direct: false,
         size: device.size_bytes,
+        firmware: String::new(),
         health_state: "Unknown".into(),
         serial: device.serial.clone(),
     }

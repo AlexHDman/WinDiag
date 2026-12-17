@@ -195,6 +195,28 @@ fn derive(password: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(output)
 }
 
+#[cfg(feature = "development")]
+fn initialize_test_identity() -> Result<()> {
+    windows::sync(|| {
+        if Owner::load()?.is_none() {
+            // Never provision a real password, trust credential or portable binding.
+            Owner {
+                verifier: Verifier {
+                    schema: 1,
+                    id: windows::random()?,
+                    epoch: windows::random()?,
+                    salt: windows::random()?,
+                    hash: windows::random()?,
+                },
+                failures: 0,
+                retry_at: 0,
+                recovery: None,
+            }
+            .save()?;
+        }
+        Ok(())
+    })
+}
 impl Owner {
     fn load() -> Result<Option<Self>> {
         let Some(bytes) = windows::owner()? else {

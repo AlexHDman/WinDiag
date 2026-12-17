@@ -13,6 +13,7 @@ pub(crate) struct Panel {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
+    pub alert: u8,
     pub index: u32,
     pub model: String,
     pub detail: String,
@@ -47,7 +48,10 @@ impl Window {
                     .collect();
                 let h = d.key.as_ref().and_then(|key| self.health.get(key));
                 let (status, tone) = match h {
-                    Some(h) if h.critical => (tr(ru, "Внимание", "Attention"), Tone::Error),
+                    _ if self.rating(d) >= 4 => (tr(ru, "Внимание", "Attention"), Tone::Error),
+                    Some(_) if self.rating(d) >= 2 => {
+                        (tr(ru, "Проверить", "Inspect"), Tone::Warning)
+                    }
                     Some(h) if h.status == "OK" && self.inventory_error.is_some() => {
                         (tr(ru, "Устарело", "Stale"), Tone::Warning)
                     }
@@ -71,6 +75,7 @@ impl Window {
                     d.model.clone()
                 };
                 rows.push(Row {
+                    alert: self.rating(d),
                     index: d.index,
                     model: model.clone(),
                     detail: format!(
@@ -152,7 +157,7 @@ impl Window {
     }
 
     pub fn busy_read(&self) -> bool {
-        self.inventory_loading() || self.health_rx.is_some()
+        self.inventory_loading() || self.health_rx.is_some() || self.intel.job.is_some()
     }
 
     fn inventory_issues(&self) -> Vec<&str> {
@@ -227,7 +232,7 @@ impl Window {
             "captured_at": s.at,
             "disks": s.disks.iter().map(|disk| serde_json::json!({
                 "index": disk.index, "model": disk.model, "bus": disk.bus, "capacity_bytes": disk.size,
-                "media": disk.media, "health_state": disk.health_state,
+                "media": disk.media, "health_state": disk.health_state, "firmware":disk.firmware, "identity_sha256":disk.fingerprint(),
             })).collect::<Vec<_>>(),
             "volumes": s.volumes.iter().map(|v| serde_json::json!({
                 "disk_index": v.disk_index, "letter": v.letter, "filesystem": v.fs,

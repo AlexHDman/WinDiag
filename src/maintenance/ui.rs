@@ -159,6 +159,7 @@ impl Maintenance {
                 return;
             }
             self.toolbar(ui, ru, root);
+            self.hosts.view(ui, ru, root, conflicts);
             ScrollArea::vertical()
                 .id_salt("maintenance_categories")
                 .max_height((body.bottom() - ui.cursor().min.y - 3.).max(0.))
@@ -1661,7 +1662,7 @@ impl Maintenance {
     }
 }
 
-fn window(title: &str, id: &'static str, ctx: &egui::Context) -> egui::Window<'static> {
+pub(super) fn window(title: &str, id: &'static str, ctx: &egui::Context) -> egui::Window<'static> {
     egui::Window::new(title.to_owned())
         .id(egui::Id::new(id))
         .frame(Frame::window(&ctx.global_style()).stroke(ACTIVE_DIAGNOSTICS_STROKE))

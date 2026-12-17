@@ -5,6 +5,14 @@
 // (src/main.rs) only owns `windows_subsystem` and the UAC manifest (build.rs),
 // so `cargo test` exercises this crate without requiring elevation.
 
+#[cfg(any(
+    all(feature = "production", feature = "development"),
+    not(any(feature = "production", feature = "development"))
+))]
+compile_error!("WinDiag requires exactly one authentication profile");
+#[cfg(all(feature = "development", not(debug_assertions)))]
+compile_error!("Development identity requires a debug profile");
+
 mod about;
 mod about_release;
 mod access;
@@ -13,6 +21,7 @@ mod ai_export;
 mod app;
 mod app_paths;
 mod ata_smart;
+mod battery_snapshot;
 mod bios;
 mod bios_net;
 mod bios_sources;
@@ -23,6 +32,8 @@ mod crash_report;
 mod cryptopro;
 mod deep_checks;
 mod details;
+#[cfg(feature = "development")]
+mod development;
 mod diagnostic_markdown;
 mod drive_optimizer;
 mod driver_audit;
@@ -38,6 +49,7 @@ mod incidents;
 mod locale;
 mod maintenance;
 mod manifest;
+mod measure;
 mod microsoft_tool;
 mod nvme_health;
 mod passport;
@@ -110,10 +122,21 @@ fn needs_cli_authorization(argument: &str) -> bool {
 
 /// Process entry, called by the win_state_diag binary.
 pub fn run() -> ! {
+    #[cfg(feature = "development")]
+    development::require_disposable_guest();
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let stdin_auth = args.first().is_some_and(|arg| arg == "--auth-stdin");
     if stdin_auth {
         args.remove(0);
+    }
+    if args.as_slice() == ["--build-info"] {
+        println!("{}", manifest::build_identity());
+        #[cfg(feature = "development")]
+        println!("{}", development::LABEL);
+        #[cfg(feature = "production")]
+        println!("OWNER_AUTH_REQUIRED");
+        std::process::exit(0);
     }
     if args.as_slice() == ["--version"] {
         println!("WinDiag {APP_VERSION}");
@@ -558,7 +581,7 @@ fn consistency_probe(out: Option<PathBuf>) -> i32 {
         format!("APP_VERSION={APP_VERSION}"),
         format!("PRODUCER_VERSION={}", manifest::PRODUCER_VERSION),
     ];
-    let mut ok = format!("{APP_VERSION}.0") == env!("CARGO_PKG_VERSION")
+    let mut ok = format!("{}.0", APP_VERSION.trim_end_matches('a')) == env!("CARGO_PKG_VERSION")
         && manifest::PRODUCER_VERSION == APP_VERSION;
     // Storage: an ATA SMART health record through the shipped writers.
     let disk = storage_topology::PhysicalDiskInfo {
@@ -675,6 +698,52 @@ pub(crate) fn startup_stage(text: &str) {
 /// Panic в†’ one line in startup_graphics.log (thread, location, message,
 /// uptime), then the default hook; `panic = "abort"` then ends the process
 /// exactly as before.
+#[cfg(windows)]
+fn local_panic_frames() -> String {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            skip: u32,
+            count: u32,
+            frames: *mut *mut c_void,
+            hash: *mut u32,
+        ) -> u16;
+    }
+    let mut frames = [std::ptr::null_mut(); 48];
+    // No symbol queries, network access, debugger or memory contents in a fatal hook.
+    // Only offsets inside this executable are useful with the separately kept PDB.
+    let base =
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) }
+            as usize;
+    if base == 0 {
+        return String::new();
+    }
+    let n = unsafe { RtlCaptureStackBackTrace(1, 48, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut out = String::new();
+    for ptr in frames.iter().take(n as usize) {
+        let mut module = std::ptr::null_mut();
+        // FROM_ADDRESS | UNCHANGED_REFCOUNT, no pins on other modules.
+        if unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
+                6,
+                (*ptr).cast(),
+                &mut module,
+            )
+        } != 0
+            && module as usize == base
+            && *ptr as usize >= base
+        {
+            use std::fmt::Write;
+            let _ = write!(out, " {:X}", (*ptr as usize) - base);
+        }
+    }
+    out
+}
+#[cfg(not(windows))]
+fn local_panic_frames() -> String {
+    String::new()
+}
 fn install_panic_logger() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -693,7 +762,11 @@ fn install_panic_logger() {
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "?".into());
         let msg: String = msg.chars().take(600).collect();
-        let text = format!("PANIC (process aborts) in thread '{thread}' at {at}: {msg}");
+        let text = format!(
+            "PANIC (process aborts) build={} RVA:{} in thread '{thread}' at {at}: {msg}",
+            env!("WSD_BUILD_ID"),
+            local_panic_frames()
+        );
         match STAGE_LOG.get() {
             Some((log, t0)) => log.line(&format!(
                 "{text}; uptime {:.1}s",
@@ -722,6 +795,8 @@ fn run_renderer(args: &[String], mode: GraphicsMode, handshake: Option<PathBuf>)
 
     let reference = args.iter().any(|a| a == "--visual-reference");
     let mut title = base_window_title();
+    #[cfg(feature = "development")]
+    title.push_str(development::LABEL);
     if reference {
         title.push_str("  [VISUAL REFERENCE]");
     }
@@ -851,6 +926,14 @@ const SLOW_FRAME_MS: u128 = 750;
 const SLOW_FRAME_LOG_MAX: u32 = 40;
 
 impl eframe::App for StartupGuard {
+    #[cfg(feature = "development")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.dashboard_drawn
+            && let Some(inner) = self.inner.as_mut()
+        {
+            app::qa_native::before_frame(inner, ctx, input);
+        }
+    }
     fn on_exit(&mut self) {
         lifecycle::mark(lifecycle::Log::Shutdown, "eframe-exit-callback");
         if self.inner.is_none() {

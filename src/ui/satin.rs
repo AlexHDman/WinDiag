@@ -54,6 +54,12 @@ fn surface_with_stroke(p: &Painter, r: Rect, radius: u8, colors: Surface, stroke
     if !r.is_positive() {
         return;
     }
+    #[cfg(feature = "satin-soft")]
+    let colors = Surface {
+        top: vertical_color(colors.top, Color::from_rgb(195, 216, 241), 0.065),
+        bottom: vertical_color(colors.bottom, Color::from_rgb(20, 29, 44), 0.15),
+        border: vertical_color(colors.border, colors.top, 0.14),
+    };
     let corner = f32::from(radius).min(r.width().min(r.height()) * 0.5);
     let corner_centers = [
         r.right_top() + vec2(-corner, corner),
@@ -81,6 +87,8 @@ fn surface_with_stroke(p: &Painter, r: Rect, radius: u8, colors: Surface, stroke
         mesh.add_triangle(0, i, if i == 20 { 1 } else { i + 1 });
     }
     p.add(Shape::mesh(mesh));
+    #[cfg(feature = "satin-soft")]
+    super::soft::finish(p, r, radius);
     p.rect_stroke(
         r,
         CornerRadius::same(radius),
@@ -595,22 +603,16 @@ pub fn button_colored_icon(
 /// Saturated report actions keep their identity even before a report exists.
 #[derive(Clone, Copy)]
 pub enum ReportAction {
-    Ai,
     Poster,
     Folder,
-    Markdown,
-    Copy,
     Zip,
 }
 
 impl ReportAction {
     fn colors(self) -> (Surface, Color) {
         let (accent, ink) = match self {
-            Self::Ai => (rgb(0x9254DE), Color::WHITE),
             Self::Poster => (rgb(0xE35058), Color::WHITE),
             Self::Folder => (rgb(0xE7B443), rgb(0xFFF4CE)),
-            Self::Markdown => (rgb(0x13B8AC), Color::WHITE),
-            Self::Copy => (rgb(0x389EE8), Color::WHITE),
             Self::Zip => (rgb(0x24B56A), Color::WHITE),
         };
         let shade = |degree: f32| {

@@ -1,4 +1,4 @@
-# Source discovery and stabilizing checks for the typed Repair Center worker.
+﻿# Source discovery and stabilizing checks for the typed Repair Center worker.
 # This module declares functions only; dispatch and authorization live in RepairCenter.ps1.
 function Test-RepairStopRequested {
     $Evidence -and (Test-Path -LiteralPath (Join-Path $Evidence 'cancel-requested.txt') -PathType Leaf)
@@ -741,10 +741,13 @@ function Invoke-StabilizationCheck {
     $ready = Get-StabilizationReadiness
     $result = @{Status='STABILIZATION_BLOCKED'; Readiness=$ready; Checks=@{}; NativeStarted=[bool]$ready.Ready}
     if ($ready.Ready) {
+        if(Test-RepairStopRequested){throw 'CANCELLED'}
         Write-RepairProgress 'SCAN_HEALTH'
         $scan = Native 'dism.exe' @('/Online','/Cleanup-Image','/ScanHealth') $null 'SCAN_HEALTH'
+        if(Test-RepairStopRequested){throw 'CANCELLED'}
         Write-RepairProgress 'VERIFY_SFC'
         $sfc = Native 'sfc.exe' @('/verifyonly') $null 'VERIFY_SFC'
+        if(Test-RepairStopRequested){throw 'CANCELLED'}
         Write-RepairProgress 'ANALYZE_STORE'
         $store = Native 'dism.exe' @('/Online','/Cleanup-Image','/AnalyzeComponentStore') $null 'ANALYZE_STORE'
         $result.Checks = @{Dism=$scan; Sfc=$sfc; ComponentStore=$store}
@@ -767,3 +770,4 @@ function Invoke-StabilizationCheck {
     $snapshot | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $result.SnapshotPath -Encoding UTF8 -ErrorAction Stop
     $result
 }
+

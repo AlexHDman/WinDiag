@@ -3,6 +3,9 @@
 pub(crate) mod analyzer;
 mod cache;
 mod counters;
+pub(crate) mod delivery;
+mod recording;
+mod tools;
 pub use counters::{Counters, RecentIncident};
 mod checkpoints;
 mod cleanup;
@@ -221,10 +224,6 @@ struct Facts {
     failure: Option<String>,
 }
 impl Facts {
-    fn graphics_live_dump(&self) -> bool {
-        self.bugcheck.as_deref() == Some("0x000001B8") && self.conflict.is_none()
-    }
-
     fn named_module(&self) -> Option<&str> {
         self.module
             .as_deref()
@@ -444,6 +443,7 @@ struct JournalRow {
 
 #[derive(Default)]
 pub struct Manager {
+    tools: tools::Tools,
     pub open: bool,
     rx: Option<Receiver<Msg>>,
     rows: Vec<Row>,
@@ -601,7 +601,7 @@ impl Manager {
     }
 
     pub fn busy(&self) -> bool {
-        self.rx.is_some() || self.cleanup.running()
+        self.rx.is_some() || self.cleanup.running() || self.tools.waiting()
     }
 
     pub(crate) fn cleaning(&self) -> bool {
@@ -636,6 +636,7 @@ impl Manager {
             bound_session: Some(binding),
             analyzer_check: self.analyzer_check.take(),
             debugger: self.debugger.take(),
+            tools: std::mem::take(&mut self.tools),
             ..Default::default()
         };
         true
@@ -707,6 +708,7 @@ impl Manager {
     }
 
     pub fn pump(&mut self) {
+        self.tools.poll();
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(Msg::Catalog(value)) => {
@@ -719,6 +721,7 @@ impl Manager {
                     self.issue = value.problem;
                     self.rx = None;
                     self.completed = true;
+                    self.tools.auto_pending = self.tools.auto_analysis;
                     self.online_symbols = cache::load_network_preference();
                     self.rebuild_timeline();
                 }
@@ -861,7 +864,7 @@ impl Manager {
         self.install_notice = notice;
     }
 
-    fn check_analyzer(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+    pub(crate) fn check_analyzer(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
         if self.busy() || self.install_running {
             return;
         }
@@ -1018,6 +1021,13 @@ impl Manager {
         if self.busy() || selected.is_empty() {
             return;
         }
+        let symbols = self
+            .tools
+            .cache
+            .as_ref()
+            .filter(|p| tools::managed(p))
+            .cloned()
+            .unwrap_or(symbols);
         self.comparison = selected.clone();
         self.batch_receipt = None;
         let queue: Vec<_> = selected
@@ -1229,7 +1239,7 @@ impl Manager {
             .iter()
             .filter(|e| timeline::event_kind(e).is_none())
             .collect();
-        let keys = serde_json::json!({
+        let mut keys = serde_json::json!({
             "schema":REPORT_SCHEMA,"producer":crate::APP_VERSION,"rules":rules::database().version,
             "correlation_rules":timeline::RULES_VERSION,"event_rules":event_rules,"rule_definitions":rule_index,
             "repair_markers":self.checkpoints,"nearby_observations":ambient_links,
@@ -1251,6 +1261,10 @@ impl Manager {
             "control_comparison":comparison,"associated_events":ambient,
             "binary_policy":"DMP originals excluded, raw debugger transcripts retained in the local user profile",
         });
+        keys["crash_readiness"] = self.tools.readiness.as_ref().map(safe_readiness).into();
+        keys["update_checked"] = self.tools.checked.clone().into();
+        keys["windbg_latest"] = self.tools.latest.clone().into();
+        keys["symbols"] = self.tools.symbol_result().into();
         let overview_counters = self.counters();
         let matches = repeats(&selected);
         let comparisons = serde_json::json!({
@@ -1347,6 +1361,51 @@ impl Manager {
             .take()
             .map(|files| (std::mem::take(&mut self.export_bound), files))
     }
+}
+
+fn safe_readiness(v: &serde_json::Value) -> serde_json::Value {
+    let mut out = serde_json::json!({});
+    for key in [
+        "type",
+        "filter",
+        "assessment",
+        "accessible",
+        "free_mib",
+        "ram_mib",
+        "managed",
+        "failures",
+        "pending",
+        "verified_at",
+        "auto",
+        "keep",
+        "overwrite",
+        "dedicated_mib",
+    ] {
+        out[key] = v[key].clone();
+    }
+    out["system_pagefile_mib"] = v["pagefiles"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|p| p["system"] == true)
+                .filter_map(|p| p["size"].as_u64())
+                .max()
+        })
+        .into();
+    out
+}
+
+#[cfg(not(test))]
+pub(crate) fn readiness_evidence() -> EvidenceFile {
+    let analyzer = analyzer::probe().summary();
+    let readiness = recording::read(0, "")
+        .map(|v| safe_readiness(&v))
+        .unwrap_or_else(|_| serde_json::json!({"assessment":"UNKNOWN"}));
+    protected_evidence(
+        "WinDbg_Readiness.json",
+        serde_json::json!({"analyzer":analyzer,"crash_readiness":readiness}).to_string(),
+        true,
+    )
 }
 
 pub(crate) fn protected_evidence(name: &str, text: String, json: bool) -> EvidenceFile {

@@ -197,10 +197,12 @@ fn ai_analysis_dpi_screenshots() {
         }
         space.volumes = vec![
             c4::Volume {
+                info: String::new(),
                 root: PathBuf::from(r"C:\"),
                 capacity: Some((75 << 30, 33 << 30)),
             },
             c4::Volume {
+                info: String::new(),
                 root: PathBuf::from(r"D:\"),
                 capacity: Some((24 << 30, 107 << 30)),
             },

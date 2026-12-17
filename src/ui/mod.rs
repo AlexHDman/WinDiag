@@ -11,6 +11,8 @@ pub mod fonts;
 pub mod pages;
 pub mod paint;
 pub(crate) mod satin;
+#[cfg(feature = "satin-soft")]
+pub(crate) mod soft;
 pub mod sysinfo;
 pub mod tokens;
 pub mod vm;

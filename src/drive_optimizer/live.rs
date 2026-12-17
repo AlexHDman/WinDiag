@@ -273,6 +273,8 @@ impl Drop for Monitor {
 pub(super) struct Point {
     pub at: String,
     pub epoch: i64,
+    #[serde(default)]
+    pub evidence: serde_json::Value,
     pub temperature_c: Option<f64>,
     pub used_percent: Option<u8>,
     pub written_bytes: Option<u64>,
@@ -290,7 +292,7 @@ pub(super) fn per_day(previous: &Point, current: &Point) -> Option<f64> {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-pub(super) struct SampleHistory(BTreeMap<String, Vec<Point>>);
+pub(super) struct SampleHistory(pub(super) BTreeMap<String, Vec<Point>>);
 impl SampleHistory {
     pub fn read(home: &Path) -> Self {
         let path = home.join("smart-samples.json");
@@ -317,7 +319,7 @@ impl SampleHistory {
             return Ok(());
         };
         if !cfg!(test)
-            && h.status == "OK"
+            && h.usable()
             && key.len() == 64
             && key.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -326,7 +328,7 @@ impl SampleHistory {
                 return Ok(());
             }
             records.push(Point {
-                at: h.at.clone(),
+                at: h.at.clone(),evidence:serde_json::json!({"source":h.source,"errors":h.errors,"hours":h.hours,"cycles":h.power_cycles,"unsafe":h.unsafe_shutdowns,"spare":h.available_spare,"critical":h.critical,"read":h.read_bytes}),
                 epoch,
                 temperature_c: h.temperature_c,
                 used_percent: h.used_percent,
@@ -399,6 +401,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mut data = SampleHistory::default();
         let point = |epoch| Point {
+            evidence: serde_json::Value::Null,
             at: format!("unix:{epoch}"),
             epoch,
             temperature_c: Some(33.0),
@@ -424,6 +427,7 @@ mod tests {
     #[test]
     fn daily_figure_is_an_estimate_from_exact_elapsed_time_and_compatible_counter() {
         let a = Point {
+            evidence: serde_json::Value::Null,
             at: String::new(),
             epoch: 100,
             temperature_c: None,
@@ -474,6 +478,7 @@ impl SampleHistory {
             key.into(),
             vec![
                 Point {
+                    evidence: serde_json::Value::Null,
                     at: "2026-12-06T16:00:00+03:00".into(),
                     epoch: 1796562000,
                     temperature_c: Some(37.),
@@ -481,6 +486,7 @@ impl SampleHistory {
                     written_bytes: Some(11_675_400_000_000),
                 },
                 Point {
+                    evidence: serde_json::Value::Null,
                     at: "2026-12-05T10:00:00+03:00".into(),
                     epoch: 1796454000,
                     temperature_c: Some(34.),

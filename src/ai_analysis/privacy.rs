@@ -73,7 +73,7 @@ pub fn prepare(
                 .map_err(|_| Error::Source("Недоступны сведения о TXT".into()))?;
             if before.len() > 32 * 1024 * 1024 {
                 return Err(Error::Source(
-                    "TXT превышает безопасный предел чтения 32 МиБ".into(),
+                    "TXT превышает безопасный предел чтения 33554432 B".into(),
                 ));
             }
             let mut b = vec![];

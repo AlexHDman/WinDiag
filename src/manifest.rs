@@ -69,34 +69,31 @@ pub const PRODUCER: &str = "WinDiag";
 pub const PRODUCER_VERSION: &str = env!("WSD_DISPLAY_VERSION");
 
 /// Hash the running binary once, not a caller-supplied sidecar. Failure is null.
-fn binary_sha256() -> Option<&'static str> {
-    #[cfg(all(windows, not(test)))]
-    {
-        static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        HASH.get_or_init(|| {
-            let path = std::env::current_exe()
-                .ok()?
-                .to_string_lossy()
-                .replace('\'', "''");
-            let script = format!(
-                "(Get-FileHash -LiteralPath '{path}' -Algorithm SHA256 -ErrorAction Stop).Hash"
-            );
-            let value = crate::ps_exec::run_powershell(
-                "powershell.exe",
-                &script,
-                std::time::Duration::from_secs(10),
-            )
-            .ok()?;
-            let value = value.trim();
-            (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| value.to_ascii_uppercase())
-        })
-        .as_deref()
-    }
-    #[cfg(any(not(windows), test))]
+pub(crate) fn binary_sha256() -> Option<&'static str> {
+    #[cfg(test)]
     {
         None
     }
+    #[cfg(not(test))]
+    {
+        static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if let Some(hash) = HASH.get() {
+            return Some(hash);
+        }
+        let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+        let hash = crate::content_hash::sha256(file).ok()?.to_ascii_uppercase();
+        Some(HASH.get_or_init(|| hash))
+    }
+}
+pub(crate) fn build_identity() -> String {
+    format!(
+        "{} · UTC {} · {} · dirty={} · SHA256 {}",
+        env!("WSD_BUILD_ID"),
+        env!("WSD_BUILD_EPOCH"),
+        env!("WSD_PRODUCER_COMMIT"),
+        env!("WSD_SOURCE_DIRTY"),
+        binary_sha256().unwrap_or("UNKNOWN")
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -819,8 +816,8 @@ pub(crate) fn build_revision(
     ));
     out.push_str(&format!("  \"producer\": {},\n", json::string(PRODUCER)));
     out.push_str(&format!(
-        "  \"producer_commit\": {},\n  \"build_source_dirty\": {},\n  \"build_exe_sha256\": {},\n",
-        json::string(env!("WSD_PRODUCER_COMMIT")),
+        "  \"build_id\": {},\n  \"build_epoch_utc\": {},\n  \"producer_commit\": {},\n  \"build_source_dirty\": {},\n  \"build_exe_sha256\": {},\n",
+        json::string(env!("WSD_BUILD_ID")),env!("WSD_BUILD_EPOCH"),json::string(env!("WSD_PRODUCER_COMMIT")),
         json::string(env!("WSD_SOURCE_DIRTY")),
         binary_sha256()
             .map(json::string)
@@ -1044,10 +1041,24 @@ mod tests {
         let lock = include_str!("../Cargo.lock").replace("\r\n", "\n");
         let package = toml.split("[dependencies]").next().unwrap();
         assert!(package.contains("name = \"win_state_diag\""));
-        assert!(package.contains("\nversion = \"1.44.0\"\n"), "{package}");
-        assert!(lock.contains("name = \"win_state_diag\"\nversion = \"1.44.0\"\n"));
-        assert_eq!(PRODUCER_VERSION, "1.44");
-        assert_eq!(crate::APP_VERSION, "1.44");
+        assert!(package.contains("\nversion = \"1.50.0\"\n"), "{package}");
+        assert!(lock.contains("name = \"win_state_diag\"\nversion = \"1.50.0\"\n"));
+        assert_eq!(
+            PRODUCER_VERSION,
+            if cfg!(feature = "satin-soft") {
+                "1.47a"
+            } else {
+                "1.50"
+            }
+        );
+        assert_eq!(
+            crate::APP_VERSION,
+            if cfg!(feature = "satin-soft") {
+                "1.47a"
+            } else {
+                "1.50"
+            }
+        );
         let main = include_str!("lib.rs").replace("\r\n", "\n");
         assert!(main.contains("pub const APP_VERSION: &str = env!(\"WSD_DISPLAY_VERSION\");"));
         assert!(main.contains("format!(\"EXPC WinDiag — v{APP_VERSION}\")"));

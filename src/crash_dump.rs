@@ -33,6 +33,7 @@ pub const ANALYSIS_TIMEOUT_SECS: u64 = 300;
 pub const MS_SYMBOL_SERVER: &str = "https://msdl.microsoft.com/download/symbols";
 /// Official Microsoft distribution of WinDbg (includes cdbX64.exe).
 pub const WINDBG_WINGET_ID: &str = "Microsoft.WinDbg";
+#[cfg(test)]
 pub const WINDBG_DOWNLOAD_URL: &str = "https://aka.ms/windbg/download";
 
 // ---------------------------------------------------------------------
@@ -1008,6 +1009,7 @@ fn restore_process_name(name: &str, lines: &[String]) -> (String, bool) {
 /// visualizer (un)loading, the Debugger Extensions Gallery start-up). It
 /// is hidden from the main Crash Analyzer view only; the raw evidence
 /// keeps every original line.
+#[cfg(test)]
 pub fn is_debugger_noise(line: &str) -> bool {
     let t = line.trim();
     let l = t.to_ascii_lowercase();
@@ -1028,6 +1030,7 @@ pub fn is_debugger_noise(line: &str) -> bool {
 }
 
 /// `text` without debugger service noise (main view only).
+#[cfg(test)]
 pub fn without_debugger_noise(text: &str) -> String {
     text.lines()
         .filter(|l| !is_debugger_noise(l))
@@ -1315,6 +1318,7 @@ impl Confidence {
 
     /// v1.1: the user-facing word with the canonical identifier kept in
     /// brackets — «средняя (MEDIUM)».
+    #[cfg(test)]
     pub fn label(self, ru: bool) -> String {
         let word = match (self, ru) {
             (Confidence::NotDetermined, true) => "причина не определена",
@@ -2432,7 +2436,8 @@ pub fn install_progress_of_line(line: &str) -> (Option<InstallStage>, Option<u8>
         || l.contains("успешно установ")
     {
         Some(InstallStage::Verifying)
-    } else if l.contains("starting package install")
+    } else if l.contains("authenticode · microsoft.windbg · appx")
+        || l.contains("starting package install")
         || l.contains("installing")
         || l.contains("repairing")
         || l.contains("начало установки")
@@ -2458,58 +2463,6 @@ pub struct InstallResult {
     pub success: bool,
     pub exit_text: String,
     pub log: String,
-}
-
-/// Runs the official winget install HIDDEN (no console window), output
-/// captured line by line into `on_line`. Only ever called after an
-/// explicit click. UAC, if Windows requires it, is the normal system UAC.
-#[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
-pub fn run_debugger_install(
-    repair: bool,
-    on_line: impl FnMut(&str) + Send + 'static,
-) -> InstallResult {
-    use crate::ps_exec::CaptureExit;
-    if crate::ps_exec::run_powershell(
-        "powershell.exe",
-        "[Diagnostics.Process]::GetCurrentProcess().SessionId",
-        std::time::Duration::from_secs(5),
-    )
-    .is_ok_and(|session| session.trim() == "0")
-    {
-        return InstallResult {
-            success: false,
-            exit_text: "WINGET_USER_SESSION_REQUIRED".into(),
-            log: "Microsoft.WinDbg requires a user session for MSIX registration.".into(),
-        };
-    }
-    let mut cmd = std::process::Command::new("winget");
-    cmd.args(winget_install_args(repair));
-    match crate::ps_exec::run_capture_observed_controlled(
-        cmd,
-        std::time::Duration::from_secs(900),
-        &std::sync::atomic::AtomicBool::new(false),
-        on_line,
-    ) {
-        Ok((log, exit)) => {
-            let success = matches!(&exit, CaptureExit::Exited(code) if code.success());
-            let exit_text = match exit {
-                CaptureExit::Exited(code) => code.to_string(),
-                CaptureExit::TimedOut => "timed out".into(),
-                CaptureExit::Cancelled => "cancelled".into(),
-            };
-            InstallResult {
-                success,
-                exit_text,
-                log,
-            }
-        }
-        Err(e) => InstallResult {
-            success: false,
-            exit_text: e.to_string(),
-            log: String::new(),
-        },
-    }
 }
 
 #[cfg(test)]

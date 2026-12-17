@@ -21,7 +21,10 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroize;
 
+#[cfg(not(feature = "development"))]
 const KEY: &str = r"SOFTWARE\EXPC\WinDiag";
+#[cfg(feature = "development")]
+const KEY: &str = r"SOFTWARE\EXPC\WinDiagDevelopment";
 const MAX_SECRET: usize = 8192;
 
 fn wide(s: &str) -> Vec<u16> {

@@ -129,6 +129,18 @@ pub(crate) fn open_diagcab(dir: &Path, title: &str) -> SavePick {
     }
 }
 
+pub(crate) fn open_storage_text(dir: &Path, title: &str) -> SavePick {
+    #[cfg(all(windows, not(test)))]
+    {
+        imp::pick(dir, "", title, imp::Kind::StorageText)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (dir, title);
+        SavePick::Unavailable
+    }
+}
+
 pub(crate) fn open_debugger_package(dir: &Path, title: &str) -> SavePick {
     #[cfg(all(windows, not(test)))]
     {
@@ -278,12 +290,16 @@ mod imp {
         let mut display = [0u16; 260];
         let mut buffer = vec![0u16; 32_768];
         unsafe {
+            let owner = GetActiveWindow();
+            if owner == 0 {
+                return SavePick::Unavailable;
+            }
             // The newer shell picker requires a single-threaded COM apartment.
             if CoInitializeEx(std::ptr::null_mut(), 2) < 0 {
                 return SavePick::Unavailable;
             }
             let mut info = BrowseInfo {
-                owner: GetActiveWindow(),
+                owner,
                 root: std::ptr::null(),
                 display: display.as_mut_ptr(),
                 title: title.as_ptr(),
@@ -332,6 +348,7 @@ mod imp {
         RepairImage,
         SystemFile,
         Dump,
+        StorageText,
         DebuggerPackage,
         Owner,
         CleanupRules,
@@ -381,6 +398,7 @@ mod imp {
                 "wim",
             ),
             Kind::SystemFile => ("System file (*.*)\0*.*\0\0", ""),
+            Kind::StorageText => ("SMART (*.txt;*.log)\0*.txt;*.log\0\0", "txt"),
             Kind::DebuggerPackage => (
                 "Microsoft MSIX/AppX\0*.msix;*.msixbundle;*.appx;*.appxbundle\0\0",
                 "msix",

@@ -242,7 +242,8 @@ impl WinStateDiagApp {
     fn protected_exit_step(&self) -> Option<ExitStep> {
         if self.repair_busy()
             || self.repair_center.mutating
-            || matches!(self.repair_center.active_op, Some(CenterOp::CheckVolume(_)))
+            || self.repair_center.active_op.as_ref().is_some_and(CenterOp::supervised)
+            || self.shell_update.is_some() && self.shell_rx.is_some()
             || self.drive_optimizer.running()
             || self.reliability_ui.mutating
         {
@@ -265,6 +266,7 @@ impl WinStateDiagApp {
     }
 
     fn stop_exit_readers(&mut self) {
+        self.terminal = None;
         #[cfg(not(test))]
         self.shutdown(&engine::SHUTDOWN);
         #[cfg(test)]
@@ -280,7 +282,7 @@ impl WinStateDiagApp {
         self.maintenance.stop();
         self.smart_clean.stop();
         self.dump_manager.cancel_read();
-        self.drive_optimizer.stop_observation();
+        self.drive_optimizer.stop_storage();self.drive_optimizer.stop_observation();
         self.powerlab.stop();
     }
 
@@ -289,6 +291,7 @@ impl WinStateDiagApp {
     fn poll_exit_operations(&mut self, ctx: &egui::Context) {
         self.poll_repair();
         self.poll_repair_center();
+        if self.shell_rx.is_some(){ self.poll_admin_shell(); }
         self.poll_reliability();
         self.poll_drive_optimizer(ctx);
         self.hardware_support.queued = None;
@@ -391,6 +394,33 @@ impl WinStateDiagApp {
         let close = ctx.input(|i| i.viewport().close_requested());
         if self.exit_request.as_ref().is_some_and(|exit| exit.accepted) {
             return true;
+        }
+        if close && self.exit_request.is_none() && self.page == Page::Repair {
+            let r = &mut self.repair_center;
+            let handled = if r.plan.is_some() {
+                r.cancel_plan = true;
+                true
+            } else if self.maintenance.hosts.open {
+                self.maintenance.hosts.open = false;
+                true
+            } else if r.log.take().is_some() {
+                true
+            } else if r.space.open {
+                r.space.open = false;
+                true
+            } else if r.detail.take().is_some() {
+                true
+            } else if r.history_open {
+                r.history_open = false;
+                true
+            } else {
+                false
+            };
+            if handled {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
+                return false;
+            }
         }
         if !close && self.exit_request.is_none() {
             return false;

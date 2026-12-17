@@ -230,6 +230,7 @@ pub fn benchmark_target_dir(candidate: &DiskCandidate) -> Result<PathBuf, String
 }
 
 pub(crate) enum TargetCheck {
+    Health,
     Unverified,
     Changed,
     SpaceUnavailable,
@@ -241,6 +242,12 @@ pub(crate) enum TargetCheck {
 impl TargetCheck {
     pub(crate) fn text(self, russian: bool) -> &'static str {
         match (self, russian) {
+            (Self::Health, true) => {
+                "Тест пропущен. SMART недоступен, перегрев или критическое состояние"
+            }
+            (Self::Health, false) => {
+                "Skipped. SMART unavailable, overheating or critical condition"
+            }
             (Self::Unverified, true) => "Не удалось подтвердить выбранный SSD и том",
             (Self::Unverified, false) => "The selected SSD and volume could not be verified",
             (Self::Changed, true) => "Выбранный том или физический накопитель изменился",
@@ -447,6 +454,11 @@ pub mod windows_source {
     }
 
     fn query_physical_disk(index: u32) -> Option<PhysicalDiskInfo> {
+        query_profile(index).map(|p| p.0)
+    }
+
+    pub(crate) fn query_profile(index: u32) -> Option<(PhysicalDiskInfo, Option<bool>, String)> {
+        let mut firmware = String::new();
         let path = wide(&format!("\\\\.\\PhysicalDrive{index}"));
         let handle = unsafe {
             CreateFileW(
@@ -493,21 +505,26 @@ pub mod windows_source {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            firmware = read_cstr_at(&buf, header.product_revision_offset);
             serial = read_cstr_at(&buf, header.serial_number_offset);
             bus_type = bus_type_name(header.bus_type).to_string();
         }
         let seek_penalty = query_seek_penalty(handle);
         unsafe { CloseHandle(handle) };
         let is_ssd_like = super::is_ssd_media(&bus_type, seek_penalty);
-        Some(PhysicalDiskInfo {
-            index,
-            model,
-            serial,
-            bus_type,
-            // 0 = unknown (displayed as "—", never "0 GB").
-            size_bytes: query_length(index).unwrap_or(0),
-            is_ssd_like,
-        })
+        Some((
+            PhysicalDiskInfo {
+                index,
+                model,
+                serial,
+                bus_type,
+                // 0 = unknown (displayed as "—", never "0 GB").
+                size_bytes: query_length(index).unwrap_or(0),
+                is_ssd_like,
+            },
+            seek_penalty,
+            firmware,
+        ))
     }
 
     /// `Some(true)` = rotating media (HDD), `Some(false)` = no seek penalty
@@ -675,7 +692,7 @@ pub mod windows_source {
         candidate: &super::DiskCandidate,
         target: &Path,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), super::TargetCheck> {
+    ) -> Result<Option<f64>, super::TargetCheck> {
         use super::TargetCheck;
         use std::sync::atomic::Ordering;
 
@@ -722,13 +739,37 @@ pub mod windows_source {
         if cancel.load(Ordering::Acquire) {
             return Err(TargetCheck::Cancelled);
         }
+        let Some((true, before)) = crate::drive_optimizer::benchmark_health(expected) else {
+            return Err(TargetCheck::Health);
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(TargetCheck::Cancelled);
+        }
+        if !same_extent() || !same_disk() {
+            return Err(TargetCheck::Changed);
+        }
         if !probe_writable(path) {
             return Err(TargetCheck::NotWritable);
         }
         if !same_extent() || !same_disk() {
             return Err(TargetCheck::Changed);
         }
-        Ok(())
+        Ok(before)
+    }
+
+    pub(crate) fn still_same_target(candidate: &super::DiskCandidate) -> bool {
+        let expected = &candidate.disk;
+        candidate
+            .volume
+            .as_ref()
+            .is_some_and(|v| physical_index_for_volume(&v.mount_point) == Some(expected.index))
+            && query_physical_disk(expected.index).is_some_and(|d| {
+                !expected.serial.trim().is_empty()
+                    && d.serial.trim().eq_ignore_ascii_case(expected.serial.trim())
+                    && (expected.size_bytes == 0
+                        || d.size_bytes == 0
+                        || expected.size_bytes == d.size_bytes)
+            })
     }
 
     /// The real, live `TopologySource` used outside tests.
@@ -736,25 +777,8 @@ pub mod windows_source {
 
     impl TopologySource for WindowsTopologySource {
         fn physical_disks(&self) -> Vec<PhysicalDiskInfo> {
-            // A generous, bounded scan; stops once several consecutive
-            // indices fail to open (no fixed hardcoded disk count assumed).
-            let mut disks = Vec::new();
-            let mut consecutive_misses = 0u32;
-            for index in 0..32 {
-                match query_physical_disk(index) {
-                    Some(d) => {
-                        consecutive_misses = 0;
-                        disks.push(d);
-                    }
-                    None => {
-                        consecutive_misses += 1;
-                        if consecutive_misses >= 3 && !disks.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            }
-            disks
+            // Removable media leave gaps. Probe the complete bounded range.
+            (0..32).filter_map(query_physical_disk).collect()
         }
 
         fn volumes(&self) -> Vec<VolumeInfo> {

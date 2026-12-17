@@ -90,6 +90,7 @@ fn seed_repair_135(app: &mut WinStateDiagApp, scene: &str, evidence: &Path) {
         *center.progress.lock().unwrap() = crate::repair_center::OperationProgress {
             phase: "TOOL".into(),
             percent: Some(37.5),
+            ..Default::default()
         };
     }
     match scene {
@@ -167,6 +168,7 @@ fn seed_repair_135(app: &mut WinStateDiagApp, scene: &str, evidence: &Path) {
             *center.progress.lock().unwrap() = crate::repair_center::OperationProgress {
                 phase: "TOOL".into(),
                 percent: Some(42.),
+            ..Default::default()
             };
         }
         "measured-135-c6-clean"

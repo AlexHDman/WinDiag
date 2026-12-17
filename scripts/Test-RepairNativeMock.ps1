@@ -7,7 +7,7 @@ $exe=Join-Path $Evidence 'native-fixture.exe'
 $code='using System; using System.Text; class Fixture {static int Main(){Console.OutputEncoding=new UTF8Encoding(false);Console.WriteLine("stdout доказательство");Console.WriteLine("37.5%");System.Threading.Thread.Sleep(1000);Console.Error.WriteLine("stderr fixture");return 7;}}'
 Add-Type -TypeDefinition $code -OutputAssembly $exe -OutputType ConsoleApplication
 $t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'embedded/WinStateDiag/RepairCenter.ps1'),[ref]$t,[ref]$e)
-foreach($name in @('Decode-NativeBytes','Write-RepairProgress','Read-RepairTail','Find-SchedulePrompt','Test-ScheduledAck','Native')){
+foreach($name in @('Decode-NativeBytes','Write-RepairProgress','Read-RepairTail','Read-RepairStream','New-RepairStream','Get-RepairWatchState','Find-SchedulePrompt','Test-ScheduledAck','Native')){
  $f=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
  $source=$f.Extent.Text.Replace("Join-Path ([Environment]::GetFolderPath('System')) `$Name",'$Name')
  . ([scriptblock]::Create($source))
@@ -40,3 +40,18 @@ $token=@{Drive='T:';VolumeSerialNumber='SYNTHETIC';BootUtc='2026-11-21T01:00:00Z
 $mock=Native $fake @() $token
 if(!$mock.Scheduled -or $mock.ExitCode -ne 0 -or !(Test-Path -LiteralPath (Join-Path $Evidence 'schedule-request.json'))){throw 'Prompt runner did not record and observe the accepted synthetic schedule'}
 'PASS native scheduling fixture and actual reported progress 37.5%; no real CHKDSK'
+
+foreach($cp in 65001,1200,1251,866){
+ $msg="Проверка системы"+$(if($cp -in 65001,1200){[char]::ConvertFromUtf32(0x1F600)}else{''})
+ $stream=New-RepairStream
+ $raw=[Text.Encoding]::GetEncoding($cp).GetBytes("$msg"+[char]13+"[=== 97,9% ====]"+[char]13+[char]10+"97.9%"+[char]10+"$msg")
+ $testPath=Join-Path $Evidence "stream$cp.bin"
+ $fs=[IO.File]::Open($testPath,'CreateNew','Write','Read')
+ try{foreach($byte in $raw){$fs.WriteByte($byte);$fs.Flush();Read-RepairStream $stream $testPath $false}}finally{$fs.Dispose()}
+ Read-RepairStream $stream $testPath $true
+ if($stream.Percent -ne 97.9 -or ($stream.Lines.ToArray() -join '|') -ne "$msg|$msg"){throw "stream $cp failed $($stream.Lines) $($stream.Percent)"}
+}
+foreach($test in @(@(0,$true,$false,'ACTIVE'),@(301,$true,$false,'SILENT'),@(1300,$true,$false,'EXTENDED_WAIT'),@(1801,$true,$false,'TIMEOUT'),@(1900,$false,$false,'EXITED'),@(55,$true,$true,'CANCEL_PENDING'))){
+ if((Get-RepairWatchState 'SCAN_HEALTH' $test[0] $test[1] $test[2]).State -ne $test[3]){throw "wrong state $test"}
+}
+'PASS stream and supervised timeout scenarios'

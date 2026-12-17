@@ -74,6 +74,22 @@ fn repair_page_dpi_screenshots() {
     if std::env::var("WSD_REPAIR_QA_LANG").as_deref() == Ok("en") {
         app.language = Language::En;
     }
+    let (_keep_tx, repair_rx) = std::sync::mpsc::channel();
+    if scene.starts_with("a9-150") {
+        app.page = Page::Diagnostics;
+        let plan = crate::repair::manual_plan(DeepCheck::Sfc, "C:").unwrap();
+        app.repair_ui.active = Some(("fixture".into(), plan));
+        app.repair_ui.rx = Some(repair_rx);
+        app.repair_ui.started = Some(Instant::now() - Duration::from_secs(315));
+        app.repair_ui.detail = scene == "a9-150-details";
+        *app.repair_ui.progress.lock().unwrap() = crate::repair::Progress {
+            check: Some(DeepCheck::Sfc),
+            verifying: scene.ends_with("verify"),
+            phase: "RUNNING".into(),
+            percent: (!scene.ends_with("waiting")).then_some(37.),
+            latest: "Windows Resource Protection · 37 %".into(),
+        };
+    }
     match scene.as_str() {
         "storage-142-single-nvme"
         | "storage-142-smart"
@@ -136,6 +152,7 @@ fn repair_page_dpi_screenshots() {
             let mut inv = qa_scenes::qa_inventory();
             let outcome = match scene.as_str() {
                 "b6-analyzer-ready" => {
+                    crate::dump_manager::analyzer::sample_package(true);
                     inv.dumps.clear();
                     inv.bugchecks.clear();
                     inv.unexpected_shutdowns = 0;
@@ -240,6 +257,7 @@ fn repair_page_dpi_screenshots() {
         *app.repair_center.progress.lock().unwrap() = crate::repair_center::OperationProgress {
             phase: "TOOL".into(),
             percent: Some(37.5),
+            ..Default::default()
         };
         app.repair_center.started = Some(Instant::now());
         std::mem::forget(tx);
@@ -275,6 +293,7 @@ fn repair_page_dpi_screenshots() {
     if let Some(state) = intellibsod_qa {
         app.page = Page::Hardware;
         app.dump_manager.seed_intellibsod_qa(state);
+        app.crash.inventory = Some(Ok(qa_scenes::qa_inventory()));
     }
     let optimization = scene
         .strip_prefix("opt-")
@@ -282,7 +301,9 @@ fn repair_page_dpi_screenshots() {
     if let Some(state) = optimization {
         app.page = Page::Hardware;
         app.drive_optimizer.seed_qa(state);
-        app.poll_drive_optimizer(&egui::Context::default());
+        if state != "149-progress" {
+            app.poll_drive_optimizer(&egui::Context::default());
+        }
     }
     if scene == "opt-main" {
         app.dump_manager.seed_card_138();
@@ -353,43 +374,77 @@ fn repair_page_dpi_screenshots() {
     if a6_test {
         app.page = Page::Diagnostics;
     }
-    let _a6_events = if matches!(scene.as_str(), "a6-running" | "a6-driver-audit") {
-        let (sender, rx) = mpsc::channel();
-        app.state = RunState::Running {
-            stage: Stage::SystemDiagnostics,
-            step_done: 7,
-            step_total: 14,
-            stage_message: "Fixture diagnosis".into(),
-            rx,
-        };
-        if scene == "a6-driver-audit" {
-            app.expc_tracker.session_drivers = Some(SessionDriverStage::Queued);
-            for title in EXPC_STEP_LABELS {
-                sender
-                    .send(EngineEvent::ExpcProgress {
-                        percent: 98,
-                        message: title.into(),
-                    })
-                    .unwrap();
-                sender
-                    .send(EngineEvent::ExpcProgress {
-                        percent: 100,
-                        message: format!("{title} — завершено"),
-                    })
-                    .unwrap();
-            }
-            sender.send(EngineEvent::Stage(Stage::DriverAudit)).unwrap();
-            sender
-                .send(EngineEvent::Log(
-                    "A5_PROGRESS|Native date fallback: 48/53".into(),
-                ))
-                .unwrap();
-            app.poll_engine();
-        }
-        Some(sender)
-    } else {
-        None
+    let timeline = match scene.as_str() {
+        "147-sfc" => Some(10),
+        "147-dism" => Some(11),
+        "147-chkdsk" => Some(12),
+        _ => None,
     };
+    let (mut terminal147, _event147, _command147) = terminal::Terminal::fixture();
+    if scene.starts_with("147-") {
+        app.page = Page::Diagnostics;
+        app.mode = DiagnosticMode::Full;
+        if scene == "147-terminal" {
+            terminal147.sample();
+        }
+        if matches!(scene.as_str(), "147-selection" | "147-benchmark") {
+            app.drive_optimizer.seed_single_nvme_fixture_142();
+            app.apply_disk_candidates(app.drive_optimizer.benchmark_candidates().unwrap());
+            if scene == "147-selection" {
+                app.disk_plan.open = true
+            } else {
+                app.disk_plan.seed_qa(&app.ssd_candidates[0]);
+                app.launch_benchmark();
+                if let BenchmarkUiState::Running { progress, .. } = &mut app.benchmark_state {
+                    *progress = DiagnosticProgress::PassRead { pass: 2, total: 4 }
+                }
+            }
+        }
+        if let Some(i) = timeline {
+            app.expc_tracker.update(74, EXPC_STEP_LABELS[i]);
+            app.live_check.track(&app.expc_tracker);
+            let label = ["SFC /verifyonly", "DISM /ScanHealth", "CHKDSK C: /scan"][i - 10];
+            app.live_check.feed(&serde_json::json!({"label":label,"pct":37.5,"phase":if i==12{Some(2)}else{None},"out":"37.5%"}).to_string(),&app.expc_tracker);
+        }
+    }
+    let _a6_events =
+        if timeline.is_some() || matches!(scene.as_str(), "a6-running" | "a6-driver-audit") {
+            let (sender, rx) = mpsc::channel();
+            app.state = RunState::Running {
+                stage: Stage::SystemDiagnostics,
+                step_done: 7,
+                step_total: 14,
+                stage_message: "Fixture diagnosis".into(),
+                rx,
+            };
+            if scene == "a6-driver-audit" {
+                app.expc_tracker.session_drivers = Some(SessionDriverStage::Queued);
+                for title in EXPC_STEP_LABELS {
+                    sender
+                        .send(EngineEvent::ExpcProgress {
+                            percent: 98,
+                            message: title.into(),
+                        })
+                        .unwrap();
+                    sender
+                        .send(EngineEvent::ExpcProgress {
+                            percent: 100,
+                            message: format!("{title} — завершено"),
+                        })
+                        .unwrap();
+                }
+                sender.send(EngineEvent::Stage(Stage::DriverAudit)).unwrap();
+                sender
+                    .send(EngineEvent::Log(
+                        "A5_PROGRESS|Native date fallback: 48/53".into(),
+                    ))
+                    .unwrap();
+                app.poll_engine();
+            }
+            Some(sender)
+        } else {
+            None
+        };
     if scene == "diagnostics-report-ready"
         || matches!(
             scene.as_str(),
@@ -466,6 +521,21 @@ fn repair_page_dpi_screenshots() {
     if repair_135 {
         seed_repair_135(&mut app, &scene, &evidence);
     }
+    if scene.starts_with("measured-135-hosts") {
+        app.maintenance.hosts.seed_sample(&scene);
+    }
+    if scene == "measured-135-thumbnails" {
+        let files=(0..15).map(|i|serde_json::json!({"Path":format!(r"C:\Fixture\thumbcache_{i}.db"),"Bytes":102400+i,"AllocatedBytes":106496,"Hash":"FIXTURE","Identity":format!("ID-{i}")})).collect::<Vec<_>>();
+        app.repair_center.analyzed =
+            deep_checks::json::parse(&serde_json::json!({"CacheFiles":files}).to_string());
+        app.repair_center
+            .caches
+            .insert(r"C:\Fixture\thumbcache_1.db".into());
+    }
+    if scene == "measured-135-space" {
+        app.repair_center.space = SpaceAnalysisUi::render_fixture("folders");
+        app.repair_center.space.open = true;
+    }
     let mut analyzer = analyzer_135.then(|| SpaceAnalysisUi::render_fixture(&scene));
     let repair_134 = scene.starts_with("measured-134");
     let poster_134 = scene.starts_with("poster-134");
@@ -513,6 +583,7 @@ fn repair_page_dpi_screenshots() {
         *center.progress.lock().unwrap() = crate::repair_center::OperationProgress {
             phase: "TOOL".into(),
             percent: Some(42.),
+            ..Default::default()
         };
         app.os_label = "Windows 11 Pro".into();
         Some(sender)
@@ -671,17 +742,20 @@ fn repair_page_dpi_screenshots() {
         })
         .collect()
     } else if matrix || storage_142 {
-        [(1366., 768.), (1920., 1080.), (2560., 1440.)]
-            .into_iter()
-            .flat_map(|(w, h)| {
-                [(1., 100), (1.25, 125), (1.5, 150)]
-                    .into_iter()
-                    .map(move |(scale, dpi)| {
-                        (scale, format!("{w}x{h}-{dpi}"), w / scale, h / scale)
-                    })
-            })
-            .chain(std::iter::once((1., "1378x1228-100".into(), 1378., 1228.)))
-            .collect()
+        [
+            (1366., 768.),
+            (1920., 1080.),
+            (2560., 1440.),
+            (3840., 2160.),
+        ]
+        .into_iter()
+        .flat_map(|(w, h)| {
+            [(1., 100), (1.25, 125), (1.5, 150)]
+                .into_iter()
+                .map(move |(scale, dpi)| (scale, format!("{w}x{h}-{dpi}"), w / scale, h / scale))
+        })
+        .chain(std::iter::once((1., "1378x1228-100".into(), 1378., 1228.)))
+        .collect()
     } else {
         frames
             .into_iter()
@@ -696,6 +770,22 @@ fn repair_page_dpi_screenshots() {
                 cases.push((factor, label, 1366. / factor, 768. / factor));
             }
         }
+    }
+    if std::env::var_os("WSD_145_MATRIX").is_some() {
+        cases = [
+            (1366., 768.),
+            (1600., 900.),
+            (1920., 1080.),
+            (2560., 1440.),
+            (3840., 2160.),
+        ]
+        .into_iter()
+        .flat_map(|(w, h)| {
+            [(1., 100), (1.25, 125), (1.5, 150), (1.75, 175), (2., 200)]
+                .into_iter()
+                .map(move |(scale, dpi)| (scale, format!("{w}x{h}-{dpi}"), w / scale, h / scale))
+        })
+        .collect();
     }
     let only = std::env::var("WSD_143_SNAPSHOT").ok();
     for (dpi, name, logical_w, logical_h) in cases {
@@ -713,7 +803,12 @@ fn repair_page_dpi_screenshots() {
         // Match production root fitting; rendering an unscaled 1376-point header
         // into a 1000-point test canvas would invent clipping absent from fit_scale.
         let b6_fitted = b6_test && name != "100";
-        let fit = if w138_scene.is_some() || optimization.is_some() || b6_fitted || storage_142 {
+        let fit = if w138_scene.is_some()
+            || optimization.is_some()
+            || b6_fitted
+            || storage_142
+            || scene.starts_with("a9-150")
+        {
             crate::ui::fit_pixels_per_point(logical_w * dpi, logical_h * dpi)
                 .max(crate::ui::MIN_PIXELS_PER_POINT)
                 / dpi
@@ -830,7 +925,7 @@ fn repair_page_dpi_screenshots() {
                 let (slot, _, _) = context
                     .data(|d| {
                         d.get_temp::<(egui::Rect, bool, &'static str)>(egui::Id::new((
-                            "a6-trace", 0usize,
+                            "a6-trace", 3usize,
                         )))
                     })
                     .unwrap();
@@ -916,6 +1011,27 @@ fn repair_page_dpi_screenshots() {
                     return;
                 }
                 let mut vm = app.build_vm(0., 0.);
+                if let Some(pct) = scene
+                    .strip_prefix("147-ring-")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    vm.overall.fraction = pct as f32 / 100.;
+                    vm.overall.percent_text = format!("{pct}%");
+                    vm.overall.tone = match pct {
+                        0 => Tone::Idle,
+                        100 => Tone::Success,
+                        _ => Tone::Running,
+                    };
+                    vm.overall.status_text = match (app.language == Language::Ru, pct) {
+                        (true, 100) => "Завершено",
+                        (false, 100) => "Completed",
+                        (true, 0) => "Ожидание",
+                        (false, 0) => "Idle",
+                        (true, _) => "Выполняется…",
+                        (false, _) => "Running…",
+                    }
+                    .to_owned();
+                }
                 if storage_142 {
                     use crate::ui::vm::{SensorCell, SensorMatrixRow};
                     assert_eq!(vm.drives.rows.len(), 1, "{name}");
@@ -1003,6 +1119,9 @@ fn repair_page_dpi_screenshots() {
                 } else {
                     dashboard::draw(ui, egui::Pos2::ZERO, &vm, &mut controls, &mut actions);
                 }
+                if scene.starts_with("a9-150") {
+                    app.repair_window(&context);
+                }
                 if b6_test && frame_index == 3 {
                     let action = actions.first();
                     assert!(
@@ -1049,6 +1168,20 @@ fn repair_page_dpi_screenshots() {
                         true,
                         None,
                     );
+                }
+                if timeline.is_some() {
+                    app.live_check.draw(
+                        &context,
+                        &app.expc_tracker,
+                        true,
+                        app.language == Language::Ru,
+                    )
+                }
+                if scene == "147-terminal" {
+                    terminal147.show(&context, app.language == Language::Ru);
+                }
+                if matches!(scene.as_str(), "147-selection" | "147-benchmark") {
+                    app.disk_plan_window(&context);
                 }
                 if scene == "b6-details" {
                     app.crash_details_window(&context);
@@ -1175,7 +1308,8 @@ fn repair_page_dpi_screenshots() {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(Duration::from_secs(10)),
+                // WARP renders 8.3M pixels in software. Keep the normal budget for smaller captures.
+                timeout: Some(Duration::from_secs(if width >= 3840 { 75 } else { 10 })),
             })
             .unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
@@ -1194,7 +1328,7 @@ fn repair_page_dpi_screenshots() {
         buffer.unmap();
         if a6_test {
             let scale = context.pixels_per_point();
-            let rows: Vec<_> = (0..6usize).map(|i| {
+            let rows: Vec<_> = (0..4usize).map(|i| {
                 let (r, enabled, label) = context.data(|d| {
                     d.get_temp::<(egui::Rect, bool, &'static str)>(egui::Id::new(("a6-trace", i)))
                 }).unwrap();

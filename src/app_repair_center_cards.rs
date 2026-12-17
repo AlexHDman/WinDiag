@@ -705,8 +705,8 @@ impl WinStateDiagApp {
         if detail == RepairDetail::ComponentStore {
             repair_card(
                 ui,
-                "C4",
-                tr("Хранилище компонентов", "Component store"),
+                "C3",
+                tr("Хранилище компонентов WinSxS", "WinSxS component store"),
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if repair_button(
@@ -720,38 +720,17 @@ impl WinStateDiagApp {
                         {
                             a.run = Some(CenterOp::ComponentAnalysis);
                         }
-                        if repair_button(
-                            ui,
-                            tr("Очистить WinSxS…", "Clean WinSxS…"),
-                            Some(Icon::Broom),
-                            satin::GREEN,
-                            !busy,
-                        )
-                        .clicked()
-                        {
-                            a.stage = Some(CenterOp::ComponentCleanup);
-                        }
-                        if repair_button(
-                            ui,
-                            tr("Стабилизация Windows…", "Windows stabilization…"),
-                            Some(Icon::Gear),
-                            satin::VIOLET,
-                            !busy,
-                        )
-                        .clicked()
-                        {
-                            self.repair_center.open_detail(RepairDetail::Stabilization);
-                        }
                     });
                     let relevant = |op: &CenterOp| {
                         matches!(
                             op,
                             CenterOp::ComponentAnalysis
+                                | CenterOp::StabilizationCheck
                                 | CenterOp::ComponentCleanup
                                 | CenterOp::ComponentResetBase
                         )
                     };
-                    self.center_card_progress(ui, ru, relevant);
+                    if self.repair_center.active_op!=Some(CenterOp::StabilizationCheck){self.center_card_progress(ui,ru,relevant);}
                     if let Some(record) = self.repair_center.latest(relevant).cloned() {
                         if let Some(result) = parse(&record.raw) {
                             let verification = result.get("Verification");
@@ -764,6 +743,18 @@ impl WinStateDiagApp {
                                         .then(|| result.get("Execution"))
                                         .flatten()
                                 });
+                            let effective =
+                                effective.or_else(|| result.get("Checks")?.get("ComponentStore"));
+                            if let Some(delta) = result.get("FreeSpaceDelta") {
+                                ui.label(format!(
+                                    "{} {}",
+                                    tr(
+                                        "Изменение свободного места на всём диске (байты):",
+                                        "Observed volume-wide change (bytes):"
+                                    ),
+                                    crate::repair_center::render_json(delta)
+                                ));
+                            }
                             if let Some(fields) = effective
                                 .and_then(|value| component_store_fields(field(value, "Output")))
                             {
@@ -1031,7 +1022,7 @@ impl WinStateDiagApp {
                 )
             });
         } else {
-            let height = (ui.ctx().content_rect().height() - 258.).clamp(82., 545.);
+            let height = (ui.available_height() - 172.).clamp(32., 545.);
             egui::Frame::new()
                 .fill(satin::CARD.bottom)
                 .stroke(egui::Stroke::new(1., satin::CARD.border))
@@ -1050,8 +1041,14 @@ impl WinStateDiagApp {
                         for (i, (label, col)) in
                             text.into_iter().zip([name, 78., 84., 113.]).enumerate()
                         {
-                            ui.add_sized([col, 25.], egui::Label::new(label).truncate())
-                                .on_hover_text(label);
+                            ui.add_sized(
+                                [col, 25.],
+                                egui::Label::new(label)
+                                    .selectable(false)
+                                    .sense(egui::Sense::hover())
+                                    .truncate(),
+                            )
+                            .on_hover_text(label);
                             if i == 0 {
                                 ui.add_space(4.);
                             }
@@ -1103,11 +1100,25 @@ impl WinStateDiagApp {
                                             let bytes = size_label(file, "Bytes", ru);
                                             let allocated = size_label(file, "AllocatedBytes", ru);
                                             let details = tr("Проверен", "Verified");
-                                            let reply = ui
-                                                .scope(|ui| {
+                                            let text_rect = ui
+                                                .horizontal(|ui| {
                                                     row(ui, [name, &bytes, &allocated, details])
                                                 })
-                                                .response;
+                                                .response
+                                                .rect;
+                                            let reply = ui.interact(
+                                                text_rect,
+                                                ui.id().with(("thumb-row", path)),
+                                                egui::Sense::click(),
+                                            );
+                                            if !busy && reply.clicked() {
+                                                if !self.repair_center.caches.remove(path) {
+                                                    self.repair_center
+                                                        .caches
+                                                        .insert(path.to_owned());
+                                                }
+                                                changed = true;
+                                            }
                                             reply.on_hover_text(path).context_menu(|ui| {
                                                 if repair_button(
                                                     ui,
@@ -2121,7 +2132,7 @@ fn repair_log_file_export(
         .map_err(|err| err.to_string())
 }
 
-const COMPONENT_STORE_FIELDS: [((&str, &str), &[&str]); 4] = [
+const COMPONENT_STORE_FIELDS: [((&str, &str), &[&str]); 7] = [
     (
         ("Фактический размер", "Actual size"),
         &[
@@ -2152,10 +2163,33 @@ const COMPONENT_STORE_FIELDS: [((&str, &str), &[&str]); 4] = [
             "рекомендуется очистка хранилища компонентов",
         ],
     ),
+    (
+        (
+            "Резервные копии и отключённые функции",
+            "Backups and disabled features",
+        ),
+        &[
+            "backups and disabled features",
+            "резервные копии и отключенные компоненты",
+            "резервные копии и отключенные функции",
+        ],
+    ),
+    (
+        ("Кэш и временные данные", "Cache and temporary data"),
+        &[
+            "cache and temporary data",
+            "кэш и временные данные",
+            "кеш и временные данные",
+        ],
+    ),
+    (
+        ("Последняя очистка", "Last cleanup"),
+        &["date of last cleanup", "дата последней очистки"],
+    ),
 ];
 
-fn component_store_fields(output: &str) -> Option<[Option<&str>; 4]> {
-    let mut fields = [None; 4];
+fn component_store_fields(output: &str) -> Option<[Option<&str>; 7]> {
+    let mut fields = [None; 7];
     for line in output.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -2455,6 +2489,12 @@ mod repair_details_135_tests {
         );
         let ctx = egui::Context::default();
         fonts::install(&ctx);
+        click_thumbnail_button(&mut app, &ctx, "thumbcache_large.db");
+        assert_eq!(app.repair_center.caches.len(), 1);
+        run(&mut app, &ctx, vec![], false);
+        assert_eq!(app.repair_center.caches.len(), 1);
+        click_thumbnail_button(&mut app, &ctx, "thumbcache_large.db");
+        assert!(app.repair_center.caches.is_empty());
         app.repair_center.confirmed = true;
         click_thumbnail_button(&mut app, &ctx, "Выбрать всё");
         assert_eq!(app.repair_center.caches.len(), 2);
@@ -2492,7 +2532,18 @@ mod repair_details_135_tests {
     #[test]
     fn component_analysis_and_operation_log_keep_evidence_separate() {
         let data = component_store_fields("Actual Size of Component Store : 9 GB\nShared with Windows : 5 GB\nNumber of Reclaimable Packages : 3\n").unwrap();
-        assert_eq!(data, [Some("9 GB"), Some("5 GB"), Some("3"), None]);
+        assert_eq!(
+            data,
+            [
+                Some("9 GB"),
+                Some("5 GB"),
+                Some("3"),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
         assert!(component_store_fields("Actual Size of Component Store : \n0%\n").is_none());
         let path = std::env::temp_dir().join(crate::repair::operation_id());
         std::fs::create_dir_all(&path).unwrap();

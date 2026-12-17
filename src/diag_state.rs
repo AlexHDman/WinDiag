@@ -12,9 +12,12 @@ pub fn aggregate(base: &str, checks: &[ExpcCheck]) -> Summary {
     let mut history = base.starts_with("HISTORICAL");
     for c in checks {
         let status = c.status.to_ascii_uppercase();
-        if c.key.starts_with("Repair") {
+        if c.key.starts_with("Repair")
+            || c.key.starts_with("Ремонт ")
+            || c.key == "Сведения о ремонте"
+        {
             reasons.push(format!("{} [REPAIR/{}]: {}", c.key, c.status, c.detail));
-            if c.key == "Repair evidence" {
+            if matches!(c.key.as_str(), "Repair evidence" | "Сведения о ремонте") {
                 missing = true;
             }
             continue;

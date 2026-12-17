@@ -1507,7 +1507,11 @@ impl Manager {
         let nearby = timeline::related(e, &self.apps, &self.related_index);
         if !nearby.is_empty() {
             ui.collapsing(
-                tr(ru, "События рядом по времени", "Nearby records"),
+                tr(
+                    ru,
+                    "Хронология · −30 / +10 мин · до 100 ближайших записей",
+                    "Timeline · −30 / +10 min · up to 100 nearest records",
+                ),
                 |ui| {
                     ui.weak(tr(
                         ru,
@@ -1516,12 +1520,17 @@ impl Manager {
                     ));
                     for event in nearby {
                         ui.label(format!(
-                            "{} · {} · {} · Event ID {} · {:+} s",
+                            "{} · {} · {} · Event ID {} · {:+} s · {} · #{}",
                             time::shown(event.time, ru),
                             event.source,
                             event.channel,
                             event.event_id,
-                            event.seconds_apart
+                            event.seconds_apart,
+                            event.kind,
+                            event
+                                .record_id
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "—".into())
                         ));
                     }
                 },
@@ -1926,7 +1935,11 @@ impl Manager {
         use crate::ui::vm::Action;
         section(
             ui,
-            tr(ru, "Анализатор дампов Windows", "Windows dump analyzer"),
+            tr(
+                ru,
+                "Управление анализатором дампов",
+                "Dump Analyzer Manager",
+            ),
         );
         ui.label(tr(ru,"Базовая история доступна сразу. Углублённый анализ использует проверенный Microsoft CDB.",
             "Basic history is available immediately. In-depth analysis uses verified Microsoft CDB."));
@@ -1946,6 +1959,7 @@ impl Manager {
                 s::CYAN,
             );
         }
+        self.setup_ui(ui, ru, root, blocked);
         let check = self.analyzer_check().cloned();
         match &check {
             Some(analyzer::AnalyzerCheck::Ready { path, version }) => {
@@ -2014,7 +2028,7 @@ impl Manager {
                 if damaged {
                     tr(ru, "Восстановить через WinGet", "Repair with WinGet")
                 } else {
-                    tr(ru, "Установить через WinGet", "Install with WinGet")
+                    tr(ru, "Установить WinDbg", "Install WinDbg")
                 },
                 Some(Icon::Play),
                 (vec2(224., 33.), 14.),
@@ -2032,7 +2046,7 @@ impl Manager {
             if button(
                 ui,
                 "b6-reprobe",
-                tr(ru, "Проверить повторно", "Check again"),
+                tr(ru, "Проверить движок", "Test Engine"),
                 Some(Icon::Refresh),
                 (vec2(176., 33.), 14.),
                 idle,

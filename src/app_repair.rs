@@ -29,6 +29,10 @@ pub(super) struct RepairUi {
     pub verified: Vec<DeepCheckOutcome>,
     pub directory: Option<PathBuf>,
     pub open: bool,
+    pub detail: bool,
+    pub notice: Option<(Instant, String)>,
+    pub phase_clock: Option<(DeepCheck, bool, Instant)>,
+    pub trend: std::collections::VecDeque<(Duration, f32)>,
     pub started: Option<Instant>,
     pub message: String,
     pub logged_popup_message: String,
@@ -258,6 +262,11 @@ impl WinStateDiagApp {
         self.begin_operation(false);
         self.claim_package("repair");
         self.repair_ui.pending = None;
+        self.repair_ui.open = false;
+        self.repair_ui.detail = false;
+        self.repair_ui.notice = None;
+        self.repair_ui.phase_clock = None;
+        self.repair_ui.trend.clear();
         self.repair_ui.started = Some(Instant::now());
         if self.repair_ui.from_center {
             self.repair_center.completion = None;
@@ -328,10 +337,10 @@ impl WinStateDiagApp {
         });
     }
     pub(super) fn accept_repair_report(&mut self, report: Report) {
+        self.repair_ui
+            .verified
+            .retain(|o| o.check != report.plan.check);
         if report.status == "SUCCESS_VERIFIED" && report.verified == Some(CheckResult::Ok) {
-            self.repair_ui
-                .verified
-                .retain(|o| o.check != report.plan.check);
             self.repair_ui.verified.push(DeepCheckOutcome{check:report.plan.check,result:CheckResult::Ok,detail:format!("После Repair {}: повторная проверка подтвердила отсутствие нарушений; исходная диагностика сохранена",report.id),source:deep_checks::ResultSource::RepairVerification});
         }
         let mut files = vec![
@@ -443,10 +452,20 @@ impl WinStateDiagApp {
                 raw: report.text(),
             });
         }
+        let ru = self.language == Language::Ru;
+        let msg = format!(
+            "{} · {}",
+            report.plan.check.key(),
+            repair_caption(&report, ru)
+        );
+        self.repair_ui.notice = Some((Instant::now(), msg));
         self.repair_ui.reports.push(report);
         self.contribute_evidence("repair", "Repair", files);
     }
     pub(super) fn poll_repair(&mut self) {
+        if self.repair_busy() {
+            self.repair_ui.observe_phase();
+        }
         let result = self.repair_ui.rx.as_ref().map(|rx| rx.try_recv());
         match result {
             Some(Ok(report)) => {
@@ -466,6 +485,68 @@ impl WinStateDiagApp {
         }
     }
     pub(super) fn repair_window(&mut self, ctx: &egui::Context) {
+        let ru = self.language == Language::Ru;
+        if let Some((at, text)) = &self.repair_ui.notice
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            egui::Area::new(egui::Id::new("a9_finish_notice"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-18., -38.])
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(text);
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if self.repair_ui.detail {
+            let mut visible = true;
+            let progress = self
+                .repair_ui
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let text = if self.repair_busy() {
+                format!(
+                    "{}\n{}",
+                    self.repair_ui.description(&progress, ru),
+                    progress.latest
+                )
+            } else {
+                self.repair_ui
+                    .reports
+                    .last()
+                    .map(Report::text)
+                    .unwrap_or_default()
+            };
+            egui::Window::new(if ru {
+                "Обслуживание · Подробности"
+            } else {
+                "Servicing · Details"
+            })
+            .id(egui::Id::new("a9_servicing_output"))
+            .open(&mut visible)
+            .movable(true)
+            .resizable(true)
+            .default_size(egui::vec2(650., 360.))
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .stroke(egui::Stroke::new(1., c::EXPC_ACTIVE_GLOW)),
+            )
+            .show(ctx, |ui| {
+                if ui.button(if ru { "Копировать" } else { "Copy" }).clicked() {
+                    ctx.copy_text(text.clone());
+                }
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.monospace(text.replace('\r', "\n"));
+                    });
+            });
+            self.repair_ui.detail = visible;
+        }
         if !self.repair_ui.open {
             return;
         }
@@ -652,6 +733,116 @@ impl WinStateDiagApp {
 }
 
 /// Anchor to the visible A9 card in actual canvas coordinates (including scroll/zoom).
+pub(super) fn repair_caption(r: &Report, ru: bool) -> &'static str {
+    if r.status == "SUCCESS_VERIFIED" && r.verified == Some(CheckResult::Ok) {
+        if ru {
+            "Проверено успешно"
+        } else {
+            "Verified"
+        }
+    } else if r.reboot {
+        if ru {
+            "Нужна перезагрузка"
+        } else {
+            "Restart required"
+        }
+    } else if matches!(r.status.as_str(), "FAILED" | "VERIFICATION_FAILED") {
+        if ru { "Ошибка" } else { "Failed" }
+    } else if ru {
+        "Не подтверждено"
+    } else {
+        "Not verified"
+    }
+}
+impl RepairUi {
+    fn observe_phase(&mut self) {
+        let p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(check) = p.check else { return };
+        let start = match self.phase_clock {
+            Some((old, verify, t)) if old == check && verify == p.verifying => t,
+            _ => {
+                self.trend.clear();
+                let t = Instant::now();
+                self.phase_clock = Some((check, p.verifying, t));
+                t
+            }
+        };
+        if let Some(value) = p
+            .percent
+            .filter(|v| v.is_finite() && (0.0..=100.).contains(v))
+        {
+            if self.trend.back().is_some_and(|(_, last)| value < *last) {
+                self.trend.clear();
+            }
+            if self.trend.back().is_none_or(|(_, last)| value != *last) {
+                if self.trend.len() >= 12 {
+                    self.trend.pop_front();
+                }
+                self.trend.push_back((start.elapsed(), value));
+            }
+        }
+    }
+    fn eta_seconds(&self) -> Option<u64> {
+        let (_, _, start) = self.phase_clock?;
+        let (t0, x) = *self.trend.front()?;
+        let (t1, y) = *self.trend.back()?;
+        let dt = t1.saturating_sub(t0).as_secs_f32();
+        if self.trend.len() < 5
+            || dt < 10.
+            || y - x < 5.
+            || y >= 100.
+            || start.elapsed().saturating_sub(t1).as_secs() > 8
+        {
+            return None;
+        }
+        if self.trend.iter().any(|(t, v)| {
+            (*v - x - (y - x) * t.saturating_sub(t0).as_secs_f32() / dt).abs() > (y - x) * 0.2
+        }) {
+            return None;
+        }
+        Some(((100. - y) * dt / (y - x)).ceil() as u64)
+    }
+    pub(super) fn description(&self, p: &repair::Progress, ru: bool) -> String {
+        let Some((_, first)) = &self.active else {
+            return String::new();
+        };
+        let mut plan = first.clone();
+        if let Some(check) = p.check
+            && check != plan.check
+        {
+            plan.check = check;
+            plan.source = None;
+        }
+        let cmd = if p.verifying {
+            plan.verification()
+        } else {
+            plan.command()
+        };
+        let phase = if p.verifying {
+            if ru {
+                "Повторная проверка"
+            } else {
+                "Verification"
+            }
+        } else if plan.online_scan {
+            if ru { "Проверка" } else { "Scan" }
+        } else if ru {
+            "Исправление"
+        } else {
+            "Repair"
+        };
+        let time = hms(self.started.map_or(0, |s| s.elapsed().as_secs()));
+        let pct = p
+            .percent
+            .map(|v| format!("{:.0} %", v.clamp(0., 100.)))
+            .unwrap_or_else(|| "…".into());
+        let eta = self
+            .eta_seconds()
+            .map(|s| format!(" · ≈ {}", hms(s)))
+            .unwrap_or_default();
+        format!("{cmd} · {phase} · {pct} · {time}{eta}")
+    }
+}
 fn repair_popup_layout(ctx: &egui::Context) -> (Rect, egui::Pos2, f32) {
     let screen = ctx.content_rect().shrink(8.0);
     let fallback = Rect::from_min_max(

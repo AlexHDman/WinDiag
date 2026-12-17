@@ -659,7 +659,7 @@ fn startup_preflight_includes_passport_without_blocking_or_full_diagnostics() {
     // No EXPC session, no other module.
     assert!(matches!(app.state, RunState::Idle));
     assert!(app.sensors_rx.is_none() && app.passport_rx.is_none());
-    assert!(app.gpo_rx.is_none() && app.events_rx.is_none() && app.ata_rx.is_none());
+    assert!(app.gpo_rx.is_none() && app.event_evidence.is_none() && app.ata_rx.is_none());
     cleanup(&exe);
 }
 

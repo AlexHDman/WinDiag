@@ -24,6 +24,7 @@ struct SpaceAnalysisUi {
     volumes: Vec<c4::Volume>,
     volume: usize,
     chosen_folder: Option<PathBuf>,
+    typed_path: String,
     active_volume: String,
     active_capacity: Option<(u64, u64)>,
     scan: Option<Arc<c4::Scan>>,
@@ -61,6 +62,7 @@ struct SpaceAnalysisUi {
 impl SpaceAnalysisUi {
     fn show(&mut self) {
         self.open = true;
+        self.volume_picker = true;
         if self.rx.is_none() {
             self.refresh_volumes();
         }
@@ -104,12 +106,22 @@ impl SpaceAnalysisUi {
         } else if let Some(volume) = self.volumes.get(self.volume) {
             (volume.root.clone(), volume.capacity)
         } else {
-            return Ok(());
+            return Err(std::io::Error::other("No local volume selected"));
         };
         if !root.is_absolute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Choose an absolute local path.",
+            ));
+        }
+        if self.chosen_folder.is_some()
+            && (!self.volumes.iter().any(|v| root.starts_with(&v.root))
+                || root.ancestors().any(|p| {
+                    std::fs::symlink_metadata(p).map_or(true, |m| !m.is_dir() || c4::redirected(&m))
+                }))
+        {
+            return Err(std::io::Error::other(
+                "Folder inaccessible, redirected or no longer on a local drive",
             ));
         }
         self.active_volume = if self.chosen_folder.is_some() {
@@ -295,7 +307,7 @@ impl SpaceAnalysisUi {
         if self.rx.is_some() {
             return;
         }
-        let min = self.min_large_mib.max(1).saturating_mul(1_048_576);
+        let min = self.min_large_mib.max(1).saturating_mul(1_000_000);
         // Keep the largest 2048 in a bounded heap. Their paths remain in the
         // shared scan, and a filtered count explains results beyond the list.
         let mut largest = std::collections::BinaryHeap::new();
@@ -438,26 +450,22 @@ impl WinStateDiagApp {
         let title = repair_extra_text(
             ru,
             "EXPC Disk Analyzer — Анализ дискового пространства",
-            "EXPC Disk Analyzer — Disk usage",
+            "Disk Space Analyzer",
         );
-        let monitor = crate::window_placement::own_monitor_work_area()
-            .map(|area| egui::vec2(area.width as f32, area.height as f32) / ctx.pixels_per_point())
-            .or_else(|| ctx.input(|i| i.viewport().monitor_size))
-            .unwrap_or_else(|| ctx.content_rect().size());
-        let size = egui::vec2(1200., 820.)
-            .min(monitor - egui::vec2(28., 62.))
-            .max(egui::vec2(420., 300.));
-        let builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size(size)
-            .with_min_inner_size([420., 300.])
-            .with_resizable(true);
         let mut open = true;
         let mut close = false;
         space.repaint = Some(ctx.clone());
-        detail_window_configured(ctx, "space-analysis", builder, &mut open, |ui| {
-            close |= draw_space_analyzer(ui, space, ru, busy);
-        });
+        repair_dialog(
+            ctx,
+            "space-analysis",
+            title,
+            ui::satin::Icon::Drive,
+            [1200., 820.],
+            &mut open,
+            |ui| {
+                close |= draw_space_analyzer(ui, space, ru, busy);
+            },
+        );
         space.open = open && !close;
     }
 
@@ -588,19 +596,30 @@ fn draw_space_analyzer(
             can_choose,
         )
         .clicked()
-            && let crate::win_dialog::SavePick::Path(path) = crate::win_dialog::open_folder(tr(
+        {
+            match crate::win_dialog::open_folder(tr(
                 "Выбрать папку для анализа",
                 "Choose folder to scan",
-            ))
-        {
-            if space.volumes.iter().any(|v| path.starts_with(&v.root)) {
-                space.chosen_folder = Some(path);
-            } else {
-                space.message = tr(
-                    "Выбери папку на локальном диске.",
-                    "Choose a folder on a local drive.",
-                )
-                .into();
+            )) {
+                crate::win_dialog::SavePick::Cancelled => {}
+                crate::win_dialog::SavePick::Unavailable => {
+                    space.message = tr(
+                        "Диалог недоступен. Введите путь вручную.",
+                        "Picker unavailable. Enter a path manually.",
+                    )
+                    .into()
+                }
+                crate::win_dialog::SavePick::Path(path) => {
+                    if space.volumes.iter().any(|v| path.starts_with(&v.root)) {
+                        space.chosen_folder = Some(path);
+                    } else {
+                        space.message = tr(
+                            "Выбери папку на локальном диске.",
+                            "Choose a folder on a local drive.",
+                        )
+                        .into();
+                    }
+                }
             }
         }
         start |= space_action(
@@ -676,11 +695,55 @@ fn draw_space_analyzer(
         close |=
             space_action(ui, "close", tr("Закрыть", "Close"), None, satin::TOOL, true).clicked();
     });
-    if space.volume_picker {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Путь", "Path"));
+        ui.add_enabled(
+            can_choose,
+            egui::TextEdit::singleline(&mut space.typed_path).desired_width(235.),
+        );
+        if ui
+            .add_enabled(can_choose, egui::Button::new(tr("Выбрать", "Select")))
+            .clicked()
+        {
+            let path = PathBuf::from(space.typed_path.trim());
+            if path.is_absolute()
+                && space.volumes.iter().any(|v| path.starts_with(&v.root))
+                && path
+                    .components()
+                    .all(|c| !matches!(c, std::path::Component::ParentDir))
+                && path.ancestors().all(|p| {
+                    std::fs::symlink_metadata(p).is_ok_and(|m| {
+                        m.is_dir() && !m.file_type().is_symlink() && !c4::redirected(&m)
+                    })
+                })
+            {
+                space.chosen_folder = Some(path);
+                space.message.clear();
+            } else {
+                space.message = tr(
+                    "Путь недоступен или не является локальной папкой.",
+                    "Inaccessible or unsupported local path.",
+                )
+                .into();
+            }
+        }
+    });
+    if space.volume_picker && can_choose {
         space_panel(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, volume) in space.volumes.iter().enumerate() {
-                    let name = volume.root.to_string_lossy();
+                    let mut name = format!("{} {}", volume.root.display(), volume.info);
+                    if let Some((used, free)) = volume.capacity {
+                        let total = used.saturating_add(free);
+                        name += &format!(
+                            "  {} / {} · {:.0}% · {} {}",
+                            c4::bytes(used, ru),
+                            c4::bytes(total, ru),
+                            used as f64 * 100. / total.max(1) as f64,
+                            tr("свободно", "free"),
+                            c4::bytes(free, ru)
+                        );
+                    }
                     if ui
                         .selectable_label(space.chosen_folder.is_none() && i == space.volume, name)
                         .clicked()
@@ -1777,7 +1840,7 @@ fn draw_space_large(ui: &mut egui::Ui, space: &mut SpaceAnalysisUi, scan: &c4::S
         return;
     }
     ui.horizontal(|ui| {
-        ui.label(tr("Минимум, МиБ", "Minimum, MiB"));
+        ui.label(tr("Минимум, MB", "Minimum, MB"));
         if ui
             .add(egui::DragValue::new(&mut space.min_large_mib).range(1..=1_048_576))
             .changed()
@@ -2051,6 +2114,7 @@ impl SpaceAnalysisUi {
             open: true,
             active_capacity: capacity,
             volumes: vec![c4::Volume {
+                info: String::new(),
                 root: scan.root.clone(),
                 capacity,
             }],

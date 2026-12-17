@@ -2140,18 +2140,7 @@ pub fn extract_bundle(base: &std::path::Path) -> Result<Option<std::path::PathBu
     Ok(Some(dir))
 }
 
-/// Runs the sampler (and HWiNFO reads in parallel). Never panics; every
-/// failure becomes a provider status.
-pub fn collect(
-    host: &str,
-    temp_base: &std::path::Path,
-    samples: u32,
-    interval_ms: u32,
-) -> Snapshot {
-    collect_raw(host, temp_base, samples, interval_ms).0
-}
-
-/// [`collect`] plus the raw sampler stdout (validation / `--sensor-probe`).
+/// Runs the sampler and parallel HWiNFO reads, preserving raw stdout for validation.
 pub fn collect_raw(
     host: &str,
     temp_base: &std::path::Path,
@@ -3714,7 +3703,7 @@ WSD_SENS {\"p\":\"LHM\",\"hwid\":\"/gpu-nvidia/0\",\"hwtype\":\"GpuNvidia\",\"hw
             return;
         };
         let dir = std::env::temp_dir().join(format!("wsd-sens-{}", std::process::id()));
-        let snap = collect(&host, &dir, 2, 50);
+        let (snap, _) = collect_raw(&host, &dir, 2, 50);
         assert!(
             snap.providers
                 .iter()

@@ -127,7 +127,7 @@ fn packaged_monitor_live_export_restart() {
     let evidence = PathBuf::from(std::env::var("WSD_POWERLAB_EVIDENCE").expect("evidence"));
     let runtime = PathBuf::from(std::env::var("WSD_POWERLAB_SAMPLER").expect("packaged sampler"));
     let seconds: u64 = std::env::var("WSD_POWERLAB_SECONDS")
-        .unwrap_or("12".into())
+        .unwrap_or("32".into())
         .parse()
         .unwrap();
     let mut m = Monitor::default();
@@ -152,12 +152,27 @@ fn packaged_monitor_live_export_restart() {
     }
     assert!(!m.running(), "{}", m.message);
     assert!(m.clean, "{}", m.message);
-    assert!(
-        m.samples() >= (seconds.saturating_sub(8)) as usize,
-        "only {} samples: {}",
-        m.samples(),
-        m.message
-    );
+    // The shared sampler runs every three seconds. Keep the original 8 s startup
+    // allowance, but require actual provider timestamps as well as frame count.
+    let ticks: Vec<_> = m
+        .history
+        .iter()
+        .filter(|s| !s.warmup)
+        .map(|s| s.timestamp_ms)
+        .collect();
+    let required = seconds
+        .saturating_sub(8)
+        .div_ceil(MONITOR_INTERVAL.as_secs());
+    assert!(ticks.len() >= required.max(3) as usize, "{ticks:?}");
+    let nominal = MONITOR_INTERVAL.as_millis() as u64;
+    let deltas: Vec<_> = ticks
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .collect();
+    println!("provider intervals (ms) = {deltas:?}");
+    assert!(deltas.iter().all(|&ms| ms > 0 && ms <= nominal * 3 / 2));
+    let mean = deltas.iter().sum::<u64>() / deltas.len() as u64;
+    assert!(mean.abs_diff(nominal) <= nominal / 10, "mean {mean} ms");
     assert!(
         m.latest
             .values()
@@ -203,7 +218,7 @@ fn packaged_monitor_live_export_restart() {
     m.open_window();
     assert_eq!(m.samples(), before);
     m.start();
-    let restart = Instant::now() + Duration::from_secs(10);
+    let restart = Instant::now() + MONITOR_INTERVAL * 3 + Duration::from_secs(8);
     while m.samples() < before + 3 && m.running() && Instant::now() < restart {
         m.pump();
         std::thread::sleep(Duration::from_millis(10));

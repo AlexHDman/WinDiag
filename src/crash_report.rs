@@ -817,6 +817,7 @@ pub fn debugger_line(d: &DebuggerStatus, ru: bool) -> String {
 
 /// Install mini-journal (item 42): 4–6 human lines distilled from the raw
 /// winget output; the raw log stays available separately.
+#[cfg(test)]
 pub fn install_journal(raw: &[String], after: Option<&DebuggerStatus>, ru: bool) -> Vec<String> {
     let mut out = vec![t(
         ru,

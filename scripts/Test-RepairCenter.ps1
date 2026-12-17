@@ -50,6 +50,7 @@ function Run-Fixture($operation,$target,$exitCode=0,$busy=$false,$admin=$true,$i
   }'
   'Get-RepairPreflight'='function Get-RepairPreflight { @{Allowed=(!$script:BlockedPreflight);Reason="SYNTHETIC_PREFLIGHT"} }'
   'Get-RepairOperatingSystem'='function Get-RepairOperatingSystem { [pscustomobject]@{Version="10.0.26100";Build=26100;Revision=2468;Edition="Professional";Architecture="x64";Languages=@("ru-RU");Drive="C:"} }'
+  'Get-RepairProtection'='function Get-RepairProtection { if($script:TestPoint){@{State="QUERY_OK";Latest=$script:TestPoint;Sequence=2}}else{@{State="NO_POINTS";Sequence=-1}} }'
   'Get-StabilizationReadiness'='function Get-StabilizationReadiness { $script:ReadinessCalls++; $blocked=$script:PendingReboot -or ($script:PendingAfterCheck -and $script:ReadinessCalls -gt 1); @{Ready=!$blocked; Reason=if($blocked){"PENDING_REBOOT"}else{"READY"}; RebootPending=$blocked; FreeBytes="90123"} }'
   'Get-RepairCbsBoundary'='function Get-RepairCbsBoundary {$null}'
   'Open-RepairIso'='function Open-RepairIso { if ($script:MountFailed) { throw "Synthetic mount failure" }; @{Root=$script:MountedRoot; Lease=if($script:MountOwned){$script:OwnedHandle}else{$null}; Ownership=if($script:MountOwned){"HANDLE_OWNED"}else{"PREEXISTING"}; Device="SYNTHETIC_CDROM"} }'
@@ -88,6 +89,15 @@ Assert ($script:Calls[0].Arguments -contains '/AnalyzeComponentStore') 'WinSxS r
 $r=Run-Fixture 'ComponentCleanup' ''
 Assert ($script:Calls[0].Arguments -contains '/StartComponentCleanup') 'servicing selected'
 Assert (!($script:Calls[0].Arguments -contains '/ResetBase')) 'no ResetBase'
+function Checkpoint-Computer {param($Description,$RestorePointType,$ErrorAction,$WarningAction) if(!$script:Throttle){$script:TestPoint=$Description} }
+$script:ExpectedValue='{"CreatePoint":true}'
+$script:Throttle=$true
+$r=Run-Fixture 'ComponentCleanup' ''
+Assert ($script:Calls.Count -eq 0 -and $r.Status -ne 'CLEANUP_COMPLETED') 'throttled restore point blocks cleanup'
+$script:Throttle=$false
+$r=Run-Fixture 'ComponentCleanup' ''
+Assert ($r.Protection.State -eq 'CREATED_VERIFIED' -and $script:Calls.Count -eq 2) 'independent point read before cleanup'
+$script:ExpectedValue=$null
 Assert (!$text.Contains('Win32_Product')) 'no MSI inventory repairs'
 
 function Get-CimInstance { [pscustomobject]@{DeviceID='C:';DriveType=3;FileSystem='NTFS';VolumeSerialNumber='SYNTHETIC-VOLUME'} }

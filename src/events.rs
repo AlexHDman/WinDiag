@@ -57,6 +57,11 @@ impl Group {
     }
 }
 
+#[path = "events_shutdown.rs"]
+mod shutdown;
+
+pub const SHUTDOWN_HISTORY_LABEL: &str = "ИСТОРИЯ · завершение работы Windows";
+
 /// One raw event as read by the collector.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawEvent {
@@ -100,6 +105,7 @@ pub struct ServiceInfo {
 /// One aggregated group entry.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Aggregate {
+    pub shutdown_history: Vec<shutdown::Link>,
     pub group: Option<Group>,
     pub provider: String,
     pub id: u32,
@@ -980,6 +986,7 @@ pub fn aggregate(
     collected_at: &str,
 ) -> Vec<Aggregate> {
     let reference_day = day_number(collected_at);
+    let shutdowns = shutdown::Context::new(events, services);
     let is_ci = |e: &RawEvent| e.provider.to_ascii_lowercase().contains("codeintegrity");
     // Code Integrity 3089 → signature details by Correlation ActivityID,
     // and the IDs of the blocking events each correlation belongs to.
@@ -1009,8 +1016,27 @@ pub fn aggregate(
         if is_wu(e, 19) {
             continue;
         }
+        if shutdown::context_only(e) {
+            continue;
+        }
         let group = group_of(e);
         let (mut key, mut category) = key_of(group, e);
+        let mut shutdown_link = None;
+        if group == Group::AppErrors {
+            match shutdowns.classify(e) {
+                Ok(Some((service, link))) => {
+                    category = "planned_shutdown_history".into();
+                    key = vec![("Service".into(), service.to_ascii_lowercase())];
+                    shutdown_link = Some(link);
+                }
+                Err(reason) => {
+                    key.push(("ShutdownLimitation".into(), reason.into()));
+                }
+                Ok(None) => {}
+            }
+        } else if group == Group::Scm && shutdowns.current_service_failure(e) {
+            key.push(("LatestBootFailure".into(), "true".into()));
+        }
         if e.provider == "WinStateDiag.HistoryCoverage" {
             key = e.data.clone();
             category = "collection_coverage".into();
@@ -1057,8 +1083,13 @@ pub fn aggregate(
         };
         let at = out.iter().position(|a| {
             a.group == Some(group)
-                && a.provider.eq_ignore_ascii_case(&e.provider)
-                && a.id == e.id
+                && (if shutdown_link.is_some() {
+                    a.category == category
+                } else {
+                    a.category != "planned_shutdown_history"
+                        && a.provider.eq_ignore_ascii_case(&e.provider)
+                        && a.id == e.id
+                })
                 && ident(&a.key) == ident(&key)
         });
         let a = match at {
@@ -1077,6 +1108,7 @@ pub fn aggregate(
                     })
                     .flatten();
                 out.push(Aggregate {
+                    shutdown_history: Vec::new(),
                     group: Some(group),
                     provider: e.provider.clone(),
                     id: e.id,
@@ -1125,6 +1157,9 @@ pub fn aggregate(
         }
         if group == Group::Tpm && tpm_is_problem(e) {
             a.category = "tpm_problem".into();
+        }
+        if let Some(link) = shutdown_link {
+            a.shutdown_history.push(link);
         }
         a.count += 1;
         if let (Some(day), Some(reference)) = (day_number(&e.time), reference_day)
@@ -1266,7 +1301,9 @@ pub fn actionable(aggs: &[Aggregate]) -> Vec<Actionable> {
                 if adguard {
                     title.push_str(" · работоспособность VPN: NOT TESTED; состояние службы/драйвера не подтверждает соединение или трафик");
                 }
-                let class = if adguard && a.count_last_7_days == 0 {
+                let class = if key_val(a, "LatestBootFailure") == "true" {
+                    FindingClass::SoftwareSingle
+                } else if adguard && a.count_last_7_days == 0 {
                     FindingClass::Historical
                 } else if a.count >= RECURRENCE_MIN {
                     FindingClass::SoftwareRecurring
@@ -1276,6 +1313,17 @@ pub fn actionable(aggs: &[Aggregate]) -> Vec<Actionable> {
                 out.push(base(class, title));
             }
             Group::AppErrors => {
+                if !a.shutdown_history.is_empty() {
+                    out.push(base(
+                        FindingClass::Historical,
+                        format!(
+                            "{SHUTDOWN_HISTORY_LABEL} · {} · {} событий · Event Evidence",
+                            key_val(a, "Service"),
+                            a.count
+                        ),
+                    ));
+                    continue;
+                }
                 let process = key_val(a, "Process");
                 let process = if process.is_empty() {
                     "INSUFFICIENT DATA (процесс не определён ни в EventData, ни в сообщении)"
@@ -1306,6 +1354,12 @@ pub fn actionable(aggs: &[Aggregate]) -> Vec<Actionable> {
                 let module = key_val(a, "Module");
                 if !module.is_empty() {
                     title.push_str(&format!(" · модуль {module}"));
+                }
+                let limitation = key_val(a, "ShutdownLimitation");
+                if !limitation.is_empty() {
+                    title.push_str(&format!(
+                        " · контекст выключения не подтверждён: {limitation}"
+                    ));
                 }
                 let name = process.rsplit(['\\', '/']).next().unwrap_or(process);
                 let class = if name.eq_ignore_ascii_case("LEDKeeper2.exe")
@@ -1590,6 +1644,51 @@ pub fn raw_json(events: &[RawEvent]) -> String {
     format!("{{\"schema\":\"winstatediag.raw_events/1\",\"events\":[{rows}]}}")
 }
 
+/// The EXPC Applications step uses the same per-record verdict as the GUI
+/// and matches its separately collected records by computer, channel, ID and UTC.
+pub fn shutdown_history_events(groups: &[Aggregate]) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(
+        &groups
+            .iter()
+            .flat_map(|group| group.shutdown_history.iter().map(|link| &link.event))
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[derive(Debug)]
+pub struct SessionEvidence {
+    pub raw: Vec<RawEvent>,
+    pub groups: Vec<Aggregate>,
+    pub wu_historical: Option<bool>,
+    pub collected_at: String,
+}
+
+pub fn collect_session_evidence(
+    host: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<SessionEvidence, String> {
+    let script = format!("& {{ {COLLECTOR_PS1} }} -Days {WINDOW_DAYS}");
+    let output = crate::ps_exec::run_powershell_with_cancel(
+        host,
+        &script,
+        std::time::Duration::from_secs(240),
+        cancel,
+    )
+    .map_err(|error| error.to_string())?;
+    let (raw, services) = parse_collector(&output);
+    let now = crate::ui::sysinfo::local_time();
+    // Use the same ISO date as the event timestamps for recency decisions.
+    let collected_at = crate::app::local_iso(now);
+    let groups = aggregate(&raw, &services, &collected_at);
+    let wu_historical = wu_failure_is_historical(&raw);
+    Ok(SessionEvidence {
+        raw,
+        groups,
+        wu_historical,
+        collected_at,
+    })
+}
+
 /// Evidence JSON (`Event_Evidence_<stamp>.json`).
 pub fn to_json(aggs: &[Aggregate], wu_historical: Option<bool>, collected_at: &str) -> String {
     let items: Vec<String> = aggs
@@ -1613,7 +1712,7 @@ pub fn to_json(aggs: &[Aggregate], wu_historical: Option<bool>, collected_at: &s
                 None => "null".into(),
             };
             format!(
-                "    {{\"group\": {}, \"provider\": {}, \"event_id\": {}, \"category\": {}, \"key\": {{{}}}, \"count\": {}, \"count_last_7_days\": {}, \"first_seen\": {}, \"last_seen\": {}, \"level\": {}, \"latest_messages\": [{}], \"service\": {}, \"wu_resolved_by_later_install\": {}}}",
+                "    {{\"group\": {}, \"provider\": {}, \"event_id\": {}, \"category\": {}, \"key\": {{{}}}, \"count\": {}, \"count_last_7_days\": {}, \"first_seen\": {}, \"last_seen\": {}, \"level\": {}, \"latest_messages\": [{}], \"shutdown_history\": {}, \"service\": {}, \"wu_resolved_by_later_install\": {}}}",
                 json::string(a.group.map(Group::code).unwrap_or("other")),
                 json::string(&a.provider),
                 a.id,
@@ -1625,6 +1724,7 @@ pub fn to_json(aggs: &[Aggregate], wu_historical: Option<bool>, collected_at: &s
                 json::string(&a.last_seen),
                 a.level,
                 latest.join(", "),
+                serde_json::to_string(&a.shutdown_history).expect("shutdown evidence links"),
                 svc,
                 match a.wu_resolved {
                     Some(b) => b.to_string(),
@@ -1693,7 +1793,7 @@ pub fn to_json(aggs: &[Aggregate], wu_historical: Option<bool>, collected_at: &s
 /// identity key (SCM service, process, module, KB …)". Other modules (EXPC
 /// stages: 14 days, Level 1–2; Driver Audit: its device-scoped queries)
 /// count different scopes — never compare counters without the scope.
-pub const SCOPE_JSON: &str = "{\"window_days\": 30, \"logs\": [\"System\", \"Application\", \"Microsoft-Windows-CodeIntegrity/Operational\"], \"queries\": [\"System/Schannel\", \"System/Microsoft-Windows-WindowsUpdateClient 19,20\", \"System/Microsoft-Windows-TPM-WMI\", \"System/TPM\", \"System/Microsoft-Windows-WHEA-Logger\", \"System/Service Control Manager 7000,7001,7009,7011,7023,7024,7031,7034\", \"Application/SideBySide 33,35,59,63,80\", \"CodeIntegrity/Operational 3001,3002,3004,3010,3023,3033,3034,3063,3077,3089\", \"Application/VSS\", \"System/volsnap\", \"Application/Application Error 1000\", \"Application/Application Hang 1002\", \"Application/.NET Runtime 1026\"], \"max_events_per_query\": 1500, \"grouping\": \"provider + event id + identity key (SCM: service name, timeout and error text are attributes; applications: process + module + exception, process from EventData or the message, otherwise INSUFFICIENT DATA keyed by the message head; Code Integrity: process + module, full paths and the 3089 signature details linked by Correlation ActivityID are attributes, 3089 itself is never an incident; Schannel: internal error code + SSPI client process; TPM: Level and Event ID semantics, success / information events are INFO)\", \"classes\": [\"SOFTWARE_RECURRING\", \"SECURITY\", \"SOFTWARE_SINGLE\", \"HISTORICAL\", \"INFO\"]}";
+pub const SCOPE_JSON: &str = "{\"window_days\": 30, \"logs\": [\"System\", \"Application\", \"Microsoft-Windows-CodeIntegrity/Operational\"], \"queries\": [\"System/Schannel\", \"System/User32 1074\", \"System/EventLog 6005,6006,6008\", \"System/Microsoft-Windows-Kernel-General 12\", \"System/Microsoft-Windows-Kernel-Power 41\", \"System/Service Control Manager 7036\", \"System/Microsoft-Windows-WindowsUpdateClient 19,20\", \"System/Microsoft-Windows-TPM-WMI\", \"System/TPM\", \"System/Microsoft-Windows-WHEA-Logger\", \"System/Service Control Manager 7000,7001,7009,7011,7023,7024,7031,7034\", \"Application/SideBySide 33,35,59,63,80\", \"CodeIntegrity/Operational 3001,3002,3004,3010,3023,3033,3034,3063,3077,3089\", \"Application/VSS\", \"System/volsnap\", \"Application/Application Error 1000\", \"Application/Application Hang 1002\", \"Application/.NET Runtime 1026\"], \"max_events_per_query\": 1500, \"grouping\": \"provider + event id + identity key (SCM: service name, timeout and error text are attributes; applications: process + module + exception, process from EventData or the message, otherwise INSUFFICIENT DATA keyed by the message head; Code Integrity: process + module, full paths and the 3089 signature details linked by Correlation ActivityID are attributes, 3089 itself is never an incident; Schannel: internal error code + SSPI client process; TPM: Level and Event ID semantics, success / information events are INFO)\", \"classes\": [\"SOFTWARE_RECURRING\", \"SECURITY\", \"SOFTWARE_SINGLE\", \"HISTORICAL\", \"INFO\"]}";
 
 /// Read-only collector: one `WSD_EV <json>` line per event and one
 /// `WSD_SVC <json>` per service referenced by SCM events.
@@ -1702,6 +1802,11 @@ $ErrorActionPreference = 'SilentlyContinue'
 $since = (Get-Date).AddDays(-$Days)
 $queries = @(
     @{ LogName = 'System'; ProviderName = 'Schannel' },
+    @{ LogName = 'System'; ProviderName = 'User32'; Id = 1074 },
+    @{ LogName = 'System'; ProviderName = 'EventLog'; Id = 6005, 6006, 6008 },
+    @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12 },
+    @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41 },
+    @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7036 },
     @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WindowsUpdateClient'; Id = 19, 20 },
     @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-TPM-WMI' },
     @{ LogName = 'System'; ProviderName = 'TPM' },
@@ -1715,7 +1820,7 @@ $queries = @(
     @{ LogName = 'Application'; ProviderName = 'Application Hang'; Id = 1002 },
     @{ LogName = 'Application'; ProviderName = '.NET Runtime'; Id = 1026 }
 )
-$svcNames = New-Object System.Collections.Generic.HashSet[string]
+$svcNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $logRanges=@{}
 foreach($log in @($queries|ForEach-Object {$_.LogName}|Sort-Object -Unique)){
     try{$old=Get-WinEvent -LogName $log -Oldest -MaxEvents 1 -ErrorAction Stop;$logRanges[$log]=$old.TimeCreated}catch{$logRanges[$log]=$null}
@@ -1771,10 +1876,13 @@ foreach ($q in $queries) {
         'WSD_EV ' + ($o | ConvertTo-Json -Compress -Depth 4)
     }
 }
-foreach ($s in $svcNames) {
-    $w = Get-CimInstance Win32_Service | Where-Object { $_.DisplayName -eq $s -or $_.Name -eq $s } | Select-Object -First 1
-    if (-not $w) { $w = Get-CimInstance Win32_SystemDriver | Where-Object { $_.DisplayName -eq $s -or $_.Name -eq $s } | Select-Object -First 1 }
-    if ($w) { 'WSD_SVC ' + ([ordered]@{ name = [string]$w.Name; dn = [string]$w.DisplayName; st = [string]$w.State; sm = [string]$w.StartMode; path = [string]$w.PathName } | ConvertTo-Json -Compress) }
+$serviceInventory = @(Get-CimInstance Win32_Service)
+$drivers = @()
+if ($svcNames.Count -gt 0) {
+    $drivers = @(Get-CimInstance Win32_SystemDriver | Where-Object { $svcNames.Contains([string]$_.Name) -or $svcNames.Contains([string]$_.DisplayName) })
+}
+foreach ($w in @($serviceInventory) + @($drivers)) {
+    'WSD_SVC ' + ([ordered]@{ name = [string]$w.Name; dn = [string]$w.DisplayName; st = [string]$w.State; sm = [string]$w.StartMode; path = [string]$w.PathName } | ConvertTo-Json -Compress)
 }
 "#;
 

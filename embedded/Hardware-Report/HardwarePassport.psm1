@@ -354,9 +354,16 @@ function Get-HardwareRamIntelligence {
  if(@($mods|ForEach-Object PartNumber|Sort-Object -Unique).Count -gt 1 -or @($mods|ForEach-Object CapacityBytes|Sort-Object -Unique).Count -gt 1){$notes+='Различающиеся DIMM: проверь совместимость и расположение.';if($color -eq 'GREEN'){$color='ORANGE';$status='ATTENTION'}}
  if($mods.Count -eq 1){$notes+='Один DIMM: проверь конфигурацию каналов по руководству платы. Активный режим каналов не измерен.'}
  if($color -eq 'GREEN' -and (-not $limit -or -not $boardLimit)){$color='GRAY';$status='PROFILE_MATCH_PLATFORM_UNKNOWN';$notes+='Скорость совпадает с DIMM-профилем, но официальные ограничения CPU/платы не установлены.'}
+ $onboard = $mods.Count -gt 0 -and @($mods | Where-Object { $_.Type -notmatch '^LPDDR' }).Count -eq 0
+ if($onboard){
+  # SMBIOS records on soldered systems are not evidence of replaceable DIMMs.
+  $target=$null;$common=@();$status='PROFILE_NOT_APPLICABLE';$color='GRAY'
+  $notes=@('LPDDR: SMBIOS records do not establish physical slots.')
+  $action='Распаянная память LPDDR. Профиль XMP неприменим.'
+ }
  $previousRate=$null;$change=$null
  if($Previous -and $Previous.Identity -and $Previous.Identity -eq $Passport.Ram.Identity -and $Previous.GeneratedAt -lt $Passport.GeneratedAt){$previousRate=$Previous.CurrentMTs;if($current -and $previousRate -gt 0){$change=[Math]::Round(100.0*($current-$previousRate)/$previousRate,1);if($current -lt $previousRate-2){$status='ATTENTION';$color='ORANGE';$notes+='Скорость ниже предыдущей сессии той же конфигурации.'}}}
- [pscustomobject]@{Status=$status;Color=$color;CurrentMTs=$current;JedecMTs=@($bound|ForEach-Object JedecMTs|Sort-Object -Unique);ProfileMTs=$target;AvailableProfiles=@($common);XmpActive='UNKNOWN';SpdAvailability=$(if($bound.Count -eq $mods.Count -and $mods.Count){'IMPORTED'}else{'UNAVAILABLE'});CpuOfficialMTs=$limit;BoardOfficialMTs=$boardLimit;PreviousMTs=$previousRate;TransferRateChangePercent=$change;PerformanceChange='NOT_MEASURED';Stability='NOT_TESTED';Channels='UNKNOWN';Notes=$notes;Recommendation=$action;Sources=$sources;SpdEvidence=$bound;HistoryStatus='NOT_LOADED'}
+ [pscustomobject]@{Status=$status;Color=$color;CurrentMTs=$current;JedecMTs=@($bound|ForEach-Object JedecMTs|Sort-Object -Unique);ProfileMTs=$target;AvailableProfiles=@($common);XmpActive=$(if($onboard){'NOT_APPLICABLE'}else{'UNKNOWN'});SpdAvailability=$(if($bound.Count -eq $mods.Count -and $mods.Count){'IMPORTED'}else{'UNAVAILABLE'});CpuOfficialMTs=$limit;BoardOfficialMTs=$boardLimit;PreviousMTs=$previousRate;TransferRateChangePercent=$change;PerformanceChange='NOT_MEASURED';Stability='NOT_TESTED';Channels='UNKNOWN';Notes=$notes;Recommendation=$action;Sources=$sources;SpdEvidence=$bound;HistoryStatus='NOT_LOADED'}
 }
 function Update-HardwareRamHistory {
  param($Passport,[string]$Directory)
@@ -460,7 +467,7 @@ function New-HardwarePassport {
                 MediaType=ConvertTo-HardwareText (Get-HardwareValue $disk 'MediaType') 'Unspecified'; BusType=ConvertTo-HardwareText (Get-HardwareValue $disk 'BusType')
                 Firmware=ConvertTo-HardwareText (Get-HardwareValue $disk 'FirmwareVersion'); HealthStatus=$health; OperationalStatus=$operational
                 Health=$state; HealthReason=$(if ($state -eq 'UNKNOWN') { 'Windows storage health data unavailable.' } else { "Windows reports $health / $($operational -join ', ')." })
-                Reliability=$(if ($counter) { [PSCustomObject]@{ TemperatureC=$counter.Temperature; WearPercent=$counter.Wear; PowerOnHours=$counter.PowerOnHours; ReadErrorsTotal=$counter.ReadErrorsTotal; WriteErrorsTotal=$counter.WriteErrorsTotal } } else { $null })
+                Reliability=$(if ($counter) { [PSCustomObject]@{ TemperatureC=$(if ($null -ne $counter.Temperature -and $counter.Temperature -ne 0) { $counter.Temperature } else { $null }); TemperatureRaw=$counter.Temperature; TemperatureState=$(if ($null -eq $counter.Temperature -or $counter.Temperature -eq 0) { "UNCONFIRMED" } else { "MEASURED" }); WearPercent=$counter.Wear; PowerOnHours=$counter.PowerOnHours; ReadErrorsTotal=$counter.ReadErrorsTotal; WriteErrorsTotal=$counter.WriteErrorsTotal } } else { $null })
             }
         })
     } else {

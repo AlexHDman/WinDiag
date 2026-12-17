@@ -3830,9 +3830,10 @@ dependencies = [
 
 [[package]]
 name = "win_state_diag"
-version = "1.44.0"
+version = "1.50.0"
 dependencies = [
  "argon2",
+ "clipboard-win",
  "eframe",
  "egui",
  "flate2",

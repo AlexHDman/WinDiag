@@ -118,6 +118,7 @@ impl PortableToolsUi {
 }
 
 enum C8Action {
+    Hosts,
     Privacy,
     Folder(PathBuf),
     SelectFolder,
@@ -594,14 +595,14 @@ fn draw_c8(
         [0, 1, 4, 5],
         [2, 3, 6, 7],
         [8, 9, 13, 14],
-        [10, 11, 15, 15],
+        [10, 11, 15, 19],
         [12, 18, 16, 17],
     ];
     const HEADINGS: i32 = 24;
     let row_count = if four {
         5
     } else {
-        (19 + columns - 1) / columns
+        (20 + columns - 1) / columns
     };
     let headings = if four { 2 * HEADINGS } else { 0 };
     let tile_w = (inner - (columns - 1) * GAP) / columns;
@@ -696,7 +697,32 @@ fn draw_c8(
         if !ui.is_rect_visible(card) {
             return;
         }
-        if index == 18 {
+        if index == 19 {
+            let title = tr("Файл hosts", "Hosts file");
+            rl::record(
+                ui,
+                "c8.hosts",
+                card,
+                Some("repair.hosts"),
+                Some(title),
+                Some(true),
+                None,
+            );
+            if satin::button(
+                ui,
+                card,
+                ui.id().with("c8.hosts"),
+                title,
+                Some(Icon::Report),
+                true,
+                satin::TOOL,
+                15.,
+            )
+            .clicked()
+            {
+                action = Some(C8Action::Hosts);
+            }
+        } else if index == 18 {
             rl::record(
                 ui,
                 "c8.privacy",
@@ -758,9 +784,7 @@ fn draw_c8(
     if four {
         for (r, row) in rows.iter().enumerate() {
             for (c, &slot) in row.iter().enumerate() {
-                if r != 3 || c != 3 {
-                    draw_slot(slot, r as i32, c as i32, if slot == 15 { 2 } else { 1 });
-                }
+                draw_slot(slot, r as i32, c as i32, 1);
             }
         }
         for (name, top, col) in [
@@ -788,14 +812,7 @@ fn draw_c8(
             );
         }
     } else {
-        for (position, index) in rows
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter(|(p, _)| *p != 15)
-            .map(|(_, i)| i)
-            .enumerate()
-        {
+        for (position, index) in rows.into_iter().flatten().enumerate() {
             let p = position as i32;
             draw_slot(index, p / columns, p % columns, 1);
         }
@@ -977,6 +994,7 @@ impl WinStateDiagApp {
     fn act_c8(&mut self, action: C8Action, ru: bool) {
         let l = |a, b| repair_extra_text(ru, a, b);
         match action {
+            C8Action::Hosts => self.maintenance.hosts.open_editor(),
             C8Action::Privacy => self.privacy_ui.open(),
             C8Action::Folder(path) => {
                 self.repair_center.tools.message = if path.is_dir() {
@@ -1085,7 +1103,11 @@ impl WinStateDiagApp {
                         format!(
                             "{} · {}",
                             tool.name,
-                            l("запуск передан Windows", "launch requested")
+                            match tool.name {
+                                "CrystalDiskInfo" => l("только запуск. Сбор отчёта — в B4", "launch only. Collect the report in B4"),
+                                "Victoria" => l("только запуск. Импорт отчёта — в B4", "launch only. Import the report in B4"),
+                                _ => l("запуск передан Windows", "launch requested"),
+                            }
                         ),
                     ),
                     Err(error) => (
@@ -1334,6 +1356,7 @@ mod v115_repair_tests {
         std::fs::write(&sample, b"sample").unwrap();
         let space = &mut app.repair_center.space;
         space.volumes.push(c4::Volume {
+            info: String::new(),
             root: root.clone(),
             capacity: None,
         });

@@ -135,6 +135,7 @@ pub enum EngineEvent {
     /// v0.4.1: every EXPC check of this run (all steps), as classified by
     /// EXPC itself — shown in the EXPC details window.
     ExpcChecks(Vec<crate::deep_checks::ExpcCheck>),
+    Events(Result<crate::events::SessionEvidence, String>),
     Finished(Result<PathBuf, String>),
     /// The user stopped the run. `zip_path` is the session package when it
     /// holds evidence (already collected evidence is never discarded).
@@ -368,6 +369,12 @@ fn run_pipeline(
         ));
     }
     files.extend(crate::winsxs::evidence(&files));
+    #[cfg(not(test))]
+    files.push(crate::maintenance::hosts::evidence());
+    #[cfg(not(test))]
+    if matches!(req.mode, DiagnosticMode::Full) {
+        files.push(crate::dump_manager::readiness_evidence());
+    }
     for file in &files {
         if file.name.starts_with("WindowsServicingLogs__") && file.name.ends_with("__Result.json") {
             let text = String::from_utf8_lossy(&file.bytes);
@@ -1395,6 +1402,41 @@ fn run_expc_diagnostic(
     marker: &str,
 ) -> Result<(), StepError> {
     let mut cmd = powershell_command();
+    let mut history_profile = None;
+    if !req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let started = std::time::Instant::now();
+        let evidence = crate::events::collect_session_evidence("powershell.exe", &req.cancel);
+        if let Ok(evidence) = &evidence {
+            let profile = script_path.with_file_name("application-shutdown-history.json");
+            match crate::events::shutdown_history_events(&evidence.groups)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| fs::write(&profile, bytes).map_err(|error| error.to_string()))
+            {
+                Ok(()) => history_profile = Some(profile),
+                Err(error) => send(
+                    tx,
+                    EngineEvent::Log(format!(
+                        "[WARN] Applications: shutdown classification unavailable: {error}"
+                    )),
+                ),
+            }
+        }
+        send(tx, EngineEvent::Events(evidence));
+        send(
+            tx,
+            EngineEvent::Log(format!(
+                "[timing] Event Evidence: {} ms",
+                started.elapsed().as_millis()
+            )),
+        );
+    }
+    if req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(StepError::Cancelled);
+    }
+    cmd.env_remove("WSD_APPLICATION_SHUTDOWN_HISTORY");
+    if let Some(profile) = history_profile {
+        cmd.env("WSD_APPLICATION_SHUTDOWN_HISTORY", profile);
+    }
     cmd.arg("-File").arg(script_path);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

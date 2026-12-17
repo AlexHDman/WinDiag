@@ -55,7 +55,14 @@ fn incomplete_history_is_partial_not_an_incident_or_resolution() {
 }
 #[test]
 fn public_version_contract() {
-    assert_eq!(crate::APP_VERSION, "1.44");
+    assert_eq!(
+        crate::APP_VERSION,
+        if cfg!(feature = "satin-soft") {
+            "1.47a"
+        } else {
+            "1.50"
+        }
+    );
     assert_eq!(crate::manifest::PRODUCER_VERSION, crate::APP_VERSION);
     assert_eq!(crate::APP_VERSION.split('.').count(), 2);
 }

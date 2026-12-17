@@ -7,7 +7,10 @@ use std::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+#[cfg(not(feature = "development"))]
 const MARKER: &str = "WinDiag.owner-binding";
+#[cfg(feature = "development")]
+const MARKER: &str = "Development.owner-binding";
 
 fn binding_path() -> Result<PathBuf> {
     let path = std::env::current_exe().map_err(|_| Error::Unavailable)?;

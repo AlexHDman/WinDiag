@@ -13,7 +13,11 @@ pub fn data_root(exe: &Path) -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("EXPC")
-            .join("WinStateDiag")
+            .join(if cfg!(feature = "development") {
+                "WinDiagDevelopment"
+            } else {
+                "WinStateDiag"
+            })
     }
 }
 /// Copy recognized data only; originals and conflicting versions survive.

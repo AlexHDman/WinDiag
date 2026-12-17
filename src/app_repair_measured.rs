@@ -964,7 +964,7 @@ impl WinStateDiagApp {
                     id: "c4.space",
                     intent: "space.open_analyzer",
                     glyph: "c4.space.icon",
-                    label: tr("Анализ\nместа", "Space\nanalysis"),
+                    label: tr("Анализ дискового\nпространства", "Disk Space\nAnalyzer"),
                     size: 18.,
                     inset: 71.,
                 },
@@ -972,17 +972,9 @@ impl WinStateDiagApp {
                     id: "c4.thumbs",
                     intent: "cleanup.thumbnails",
                     glyph: "c4.thumbs.icon",
-                    label: tr("Эскизы", "Thumbnails"),
+                    label: tr("Очистка\nэскизов", "Thumbnail Cache\nCleanup"),
                     size: 18.,
                     inset: 72.,
-                },
-                RepairButton {
-                    id: "c4.winsxs",
-                    intent: "cleanup.component_store",
-                    glyph: "c4.winsxs.icon",
-                    label: "WinSxS",
-                    size: 18.,
-                    inset: 71.,
                 },
                 RepairButton {
                     id: "c4.old",
@@ -1055,11 +1047,10 @@ impl WinStateDiagApp {
                 "c4.space" => a.open_space = true,
                 "c4.thumbs" => {
                     self.repair_center.open_detail(RepairDetail::Thumbnails);
-                    if self.repair_center.analyzed.is_none() {
+                    if !busy {
                         a.run = Some(CenterOp::Analyze);
                     }
                 }
-                "c4.winsxs" => self.repair_center.open_detail(RepairDetail::ComponentStore),
                 "c4.old" => self
                     .repair_center
                     .open_detail(RepairDetail::PreviousWindows),

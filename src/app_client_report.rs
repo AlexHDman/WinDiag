@@ -720,7 +720,6 @@ impl WinStateDiagApp {
                             self.client_report.comparison = self.client_report.compare_pending;
                             self.client_report.poster_texture = None;
                             self.client_report.print_texture = None;
-                            self.client_report.light = false;
                             self.client_report.poster_page = 0;
                             self.client_report.print_page = 0;
                             self.client_report.message = String::new();

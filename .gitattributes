@@ -4,3 +4,9 @@ embedded/** -text
 licenses/** -text
 third_party/** -text
 scripts/fixtures/** -text
+# Keep PowerShell sources embedded via include_str! byte-identical.
+scripts/Find-InteractivePowerShell.ps1 -text
+scripts/Install-InteractivePowerShell.ps1 -text
+scripts/InteractiveSession.ps1 -text
+scripts/WinDbgDelivery.ps1 -text
+scripts/CrashReadiness.ps1 -text

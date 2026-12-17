@@ -177,7 +177,7 @@ function New-HardwarePassport {
                 MediaType=ConvertTo-HardwareText (Get-HardwareValue $disk 'MediaType') 'Unspecified'; BusType=ConvertTo-HardwareText (Get-HardwareValue $disk 'BusType')
                 Firmware=ConvertTo-HardwareText (Get-HardwareValue $disk 'FirmwareVersion'); HealthStatus=$health; OperationalStatus=$operational
                 Health=$state; HealthReason=$(if ($state -eq 'UNKNOWN') { 'Windows storage health data unavailable.' } else { "Windows reports $health / $($operational -join ', ')." })
-                Reliability=$(if ($counter) { [PSCustomObject]@{ TemperatureC=$counter.Temperature; WearPercent=$counter.Wear; PowerOnHours=$counter.PowerOnHours; ReadErrorsTotal=$counter.ReadErrorsTotal; WriteErrorsTotal=$counter.WriteErrorsTotal } } else { $null })
+                Reliability=$(if ($counter) { [PSCustomObject]@{ TemperatureC=$(if ($null -ne $counter.Temperature -and $counter.Temperature -ne 0) { $counter.Temperature } else { $null }); TemperatureRaw=$counter.Temperature; TemperatureState=$(if ($null -eq $counter.Temperature -or $counter.Temperature -eq 0) { "UNCONFIRMED" } else { "MEASURED" }); WearPercent=$counter.Wear; PowerOnHours=$counter.PowerOnHours; ReadErrorsTotal=$counter.ReadErrorsTotal; WriteErrorsTotal=$counter.WriteErrorsTotal } } else { $null })
             }
         })
     } else {

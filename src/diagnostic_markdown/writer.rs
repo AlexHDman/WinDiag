@@ -7,6 +7,8 @@ use std::{
 };
 
 enum Work {
+    #[cfg(test)]
+    Restore(Vec<EvidenceFile>),
     Record(Vec<EvidenceFile>),
     Contributed(Vec<String>, Option<String>),
     RunStarted(&'static str),
@@ -54,6 +56,11 @@ impl Writer {
                 for command in rx {
                     let mut output_reply = None;
                     let result = match command {
+                        #[cfg(test)]
+                        Work::Restore(files) => {
+                            report.restore_dispatch(&files);
+                            continue;
+                        }
                         Work::Record(files) => report.record(&files),
                         Work::Contributed(names, operation) => {
                             report.remember_contribution(names, operation);
@@ -120,6 +127,12 @@ impl Writer {
     }
     pub fn take_error(&self) -> Option<String> {
         self.state.lock().ok()?.error.take()
+    }
+    #[cfg(test)]
+    pub fn replay_dispatch(&self, files: Vec<EvidenceFile>) -> io::Result<()> {
+        self.tx
+            .send(Work::Restore(files))
+            .map_err(|_| disconnected())
     }
     pub fn contributed(&self, names: Vec<String>, operation: Option<String>) -> io::Result<()> {
         self.tx

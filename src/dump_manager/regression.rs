@@ -135,6 +135,42 @@ impl Manager {
             self.comparison = vec![i];
             self.selected_file = Some(i);
         }
+        if let Some(state) = scene.strip_prefix("148-") {
+            self.open_center_analyzer();
+            analyzer::sample_package(state != "missing" && state != "install");
+            self.apply_analyzer_check(if state == "missing" || state == "install" {
+                analyzer::AnalyzerCheck::Missing
+            } else {
+                analyzer::AnalyzerCheck::Ready {
+                    path:
+                        r"C:\Program Files\WindowsApps\Microsoft.WinDbg_8wekyb3d8bbwe\amd64\cdb.exe"
+                            .into(),
+                    version: "10.0.29708.1000".into(),
+                }
+            });
+            if state == "install" {
+                self.sync_installer(
+                    true,
+                    false,
+                    Some(42),
+                    Some("Microsoft MSIX · 42 / 100 MiB".into()),
+                );
+            }
+            if state == "update" {
+                self.tools.latest = Some("1.2612.1002.0".into());
+                self.tools.checked = "2026-12-15 23:30".into();
+            }
+            if state == "symbols" {
+                self.tools.sample_symbols();
+            }
+            if matches!(state, "record" | "config") {
+                self.tools.config = state == "config";
+                self.tools.proposal = 7;
+                self.tools.readiness = Some(
+                    serde_json::json!({"type":3,"filter":0,"auto":1,"overwrite":1,"keep":0,"accessible":true,"managed":true,"pending":false,"free_mib":102400,"ram_mib":32768,"mini":r"C:\Windows\Minidump","file":r"C:\Windows\MEMORY.DMP","pagefiles":[{"volume":"C:","size":8192,"system":true}],"assessment":"READY","failures":[],"verified_at":"2026-12-15 23:30"}),
+                );
+            }
+        }
         match scene {
             "summary" => self.page = Page::Summary,
             "watchdog" | "pair" => {
@@ -573,7 +609,7 @@ fn packages_intellibsod_with_markdown_parity_and_without_dumps() {
     let root = std::env::temp_dir().join(format!("windiag-b6-parity-{}", std::process::id()));
     let mut manager = Manager::default();
     manager.seed_intellibsod_qa("summary");
-    let mut package = SessionPackage::new(root, None);
+    let mut package = SessionPackage::for_exe_dir(&root);
     let session = SessionIdentity::new("fixture-b6", "Example", "FIXTUREPC");
     package.bind_session(session);
     package.start_markdown("06.12.26-01.00").unwrap();
@@ -586,6 +622,19 @@ fn packages_intellibsod_with_markdown_parity_and_without_dumps() {
     assert!(markup.contains("EXACT_WER_DUMP_PATH"));
     let zip = package.export_zip().unwrap();
     assert!(zip.is_file());
+    let entries = crate::report_package::read_zip(&zip).unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|f| f.name.to_lowercase().ends_with(".dmp"))
+    );
+    let compact = entries.iter().find(|f| f.name == "AI.md").unwrap();
+    let ai = String::from_utf8_lossy(&compact.bytes);
+    assert!(
+        ai.contains("Microsoft WinDbg · Crash dump readiness")
+            && ai.contains("0x00000116")
+            && ai.contains("confidence")
+    );
     let facts = crate::report_facts::Facts::parse(&markup);
     assert!(
         facts
@@ -948,4 +997,45 @@ fn native_143_manual_analyzer_probe() {
         }
     );
     println!("NATIVE CDB MANUAL {version} Microsoft signature and actual -version confirmed");
+}
+
+#[test]
+#[ignore = "controlled local application sample, no external symbols"]
+fn local_148_intellibsod_real_dump() {
+    let analyzer::AnalyzerCheck::Ready { path, version } = analyzer::probe() else {
+        panic!("no verified CDB")
+    };
+    let file = PathBuf::from(std::env::var_os("WD148_SAMPLE").unwrap());
+    assert_eq!(file.file_name().unwrap(), "sample.dmp");
+    let (status, text) = crash::run_analysis_controlled(
+        &path,
+        file.to_str().unwrap(),
+        &file.with_extension("cache"),
+        std::time::Duration::from_secs(90),
+        &AtomicBool::new(false),
+        false,
+        |_| {},
+    );
+    eprintln!(
+        "engine={version} {:?} response={} bytes; exception={} process={}",
+        status,
+        text.len(),
+        text.contains("EXCEPTION_CODE"),
+        text.contains("LocalSample")
+    );
+    assert!(matches!(status, crash::AnalysisStatus::Completed) && text.contains("LocalSample"));
+}
+
+#[cfg(feature = "development")]
+#[test]
+#[ignore = "per-user deployment only in an isolated, disposable Windows Sandbox"]
+fn guest_148_official_package() {
+    assert!(crate::development::isolated_test_process());
+    let before = analyzer::reprobe();
+    eprintln!("BEFORE {:?}", before.summary());
+    assert!(!matches!(before, analyzer::AnalyzerCheck::Ready { .. }));
+    analyzer::install_package(Path::new(r"C:\WinDiagQA\windbg.msixbundle")).unwrap();
+    let after = analyzer::reprobe();
+    eprintln!("AFTER {:?}", after.summary());
+    assert!(matches!(after, analyzer::AnalyzerCheck::Ready { .. }));
 }

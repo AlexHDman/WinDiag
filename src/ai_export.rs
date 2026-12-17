@@ -56,6 +56,7 @@ struct Entry {
     offset: u64,
     method: u16,
     loose: Option<PathBuf>,
+    logical: Option<std::sync::Arc<[u8]>>,
     skip: Option<String>,
 }
 fn bad(s: impl std::fmt::Display) -> String {
@@ -88,7 +89,7 @@ fn safe_name(s: &str) -> bool {
 fn zip_index(file: &mut File) -> Result<Vec<Entry>, String> {
     let len = file.metadata().map_err(bad)?.len();
     if !(22..=MAX_ARCHIVE).contains(&len) {
-        return Err(bad("ZIP пуст, повреждён или превышает 512 МиБ"));
+        return Err(bad("ZIP пуст, повреждён или превышает 536870912 B"));
     }
     let n = len.min(65557) as usize;
     file.seek(SeekFrom::End(-(n as i64))).map_err(bad)?;
@@ -186,6 +187,7 @@ fn zip_index(file: &mut File) -> Result<Vec<Entry>, String> {
                 crc: u32b(&cd, p + 16)?,
                 offset,
                 method,
+                logical: None,
                 loose: None,
                 skip,
             });
@@ -196,6 +198,89 @@ fn zip_index(file: &mut File) -> Result<Vec<Entry>, String> {
     }
     if p != cd.len() {
         return Err(bad("ZIP повреждён: длина каталога"));
+    }
+    if entries.iter().any(|e| e.name == "Evidence.json")
+        && entries.iter().any(|e| e.name == "AI.md")
+    {
+        if entries.len() != 2
+            || entries
+                .iter()
+                .any(|e| e.size > MAX_TOTAL || e.skip.is_some())
+        {
+            return Err(bad("Invalid evidence package"));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(bad)?;
+        let mut raw = Vec::new();
+        file.take(MAX_ARCHIVE + 1)
+            .read_to_end(&mut raw)
+            .map_err(bad)?;
+        let restored = crate::report_package::parse_zip(&raw).map_err(bad)?;
+        return Ok(restored
+            .into_iter()
+            .map(|e| {
+                let size = e.bytes.len() as u64;
+                Entry {
+                    name: e.name,
+                    size,
+                    compressed: size,
+                    crc: crate::report_package::crc32(&e.bytes),
+                    offset: 0,
+                    method: 0,
+                    loose: None,
+                    logical: Some(e.bytes.into()),
+                    skip: None,
+                }
+            })
+            .collect());
+    }
+    if let Some(manifest) = entries.iter().find(|entry| entry.name == "manifest.json")
+        && manifest.skip.is_none()
+        && manifest.size <= MAX_ENTRY
+    {
+        let mut archive = Some(file.try_clone().map_err(bad)?);
+        let bytes = read_entry(manifest, &mut archive).map_err(bad)?;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(descriptors) = value.get("evidence_aliases")
+        {
+            let descriptors = descriptors
+                .as_object()
+                .ok_or_else(|| bad("неверные ссылки на доказательства"))?;
+            if entries.len().saturating_add(descriptors.len()) > MAX_FILES {
+                return Err(bad("слишком много логических файлов"));
+            }
+            let original = entries.len();
+            let mut checked = std::collections::BTreeMap::<String, String>::new();
+            for (name, descriptor) in descriptors {
+                if !safe_name(name) || !seen.insert(name.replace('\\', "/").to_lowercase()) {
+                    return Err(bad(
+                        "небезопасная или повторяющаяся ссылка на доказательство",
+                    ));
+                }
+                let target = descriptor["entry"]
+                    .as_str()
+                    .ok_or_else(|| bad("неверный путь доказательства"))?;
+                let mut entry = entries[..original]
+                    .iter()
+                    .find(|entry| entry.name == target && entry.skip.is_none())
+                    .cloned()
+                    .ok_or_else(|| bad("источник ссылки на доказательство отсутствует"))?;
+                if descriptor["bytes"].as_u64() != Some(entry.size) {
+                    return Err(bad("неверный размер доказательства"));
+                }
+                if !checked.contains_key(target) {
+                    let payload = read_entry(&entry, &mut archive).map_err(bad)?;
+                    checked.insert(
+                        target.to_owned(),
+                        crate::content_hash::sha256(payload.as_slice()).map_err(bad)?,
+                    );
+                }
+                if descriptor["sha256"].as_str() != Some(checked[target].as_str()) {
+                    return Err(bad("неверная контрольная сумма доказательства"));
+                }
+                entry.name.clone_from(name);
+                entries.push(entry);
+            }
+        }
     }
     Ok(entries)
 }
@@ -251,6 +336,7 @@ fn directory_index(root: &Path) -> Result<Vec<Entry>, String> {
                     crc: 0,
                     offset: 0,
                     method: 0,
+                    logical: None,
                     loose: Some(path),
                     skip,
                 });
@@ -261,9 +347,12 @@ fn directory_index(root: &Path) -> Result<Vec<Entry>, String> {
 }
 fn read_entry(e: &Entry, archive: &mut Option<File>) -> Result<Vec<u8>, String> {
     if e.size > MAX_ENTRY {
-        return Err("превышен предел 64 МиБ на исходный файл".into());
+        return Err("превышен предел 67108864 B на исходный файл".into());
     }
     let mut bytes = Vec::new();
+    if let Some(data) = &e.logical {
+        return Ok(data.to_vec());
+    }
     if let Some(path) = &e.loose {
         if reparse(&fs::symlink_metadata(path).map_err(|x| x.to_string())?) {
             return Err("файл заменён ссылкой".into());
@@ -1059,7 +1148,7 @@ fn generate_text(
                 })
             })
             .or_else(|| {
-                (scanned + e.size > MAX_TOTAL).then(|| "предел исходных данных 256 МиБ".into())
+                (scanned + e.size > MAX_TOTAL).then(|| "предел исходных данных 268435456 B".into())
             })
             .or_else(|| {
                 (began.elapsed() > Duration::from_secs(90))
@@ -1477,7 +1566,7 @@ pub(crate) fn analysis_zip(
         .try_fold(0u64, |n, e| n.checked_add(e.size))
         .unwrap_or(u64::MAX);
     if unpacked > MAX_TOTAL {
-        return Err("Распакованные материалы ZIP превышают предел 256 МиБ".into());
+        return Err("Распакованные материалы ZIP превышают предел 268435456 B".into());
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|_| "Не удалось прочитать ZIP целиком".to_owned())?;
@@ -1491,7 +1580,7 @@ pub(crate) fn analysis_zip(
             return Err(format!("Материал AI.zip недоступен: {reason}"));
         }
         if item.size > 32 * 1024 * 1024 {
-            return Err("Распакованный текст AI.zip превышает 32 МиБ".into());
+            return Err("Распакованный текст AI.zip превышает 33554432 B".into());
         }
         let bytes =
             read_entry(item, &mut archive).map_err(|error| format!("Повреждён AI.zip: {error}"))?;
@@ -1536,7 +1625,7 @@ pub(crate) fn analysis_zip(
             return Err(format!("{} недоступен: {reason}", entry.name));
         }
         if entry.size > 2 * 1024 * 1024 {
-            return Err(format!("{} превышает предел 2 МиБ", entry.name));
+            return Err(format!("{} превышает предел 2097152 B", entry.name));
         }
         let bytes = read_entry(entry, zip).map_err(|error| format!("{}: {error}", entry.name))?;
         let (text, _) = decode(&bytes, &entry.name)

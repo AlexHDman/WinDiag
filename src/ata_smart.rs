@@ -47,6 +47,49 @@ impl Attribute {
 }
 
 /// Standard attribute names (only well-known, vendor-independent ids).
+// Samsung 860 EVO data sheet, SMART attributes table. No cross-vendor ID inference.
+pub(crate) fn evo250(model: &str) -> bool {
+    model
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .eq_ignore_ascii_case("Samsung SSD 860 EVO 250GB")
+}
+pub(crate) fn samsung_name(id: u8, ru: bool) -> Option<&'static str> {
+    let (r, e) = match id {
+        177 => ("Выравнивание износа", "Wear Leveling Count"),
+        179 => (
+            "Использовано резервных блоков",
+            "Used Reserved Block Count (total)",
+        ),
+        181 => ("Ошибки записи NAND", "Program Fail Count (total)"),
+        182 => ("Ошибки стирания NAND", "Erase Fail Count (total)"),
+        183 => ("Плохие блоки в работе", "Runtime Bad Block"),
+        190 => ("Температура", "Airflow Temperature"),
+        195 => ("Частота ошибок ECC", "ECC Error Rate"),
+        235 => ("Восстановления после сбоя питания", "POR Recovery Count"),
+        241 => ("Записано LBA", "Total LBAs Written"),
+        _ => return None,
+    };
+    Some(if ru { r } else { e })
+}
+pub(crate) fn host_writes(model: &str, raw: Option<u64>) -> Option<u64> {
+    if !evo250(model) {
+        return None;
+    }
+    raw?.checked_mul(512)
+}
+pub(crate) fn crc_message(n: u64, delta: Option<u64>, ru: bool) -> String {
+    let reason = match (delta, ru) {
+        (None, true) => "накоплено, динамика неизвестна",
+        (None, false) => "historical, trend unknown",
+        (Some(0), true) => "новых ошибок интерфейса за интервал нет",
+        (Some(0), false) => "no new interface errors in this interval",
+        (Some(_), true) => "новые ошибки интерфейса, проверьте подключение",
+        (Some(_), false) => "new interface errors, check the connection",
+    };
+    format!("CRC {n} · {reason}")
+}
 pub fn attribute_name(id: u8) -> &'static str {
     match id {
         1 => "Raw Read Error Rate",
@@ -196,6 +239,9 @@ impl AtaSmart {
     /// uncorrectable counters → "SMART: ATTENTION (sector counters)";
     /// otherwise "SMART: OK". Not read → the state code.
     pub fn health(&self) -> &'static str {
+        if self.detail.contains("StoragePredictFailure=1") {
+            return "SMART: ATTENTION (Windows predicts failure)";
+        }
         if self.state != AtaState::Ok {
             return match self.state {
                 AtaState::Unsupported => "SMART: UNSUPPORTED",
@@ -300,20 +346,24 @@ pub fn parse(data: &[u8], thresholds: Option<&[u8]>) -> Result<Vec<Attribute>, S
 }
 
 pub fn to_json(s: &AtaSmart) -> String {
+    to_model_json(s, "")
+}
+pub fn to_model_json(s: &AtaSmart, model: &str) -> String {
     let attrs: Vec<String> = s
         .attributes
         .iter()
         .map(|a| {
             format!(
-                "{{\"id\": {}, \"name\": {}, \"current\": {}, \"worst\": {}, \"threshold\": {}, \"raw\": {}, \"raw_decoded\": {}, \"threshold_exceeded\": {}}}",
+                "{{\"id\": {}, \"name\": {}, \"current\": {}, \"worst\": {}, \"threshold\": {}, \"raw\": {}, \"unit\": {}, \"raw_decoded\": {}, \"threshold_exceeded\": {}}}",
                 a.id,
-                json::string(attribute_name(a.id)),
+                json::string(if evo250(model){samsung_name(a.id,false).unwrap_or_else(||attribute_name(a.id))}else{attribute_name(a.id)}),
                 a.current,
                 a.worst,
                 a.threshold
                     .map(|t| t.to_string())
                     .unwrap_or_else(|| "null".into()),
                 a.raw,
+                json::string(match a.id {9=>"h (vendor dependent)",12|5|197|198|199=>"count",190|194=>"raw (low byte °C)",_=>"vendor raw"}),
                 raw_decoded(a)
                     .map(|d| json::string(&d))
                     .unwrap_or_else(|| "null".into()),
@@ -322,8 +372,19 @@ pub fn to_json(s: &AtaSmart) -> String {
         })
         .collect();
     format!(
-        "{{\"source\": \"SMART_RCV_DRIVE_DATA (READ DATA 0xD0 + READ THRESHOLDS 0xD1), read-only\", \"state\": {}, \"health\": {}, \"detail\": {}, \"temperature_c\": {}, \"power_on_hours\": {}, \"reallocated_sectors\": {}, \"pending_sectors\": {}, \"offline_uncorrectable\": {}, \"reported_uncorrectable\": {}, \"udma_crc_errors\": {}, \"attributes\": [{}]}}",
-        json::string(s.state.code()),
+        "{{\"source\": {}, \"state\": {}, \"health\": {}, \"detail\": {}, \"temperature_c\": {}, \"power_on_hours\": {}, \"reallocated_sectors\": {}, \"pending_sectors\": {}, \"offline_uncorrectable\": {}, \"reported_uncorrectable\": {}, \"udma_crc_errors\": {}, \"power_cycles\": {}, \"attributes\": [{}]}}",
+        json::string(if s.detail.contains("StoragePredictFailure=") {
+            "IOCTL_STORAGE_PREDICT_FAILURE, read-only"
+        } else {
+            "SMART_RCV_DRIVE_DATA (READ DATA 0xD0 + READ THRESHOLDS 0xD1), read-only"
+        }),
+        json::string(if s.detail.contains("StoragePredictFailure=1") {
+            "ATTENTION"
+        } else if s.detail.contains("StoragePredictFailure=0") && !s.attributes.is_empty() {
+            "PARTIAL"
+        } else {
+            s.state.code()
+        }),
         json::string(s.health()),
         json::string(&s.detail),
         opt(s.temperature_c().map(u64::from)),
@@ -333,6 +394,7 @@ pub fn to_json(s: &AtaSmart) -> String {
         opt(s.count(198)),
         opt(s.count(187)),
         opt(s.count(199)),
+        opt(s.count(12)),
         attrs.join(", ")
     )
 }
@@ -343,18 +405,55 @@ fn opt(v: Option<u64>) -> String {
 
 /// Reads ATA SMART of `\\.\PhysicalDrive<index>` (Windows only).
 pub fn read(index: u32) -> AtaSmart {
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(windows, test))]
+    if !HARDWARE_TEST.get() {
+        return AtaSmart::unsupported("CPU-only unit fixture");
+    }
+    #[cfg(windows)]
     {
         windows_reader::read(index)
     }
-    #[cfg(any(not(windows), test))]
+    #[cfg(not(windows))]
     {
         let _ = index;
         AtaSmart::unsupported("SMART reader not available on this host")
     }
 }
 
-#[cfg(all(windows, not(test)))]
+// VendorSpecific is opaque unless it also validates as an ATA data page.
+#[cfg(any(windows, test))]
+fn prediction_result(mut prior: AtaSmart, raw: &[u8; 516]) -> AtaSmart {
+    let warning = raw[..4] != [0; 4];
+    prior.detail.push_str(if warning {
+        "; StoragePredictFailure=1"
+    } else {
+        "; StoragePredictFailure=0"
+    });
+    let data = &raw[4..];
+    let rev = u16::from_le_bytes([data[0], data[1]]);
+    if (1..=32).contains(&rev)
+        && data.iter().fold(0u8, |s, b| s.wrapping_add(*b)) == 0
+        && let Ok(attrs) = parse(data, None)
+        && attrs.len() >= 2
+        && attrs
+            .iter()
+            .any(|a| matches!(a.id, 5 | 9 | 12 | 194 | 197 | 198 | 199))
+        && attrs
+            .iter()
+            .all(|a| a.id != 255 && attrs.iter().filter(|b| a.id == b.id).count() == 1)
+    {
+        prior.attributes = attrs;
+        prior.state = AtaState::Ok;
+        prior
+            .detail
+            .push_str("; ATA layout, checksum valid; no thresholds")
+    }
+    prior
+}
+#[cfg(all(windows, test))]
+thread_local! {pub(crate) static HARDWARE_TEST:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+
+#[cfg(windows)]
 mod windows_reader {
     use super::{AtaSmart, AtaState, SMART_CMD, SMART_READ_DATA, SMART_READ_THRESHOLDS};
     use std::ffi::c_void;
@@ -489,17 +588,70 @@ mod windows_reader {
         Ok(out[16..].to_vec())
     }
 
+    // ntddstor.h: FILE_ANY_ACCESS, METHOD_BUFFERED. No control commands or data writes.
+    fn prediction(index: u32) -> Result<[u8; 516], u32> {
+        const IOCTL_STORAGE_PREDICT_FAILURE: u32 = (0x2d << 16) | (0x0440 << 2);
+        let h = open(index, 0)?;
+        let mut raw = [0u8; 516];
+        let mut ret = 0;
+        // SAFETY: borrowed handle lives through synchronous DeviceIoControl; fixed output buffer.
+        let ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                IOCTL_STORAGE_PREDICT_FAILURE,
+                null_mut(),
+                0,
+                raw.as_mut_ptr().cast(),
+                516,
+                &mut ret,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        if ret != 516 {
+            return Err(13);
+        }
+        Ok(raw)
+    }
+
     pub fn read(index: u32) -> AtaSmart {
+        let mut attempts = String::new();
+        let mut primary = legacy(index, &mut attempts);
+        primary.detail = format!("{attempts}{}", primary.detail);
+        if primary.state == AtaState::Ok {
+            return primary;
+        }
+        match prediction(index) {
+            Ok(raw) => super::prediction_result(primary, &raw),
+            Err(code) => {
+                primary
+                    .detail
+                    .push_str(&format!("; StoragePredictFailure(access=0) error {code}"));
+                primary
+            }
+        }
+    }
+    fn legacy(index: u32, attempts: &mut String) -> AtaSmart {
         let mut last_err = 0u32;
         for access in [GENERIC_READ, GENERIC_READ_AND_HANDLE_WRITE] {
+            attempts.push_str(&format!("open access={access:#x} share=RW "));
             let h = match open(index, access) {
                 Ok(h) => h,
                 Err(e) => {
+                    attempts.push_str(&format!("error {e}; "));
                     last_err = e;
                     continue;
                 }
             };
             let Some((_map, caps)) = version(&h) else {
+                let code = unsafe { GetLastError() };
+                attempts.push_str(&format!("version error {code}; "));
+                if code == ERROR_ACCESS_DENIED && access == GENERIC_READ {
+                    last_err = code;
+                    continue;
+                }
                 return AtaSmart::unsupported(
                     "SMART_GET_VERSION not supported by this driver path (USB bridge / RAID / RST / NVMe)",
                 );
@@ -510,7 +662,21 @@ mod windows_reader {
             let drive = (index & 1) as u8;
             match smart_read(&h, drive, SMART_READ_DATA) {
                 Ok(data) => {
-                    let th = smart_read(&h, drive, SMART_READ_THRESHOLDS).ok();
+                    let th = match smart_read(&h, drive, SMART_READ_THRESHOLDS) {
+                        Ok(page) => Some(page),
+                        Err(code) => {
+                            attempts.push_str(&format!("SMART_READ_THRESHOLDS error {code}; "));
+                            if code == ERROR_ACCESS_DENIED && access == GENERIC_READ {
+                                open(index, GENERIC_READ_AND_HANDLE_WRITE)
+                                    .ok()
+                                    .and_then(|rw| {
+                                        smart_read(&rw, drive, SMART_READ_THRESHOLDS).ok()
+                                    })
+                            } else {
+                                None
+                            }
+                        }
+                    };
                     return match super::parse(&data, th.as_deref()) {
                         Ok(attributes) if !attributes.is_empty() => AtaSmart {
                             state: AtaState::Ok,
@@ -526,6 +692,7 @@ mod windows_reader {
                     };
                 }
                 Err(e) if e == ERROR_ACCESS_DENIED && access == GENERIC_READ => {
+                    attempts.push_str("SMART read error 5; ");
                     last_err = e;
                     continue;
                 }
@@ -572,6 +739,23 @@ mod tests {
         b
     }
 
+    #[test]
+    fn storage_prediction_never_promotes_uninterpretable_data_to_ok() {
+        let mut raw = [0; 516];
+        let f = |b: &[u8; 516]| prediction_result(AtaSmart::unsupported("error 5"), b);
+        assert!(f(&raw).attributes.is_empty());
+        raw[0] = 1;
+        assert!(f(&raw).health().contains("ATTENTION"));
+        raw[0] = 0;
+        raw[4..].copy_from_slice(&page(&[(9, 100, 100, 20), (194, 90, 90, 36)]));
+        raw[4] = 1;
+        raw[5] = 0;
+        raw[515] = 0u8.wrapping_sub(raw[4..515].iter().fold(0u8, |s, v| s.wrapping_add(*v)));
+        assert_eq!(f(&raw).attributes.len(), 2);
+        assert!(f(&raw).health().contains("PARTIAL"));
+        raw[515] ^= 1;
+        assert!(f(&raw).attributes.is_empty());
+    }
     #[test]
     fn healthy_hdd_attributes_parse_with_thresholds() {
         let data = page(&[

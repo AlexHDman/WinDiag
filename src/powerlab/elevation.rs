@@ -595,26 +595,49 @@ mod pipe_tests {
     #[test]
     #[ignore = "Actual Windows named pipe and sampler, ordinary token; no UAC"]
     fn reader_broker_pipe_roundtrip_without_uac() {
+        const CHILD: &str = "WD150_TEST_BROKER_PARENT";
+        if let Ok(parent) = std::env::var(CHILD) {
+            let token = std::env::var("WD150_TEST_PIPE_NONCE").unwrap();
+            let name = format!("EXPC.WinDiag.PowerLab.{token}");
+            return broker_transport(&["--powerlab-elevated".into(), name, token, parent], None)
+                .unwrap();
+        }
         let token = nonce().unwrap();
         let name = format!("EXPC.WinDiag.PowerLab.{token}");
         let pipe = reserve(&name, 1).unwrap();
         let mut control = reserve(&(name.clone() + "-ctl"), 2).unwrap();
-        let args = vec![
-            "--powerlab-elevated".into(),
-            name,
-            token.clone(),
-            std::process::id().to_string(),
-        ];
-        let program = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("third_party/powerlab-runtime/powerlab-sampler.exe");
-        let child = std::thread::spawn(move || broker_transport(&args, Some(program)));
+        // Use the same ticket, image, parent and pinned runtime checks as the
+        // shipping client. A bare "go" is intentionally refused by the broker.
+        #[cfg(feature = "development")]
+        assert!(crate::development::isolated_test_process());
+        #[cfg(feature = "production")]
+        assert!(crate::access::trusted(), "requires a trusted owner session");
+        crate::access::mark_authorized();
+        let ticket = crate::access::issue_worker("powerlab")
+            .expect("authorized owner or isolated Development identity");
+        // Tickets deliberately reject a broker in the same process.
+        assert!(!crate::access::validate_worker(
+            &ticket,
+            "powerlab",
+            Some(std::process::id())
+        ));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "reader_broker_pipe_roundtrip_without_uac",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, std::process::id().to_string())
+            .env("WD150_TEST_PIPE_NONCE", &token)
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         let stop = AtomicBool::new(false);
-        connected(&pipe, std::process::id(), &stop, deadline).unwrap();
-        connected(&control, std::process::id(), &stop, deadline).unwrap();
+        connected(&pipe, child.id(), &stop, deadline).unwrap();
+        connected(&control, child.id(), &stop, deadline).unwrap();
         let mut reader = LineReader::new(pipe.try_clone().unwrap());
         assert_eq!(reader.next_line().unwrap(), token);
-        control.write_all(b"go\n").unwrap();
+        writeln!(control, "go {ticket}").unwrap();
         let mut count = 0;
         loop {
             let message = ipc::decode_sampler(&reader.next_line().unwrap()).unwrap();
@@ -631,6 +654,13 @@ mod pipe_tests {
             assert!(Instant::now() < deadline);
         }
         assert!(count >= 3);
-        assert!(child.join().unwrap().is_ok());
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "test child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

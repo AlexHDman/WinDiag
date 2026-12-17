@@ -17,6 +17,9 @@ use egui::{
 /// The one card primitive: graphite/navy fill, 1px cool-blue border drawn
 /// inside the rect, radius 7 (all cards derive from this).
 pub fn card(painter: &Painter, rect: Rect) {
+    #[cfg(feature = "satin-soft")]
+    super::satin::surface(painter, rect, l::CARD_RADIUS, super::soft::PANEL);
+    #[cfg(not(feature = "satin-soft"))]
     painter.rect(
         rect,
         CornerRadius::same(l::CARD_RADIUS),
@@ -783,6 +786,9 @@ pub fn button(
     let (fill, border, text_col) = button_colors(kind, enabled, hovered, pressed);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let painter = ui.painter();
+    #[cfg(feature = "satin-soft")]
+    super::soft::control(painter, rect, l::BUTTON_RADIUS, fill, border, pressed);
+    #[cfg(not(feature = "satin-soft"))]
     painter.rect(
         rect,
         CornerRadius::same(l::BUTTON_RADIUS),

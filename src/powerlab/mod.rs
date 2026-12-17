@@ -97,6 +97,7 @@ pub enum Action {
     AidaRetry,
 }
 pub struct Monitor {
+    pub passport_batteries: Vec<String>,
     pub open: bool,
     pub english: bool,
     pub pending: bool,
@@ -219,6 +220,7 @@ struct CaptureFrame {
 impl Default for Monitor {
     fn default() -> Self {
         Self {
+            passport_batteries: Vec::new(),
             open: false,
             english: false,
             pending: false,
@@ -295,6 +297,11 @@ impl Drop for Monitor {
     }
 }
 impl Monitor {
+    #[cfg(feature = "development")]
+    pub(crate) fn retained(&self) -> (usize, usize) {
+        (self.history.len(), self.bytes)
+    }
+
     pub fn owns_reader(&self) -> bool {
         self.pending || self.rx.is_some()
     }
@@ -1687,4 +1694,29 @@ pub fn portable_probe(evidence: &std::path::Path) -> Result<(), String> {
 }
 fn ipc_sample_json(sample: &Sample) -> String {
     powerlab_core::ipc::sample_to_json(sample).render()
+}
+
+#[cfg(test)]
+#[test]
+fn history150_discards_oldest_without_resetting_session() {
+    let mut monitor = Monitor::default();
+    let mut frame = fixture_sample();
+    frame.metrics[0].notes.push("a".repeat(60 * 1024));
+    for _ in 0..2400 {
+        frame.timestamp_ms += 3000;
+        frame.metrics[0].timestamp_ms = frame.timestamp_ms;
+        monitor.replay_sample(frame.clone());
+        assert!(monitor.bytes <= 64 * 1024 * 1024);
+    }
+    assert_eq!(monitor.completed, 2400);
+    assert!(monitor.history.front().unwrap().index > 1000);
+    assert_eq!(monitor.history.back().unwrap().index, 2400);
+    assert_eq!(
+        monitor.bytes,
+        monitor
+            .history
+            .iter()
+            .map(|s| sample_memory(s))
+            .sum::<usize>()
+    );
 }

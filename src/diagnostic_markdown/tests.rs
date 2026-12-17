@@ -1239,3 +1239,62 @@ fn repair_scope_is_bound_to_submission_not_the_reused_history_path() {
     assert_eq!(report.records[path].operation, CURRENT_OPERATION);
     assert_eq!(report.previous[0].operation, HISTORICAL_REPAIR);
 }
+
+#[test]
+fn repair150_ru_state_and_timing() {
+    let s = crate::diag_state::aggregate(
+        "OK",
+        &[crate::deep_checks::ExpcCheck {
+            key: "Ремонт SFC".into(),
+            status: "REPAIR_SUCCESS".into(),
+            detail: "verified".into(),
+        }],
+    );
+    assert_eq!(
+        crate::diag_state::repair_status(&s.reasons),
+        "REPAIR_SUCCESS"
+    );
+    assert_eq!(
+        super::span_text("2026-12-17T09:38:52+03:00", "2026-12-17T09:46:00+03:00"),
+        "7 мин 8 с"
+    );
+}
+
+#[test]
+fn field150_after_repair_only_verified_and_current() {
+    let tmp = TestDirectory::new();
+    for (finish, success, expected) in [
+        ("09:50:34", true, true),
+        ("09:50:34", false, false),
+        ("09:35:00", true, false),
+    ] {
+        let mut report = document(tmp.path(), &format!("test-{success}-{expected}"));
+        report.begin_run("FULL").unwrap();
+        let id = report.operations[0].id.clone();
+        report.operations[0].started = "2026-12-17T09:38:52+03:00".into();
+        let file = fixture(
+            "EXPC_17.12.26_09-39.json",
+            json!({"Checks":[{"Check":"SFC","Status":"WARNING","Detail":"integrity issue"},{"Check":"DISM","Status":"OK"},{"Check":"CHKDSK","Status":"OK"},{"Check":"VSS","Status":"WARNING","Detail":"other warning"}]}),
+        );
+        report.record(&[file]).unwrap();
+        report.set_output(true, false, true).unwrap();
+        report.operations[0].finished = Some("2026-12-17T09:46:00+03:00".into());
+        let r = fixture(
+            "Repair_WSD-1.json",
+            json!({"repair_id":"WSD-1","status":"SUCCESS_VERIFIED","check":"SFC","verification":{"exit_code":if success{0}else{1}},"verified_result":"OK","reboot_required":false,"completed_at":format!("2026-12-17T{finish}")}),
+        );
+        report.record(&[r]).unwrap();
+        report.snapshot(false, None).unwrap();
+        let result = read(&report);
+        assert!(result.contains(&id) && result.contains("7 мин 8 с"));
+        assert_eq!(result.contains("RESOLVED · SUCCESS_VERIFIED"), expected);
+        assert_eq!(
+            result.contains("| Целостность Windows | COMPLETED | OK |"),
+            expected
+        );
+        assert_eq!(result.contains("· SFC. integrity issue"), !expected);
+        assert!(
+            result.contains("· VSS. other warning") && result.contains("Исходная проверка **SFC**")
+        );
+    }
+}

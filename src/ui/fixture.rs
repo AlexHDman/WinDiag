@@ -242,6 +242,8 @@ pub fn master_vm_in(lang: Language) -> DashboardVm {
 
         shell_hint: None,
         crash: CrashVm {
+            windbg: "Microsoft WinDbg".into(),
+            newer: false,
             overview: crate::dump_manager::Counters::default(),
             recent: Vec::new(),
             headline: d.crash_none.into(),

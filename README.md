@@ -2,15 +2,23 @@
 
 # WinDiag
 
-Портативный центр диагностики и обслуживания Windows 10 / 11 x64 от EXPC. В доступной для скачивания версии 1.27 три вкладки объединяют диагностику системы, проверку оборудования и ремонт по явному действию пользователя.
+Портативная диагностика, ремонт и обслуживание Windows 10 / 11 x64 от EXPC. В версии 1.50 ход проверки и ремонта виден прямо в таблице этапов. Ремонт запускает пользователь.
 
-**[WinDiag 1.27 · скачать WinDiag.exe и SHA256](https://github.com/AlexHDman/WinDiag/releases/tag/v1.27)** · предварительный выпуск, LIVE PENDING.
+Portable diagnostics, repair and maintenance for Windows 10 / 11 x64 by EXPC. Version 1.50 shows progress in the diagnostic stage list. Repairs are user-initiated.
 
-## Исходный код 1.44 · Source code 1.44
+**[WinDiag 1.50 Production](https://github.com/AlexHDman/WinDiag/releases/tag/v1.50)** · **[Скачать / Download WinDiag.exe](https://github.com/AlexHDman/WinDiag/releases/download/v1.50/WinDiag.exe)** · [SHA-256](https://github.com/AlexHDman/WinDiag/releases/download/v1.50/WinDiag.exe.sha256) · [Изменения / Changelog](CHANGELOG.md)
 
-В `main` находятся актуальные исходники WinDiag 1.44. Четыре вкладки объединяют диагностику Windows, проверку оборудования, ремонт по команде пользователя и обслуживание. IntelliBSOD проверяет доступность Microsoft CDB. Подробности в [журнале изменений](CHANGELOG.md).
+Сравните SHA-256 с контрольной суммой перед запуском. Для работы нужны права администратора и профиль владельца. При первом запуске следуйте подсказкам окна входа. При обновлении сохраните профиль и предыдущий EXE.
 
-The `main` branch contains the current WinDiag 1.44 sources. Four tabs cover Windows diagnostics, hardware, user-initiated repair, and maintenance. IntelliBSOD checks Microsoft CDB availability. See the [changelog](CHANGELOG.md).
+Compare the SHA-256 hash with the checksum before running the file. Administrator privileges and an owner profile are required. Follow the sign-in prompts on first use. Keep your profile and previous executable when upgrading.
+
+```powershell
+Get-FileHash .\WinDiag.exe -Algorithm SHA256
+```
+
+**Ручная проверка обновления ожидается.** 1 332 теста Rust прошли, 56 пропущены по умолчанию. [Результаты и ограничения](docs/releases/v1.50.md).
+
+**Manual updater acceptance is pending.** 1,332 Rust tests passed and 56 were skipped by default. [Results and limitations](docs/releases/v1.50.md).
 
 ## WinDiag 1.31 · EXPC Satin
 
@@ -43,25 +51,36 @@ Preview build · Click a thumbnail to view the full screenshot.
 - [002 · DEXP — восстановление Windows 11 26H2 на сборке 26300.10075](docs/field-reports/002-dexp-component-store.md)
 - [003 · MSI Z890 — показания DDR5 вернулись с 7667 до 8400 МТ/с после обновления BIOS](docs/field-reports/003-msi-ddr5-speed.md)
 
-## Возможности 1.27
+## Возможности 1.50 · Features
 
-- **Диагностика** — паспорт ПК, проверка драйверов, журнал и ZIP-отчёт. В A9 номер и название этапа желтеют, когда его выполнение фактически началось. Подсветка завершённых этапов сохраняется до нового запуска. Пропуски и ошибки видны в колонке результата.
-- **Оборудование** — датчики PowerLab, SMART/NVMe, тест SSD и анализ дампов Windows.
-- **Ремонт** — обслуживание Windows и портативные утилиты. В C1 можно сразу запустить проверку или исправление DISM/SFC. «Проверка диска…» открывает выбор локального тома NTFS для CHKDSK. В C2 для ремонта Windows Update выбери операцию, затем подтверди её в C6. Там же отображается ход выполнения. C7 хранит итог и журнал.
+| Раздел · Tab | РУС | EN |
+|---|---|---|
+| Диагностика · Diagnostics | Паспорт системы, драйверы, события и ZIP с AI.md и Evidence.json. В A9 видны текущая команда, ход и время. | System inventory, drivers, events and a ZIP with AI.md and Evidence.json. A9 shows the command, progress and elapsed time. |
+| Оборудование · Hardware | Датчики PowerLab, SMART и NVMe, история накопителей, условия запуска теста SSD и анализ дампов IntelliBSOD. | PowerLab sensors, SMART and NVMe readings, drive history, SSD test eligibility and IntelliBSOD dump analysis. |
+| Ремонт · Repair | DISM, SFC, CHKDSK с выбором тома и восстановление Windows Update. Сведения об операции и история доступны в центре ремонта. | DISM, SFC, CHKDSK on a selected volume and Windows Update repair. The repair center shows operation details and history. |
+| Обслуживание · Maintenance | Поиск и предварительный просмотр объектов очистки, выбор действий и журнал. | Scan and preview cleanup candidates, select operations and review the journal. |
 
-Чтобы начать ремонт, пользователь явно выбирает команду. Для входов C1 и C2 достаточно открыть вкладку «Ремонт».
+## Проверка обновлений · Checking for updates
 
-## Сборка
+Откройте «О программе» и запустите проверку. WinDiag сравнит версии и предложит ссылку на страницу выпуска или на EXE. Замена файла выполняется вручную.
 
-Используй Rust с целью `x86_64-pc-windows-msvc`, инструменты MSVC и SDK Windows.
+Open **About** and check for updates. WinDiag compares versions and offers a link to the release or the executable. Replace the file manually.
+
+## Сборка · Build
+
+Для сборки на Windows нужны Rust с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK. По умолчанию используется профиль Production.
+
+Building on Windows requires Rust targeting `x86_64-pc-windows-msvc`, MSVC and the Windows SDK. The default profile is Production.
 
 ```powershell
 cargo test --locked
 cargo build --release --locked --bin win_state_diag
 ```
 
-Готовый portable состоит из одного файла `WinDiag.exe`. Пакет с проверкой версии и хеша формирует [scripts/make_release.ps1](scripts/make_release.ps1).
+Готовый переносимый файл распространяется как `WinDiag.exe`. Сборка из исходников получит собственный Build ID.
 
-## История
+The portable executable is distributed as `WinDiag.exe`. A local source build gets its own Build ID.
+
+## История · History
 
 [CHANGELOG](CHANGELOG.md) · [WinDiag 1.12](https://github.com/AlexHDman/WinDiag/tree/release/v1.12) · [WinStateDiag v1.2.11](https://github.com/AlexHDman/WinDiag/tree/v1.2.11) · [Документация WinStateDiag v1.1](https://github.com/AlexHDman/WinDiag/blob/6b06c5a1cd1f395ff19a2491f5d32af1a8e413ea/README.md#winstatediag-v11--документация-основной-ветки)

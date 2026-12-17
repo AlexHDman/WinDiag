@@ -1,5 +1,6 @@
 enum SessionZipAction {
     Open,
+    ShareCounts,
     AiAnalysis,
     Poster,
     Compare(PathBuf),
@@ -74,7 +75,9 @@ impl WinStateDiagApp {
         };
         let job = self.session_zip_job.take().expect("checked ZIP worker");
         if matches!(job.action, SessionZipAction::RefreshManifest) {
-            if Arc::ptr_eq(&self.package, &job.package) && let Err(error) = result {
+            if Arc::ptr_eq(&self.package, &job.package)
+                && let Err(error) = result
+            {
                 self.push_notice(format!("[ERROR] manifest: {error}"));
             }
             return;
@@ -164,8 +167,7 @@ impl WinStateDiagApp {
             SessionZipAction::Snapshot | SessionZipAction::Copy => {
                 self.push_notice(summary);
             }
-            SessionZipAction::Open =>
-            {
+            SessionZipAction::Open | SessionZipAction::ShareCounts => {
                 #[cfg(not(test))]
                 if let Err(error) = engine::open_containing_folder(&zip) {
                     self.push_notice(error);
@@ -215,8 +217,8 @@ impl WinStateDiagApp {
         if self.session_zip_job.is_some() {
             return;
         }
-        let Some(ticket) = report_package::try_lock(&package)
-            .and_then(|mut report| report.reserve_finalization())
+        let Some(ticket) =
+            report_package::try_lock(&package).and_then(|mut report| report.reserve_finalization())
         else {
             return;
         };
@@ -232,15 +234,20 @@ impl WinStateDiagApp {
         std::thread::spawn(move || {
             let result = {
                 let mut package = report_package::lock(&worker);
-                package.run_finalization(ticket, journal.as_deref()).map(|published| {
-                    let path = if published {
-                        package.markdown_path().map(Path::to_path_buf)
-                            .or_else(|| package.final_zip()).unwrap_or_default()
-                    } else {
-                        PathBuf::new()
-                    };
-                    (path, None)
-                })
+                package
+                    .run_finalization(ticket, journal.as_deref())
+                    .map(|published| {
+                        let path = if published {
+                            package
+                                .markdown_path()
+                                .map(Path::to_path_buf)
+                                .or_else(|| package.final_zip())
+                                .unwrap_or_default()
+                        } else {
+                            PathBuf::new()
+                        };
+                        (path, None)
+                    })
             };
             if tx.send(result).is_ok()
                 && let Some(ctx) = repaint
@@ -289,6 +296,32 @@ impl WinStateDiagApp {
         });
     }
 
+    fn share_diagnostic_counts(&mut self) {
+        if self.session_zip_job.is_some() {
+            return;
+        }
+        let Some(source) = self.package.try_lock().ok().and_then(|p| p.final_zip()) else {
+            self.push_notice("ZIP unavailable".into());
+            return;
+        };
+        let dir = self.reports_root.clone();
+        let repaint = self.repaint.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.session_zip_job = Some(SessionZipJob {
+            package: self.package.clone(),
+            action: SessionZipAction::ShareCounts,
+            rx,
+            cancel_markdown: None,
+        });
+        std::thread::spawn(move || {
+            let result = report_package::share_counts(&source, &dir).map(|p| (p, None));
+            if tx.send(result).is_ok()
+                && let Some(ctx) = repaint
+            {
+                ctx.request_repaint();
+            }
+        });
+    }
     fn export_current_zip(&mut self) {
         if self.prepare_session_zip(SessionZipAction::Open) {
             return;

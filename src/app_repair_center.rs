@@ -53,6 +53,7 @@ struct RepairCenterState {
     expanded_log: bool,
     log_points: f32,
     log_lines: Vec<String>,
+    journal_events: Vec<String>,
     log_tick: Option<Instant>,
     stop_space_requested: bool,
     #[cfg(test)]
@@ -68,6 +69,9 @@ struct RepairCenterState {
 }
 impl WinStateDiagApp {
     fn stage_center_plan(&mut self, operation: crate::repair_center::Operation) {
+        if self.repair_center.plan.is_some() || self.repair_center.active_op.is_some() {
+            return;
+        }
         self.repair_center.plan = Some(crate::repair_center::Plan {
             snapshot: self.repair_center.snapshot_for(&operation),
             operation,
@@ -174,10 +178,14 @@ impl WinStateDiagApp {
             }
             serde_json::json!({"BackupConfirmed":self.repair_center.settings.stabilization_backup,
                 "IrreversibleConfirmed":self.repair_center.confirm_irreversible,
-                "VerifyAfter":self.repair_center.settings.stabilization_verify})
+                "CreatePoint":self.repair_center.settings.create_point,"VerifyAfter":self.repair_center.settings.stabilization_verify})
             .to_string()
         } else {
-            self.repair_center.snapshot_for(&op)
+            if op == CenterOp::ComponentCleanup {
+                serde_json::json!({"CreatePoint":self.repair_center.settings.create_point,"VerifyAfter":self.repair_center.settings.stabilization_verify}).to_string()
+            } else {
+                self.repair_center.snapshot_for(&op)
+            }
         };
         let dir = root.join(crate::repair::operation_id());
         self.repair_center.active_directory = (!matches!(
@@ -204,6 +212,11 @@ impl WinStateDiagApp {
         self.repair_center.rx = Some(rx);
         self.repair_center.cancel = cancel;
         self.repair_center.started = Some(Instant::now());
+        self.repair_center.journal_events.push(format!(
+            "{} · {} · START",
+            crate::repair::timestamp(),
+            center_label(&op, self.language == Language::Ru)
+        ));
         self.repair_center.mutating = op.mutating();
         self.repair_center.current = op.label().into();
         self.repair_center.target = if matches!(
@@ -252,8 +265,11 @@ impl WinStateDiagApp {
             "Выполняется анализ; доступна безопасная отмена."
         }
         .into();
-        self.repair_center.plan = None;
+        if self.repair_center.plan.take().is_some() {
+            self.repair_center.detail = self.repair_center.plan_origin.take();
+        }
         self.repair_center.confirmed = false;
+        self.repair_center.confirm_irreversible = false;
         #[cfg(test)]
         if let Some((root, fixture)) = &self.repair_center.test_worker {
             let fake = format!("WSD_REPAIR_CENTER {}", fixture(&op));
@@ -326,7 +342,11 @@ impl WinStateDiagApp {
         self.repair_center.mutating = false;
         self.repair_center.active_directory = None;
         let op = self.repair_center.active_op.take();
+        let refresh = matches!(op, Some(CenterOp::ThumbnailCleanup(_)));
         self.accept_center_result(op, r);
+        if refresh {
+            self.start_repair_center(CenterOp::Analyze);
+        }
     }
 
     fn accept_center_result(&mut self, operation: Option<CenterOp>, r: CenterRecord) {
@@ -417,6 +437,32 @@ impl WinStateDiagApp {
                 self.repair_center.completion =
                     Some(self.repair_center.completion_from_center(&op, &r, ru));
             }
+            let mut summary = format!(
+                "{} · {} · {} · {} s",
+                crate::repair::timestamp(),
+                center_label(&op, ru),
+                record_outcome(&r),
+                self.repair_center
+                    .started
+                    .map_or(0, |t| t.elapsed().as_secs())
+            );
+            if let Some(v) = parse(&r.raw) {
+                for key in ["Execution", "Verification", "VerificationScanHealth"] {
+                    if let Some(exit) = v
+                        .get(key)
+                        .and_then(|item| crate::repair_center::number(item, "ExitCode"))
+                    {
+                        summary.push_str(&format!(" · {key} {exit}"));
+                    }
+                }
+                for key in ["Detail", "Reason", "Error"] {
+                    let value = field(&v, key);
+                    if !value.is_empty() {
+                        summary.push_str(&format!(" · {value}"));
+                    }
+                }
+            }
+            self.repair_center.journal_events.push(summary);
             self.repair_center.card_results.push((op, r.clone()));
         }
         push_journal(
@@ -491,8 +537,7 @@ impl WinStateDiagApp {
             self.repair_center.history_open = true;
             self.repair_center.focus_history = false;
         }
-        self.repair_history_window(ctx, &mut a, is_ru, busy);
-        self.repair_detail_window(ctx, &mut a, is_ru, busy);
+
         if a.open_smart_clean {
             self.smart_clean.open_smart();
         }
@@ -503,9 +548,45 @@ impl WinStateDiagApp {
         if let Some(action) = a.tool.take() {
             self.act_c8(action, is_ru);
         }
-        self.space_analysis_window(ctx, is_ru);
-        self.center_log_window(ctx, is_ru);
-        self.confirm_center_operation(ctx, &mut a, is_ru, busy);
+        if self.repair_center.plan.is_some() {
+            self.confirm_center_operation(ctx, &mut a, is_ru, busy);
+        } else {
+            if let Some(id) = self.repair_center.plan_focus.take() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            if self.maintenance.hosts.open {
+                let mut open = true;
+                repair_dialog(
+                    ctx,
+                    "repair-hosts",
+                    repair_extra_text(is_ru, "Файл hosts", "Hosts file"),
+                    ui::satin::Icon::Report,
+                    [970., 780.],
+                    &mut open,
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("repair-hosts-scroll")
+                            .show(ui, |ui| {
+                                self.maintenance
+                                    .hosts
+                                    .body(ui, is_ru, &self.reports_root, busy)
+                            });
+                    },
+                );
+                self.maintenance.hosts.open = open;
+                if let Some(entry) = self.maintenance.take_hosts_journal() {
+                    push_journal(&mut self.journal, entry);
+                }
+            } else if self.repair_center.log.is_some() {
+                self.center_log_window(ctx, is_ru);
+            } else if self.repair_center.space.open {
+                self.space_analysis_window(ctx, is_ru);
+            } else if self.repair_center.detail.is_some() {
+                self.repair_detail_window(ctx, &mut a, is_ru, busy);
+            } else {
+                self.repair_history_window(ctx, &mut a, is_ru, busy);
+            }
+        }
         if old_selection
             != (
                 self.repair_center.volume.clone(),
@@ -518,6 +599,9 @@ impl WinStateDiagApp {
         }
         if self.repair_center.cancel_plan {
             self.repair_center.cancel_plan = false;
+            a.run = None;
+            a.stage = None;
+            a.repair = None;
             if let Some(plan) = self.repair_center.plan.take() {
                 self.add_repair_extra(
                     plan.operation.label(),
@@ -618,12 +702,19 @@ impl WinStateDiagApp {
             .show(ctx, |ui| {
                 repair_surface(ui);
                 ui.set_width((ctx.content_rect().width() - 90.).clamp(280., 590.));
-                repair_window_heading(ui, title, Icon::Shield);
+                ui.horizontal(|ui|{
+                    if ui.button("×").clicked(){self.repair_center.cancel_plan=true;}
+                    repair_window_heading(ui,title,Icon::Shield);
+                });
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-220.).max(70.)).show(ui,|ui|{
                 let destination = crate::repair_center::plan_target(&op);
                 if !destination.is_empty() {
                     ui.label(egui::RichText::new(destination).size(16.).strong());
                 }
                 ui.label(center_consequences(&op, ru));
+                if matches!(op,CenterOp::ComponentResetBase|CenterOp::ComponentCleanup)&&self.repair_center.settings.create_point{
+                    ui.label(tr("Сначала создать и проверить точку EXPC WinDiag. Откат не гарантирован.","Create and verify an EXPC WinDiag point first. Rollback is not guaranteed."));
+                }
                 ui.collapsing(
                     tr("Что будет выполнено", "What will run"),
                     |ui| {
@@ -648,6 +739,7 @@ impl WinStateDiagApp {
                         true,
                     );
                 }
+                });
                 let label = tr("Разрешаю выбранный план", "Authorize selected plan");
                 let toggle = repair_toggle(
                     ui,
@@ -746,10 +838,10 @@ impl WinStateDiagApp {
                 tr("Стабилизация Windows", "Windows stabilization"),
                 "repair_stabilization",
                 Icon::Shield,
-                [900., 730.],
+                [720., 730.],
             ),
             RepairDetail::Thumbnails => (
-                tr("Эскизы Windows", "Windows thumbnails"),
+                tr("Очистка эскизов", "Thumbnail Cache Cleanup"),
                 "repair_thumbnails",
                 Icon::Broom,
                 [900., 700.],
@@ -769,7 +861,52 @@ impl WinStateDiagApp {
         };
         let mut open = true;
         repair_dialog(ctx, key, title, icon, size, &mut open, |ui| {
-            if matches!(
+            let dock = self.repair_dock(ru);
+            if dock.active {
+                ui.horizontal_wrapped(|ui| {
+                    if dock.cancelable {
+                        if ui
+                            .add_enabled(
+                                !dock.stopping,
+                                egui::Button::new(tr("Остановить", "Stop")),
+                            )
+                            .clicked()
+                        {
+                            self.repair_center.cancel.store(true, Ordering::SeqCst);
+                        }
+                    } else {
+                        ui.label(tr(
+                            "Безопасная остановка недоступна. Операция продолжится в C6.",
+                            "Cannot stop safely. Monitor the operation in C6.",
+                        ));
+                    }
+                    ui.label(&dock.phase);
+                });
+                let p = dock.percent.map(|v| (v / 100.).clamp(0., 1.));
+                ui.add(
+                    egui::ProgressBar::new(p.unwrap_or(0.))
+                        .animate(p.is_none())
+                        .text(&dock.title),
+                );
+            }
+            if detail == RepairDetail::Stabilization {
+                if matches!(self.repair_center.active_op,Some(CenterOp::StabilizationCheck)){
+                    let pr=self.repair_center.progress.lock().unwrap_or_else(|e|e.into_inner()).clone();
+                    if let Some(f)=pr.workflow(){
+                        ui.add(egui::ProgressBar::new(f).text(format!("{} · {} · {} s",tr("Ход проверки","Workflow"),pr.purpose(ru).unwrap_or("Windows"),self.repair_center.started.map_or(0,|t|t.elapsed().as_secs()))));
+                    }
+                }
+                let height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt("stabilization-controls")
+                    .max_height((height * 0.66).max(80.))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.draw_stabilization(ui, a, ru, busy);
+                        self.draw_c4(ui, a, ru, busy, RepairDetail::ComponentStore);
+                    });
+                self.stabilization_journal(ui, ru);
+            } else if matches!(
                 detail,
                 RepairDetail::Thumbnails | RepairDetail::Windows(DeepCheck::Dism | DeepCheck::Sfc)
             ) {
@@ -799,6 +936,105 @@ impl WinStateDiagApp {
         }
     }
 
+    fn stabilization_journal(&mut self, ui: &mut egui::Ui, ru: bool) {
+        let tr = |a, b| repair_extra_text(ru, a, b);
+        let center = &mut self.repair_center;
+        let mut log = center.journal_events.join("\n");
+        let header=format!("WinDiag {} · {}\n",crate::APP_VERSION,env!("WSD_BUILD_ID"));
+        log.push_str(&format!("\n{}\n", center.message));
+        if let Some(dir) = center
+            .active_directory
+            .as_deref()
+            .or_else(|| center.history.last().map(|r| r.directory.as_path()))
+            && center
+                .log_tick
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            center.log_lines = read_dock_log(dir);
+            center.log_tick = Some(Instant::now());
+        }
+        if center.active_op.is_some()
+            && let Some(start) = center.started
+        {
+            log.push_str(&format!(
+                "{} s · {}\n",
+                start.elapsed().as_secs(),
+                center.current
+            ));
+        }
+        log.push_str(&center.log_lines.join("\n"));
+        let mut end = false;
+        ui.separator();
+        ui.horizontal_wrapped(|ui|{
+            ui.strong(tr("Журнал","Log"));
+            end=ui.button(tr("В конец","Latest")).clicked();
+            if ui.button(tr("Копировать","Copy")).clicked(){ui.ctx().copy_text(log.clone());}
+            if ui.button(tr("Сохранить журнал","Save log")).clicked(){
+                for (op,item) in &center.card_results{
+                    if matches!(op,CenterOp::StabilizationCheck|CenterOp::ComponentAnalysis|CenterOp::ComponentCleanup|CenterOp::ComponentResetBase){
+                        log.push_str(&stabilization_timeline(&item.directory));
+                        log.push_str(&format!("{} · {}\n",center_label(op,ru),record_outcome(item)));
+                    }
+                }
+                save_history_text(&self.reports_root,"Stabilization.log",&format!("{header}{log}"),false,&mut center.message,ru);}
+            if ui.button(tr("Сохранить анализ","Save analysis")).clicked(){
+                let mut text=String::from("# Windows Stabilization\n\n");
+                text.push_str(&format!("{header}{}\n\n",crate::repair::timestamp()));
+                if center.card_results.iter().all(|(op,_)| !matches!(op,CenterOp::StabilizationCheck|CenterOp::ComponentAnalysis|CenterOp::ComponentCleanup|CenterOp::ComponentResetBase)){
+                    text.push_str(if center.active_op.is_some(){"PARTIAL · operation in progress\n"}else{"NOT_RUN · no completed checks in this session\n"});
+                }
+                if let Some(dir)=&center.active_directory {text.push_str(&stabilization_timeline(dir));}
+                for (op,item) in &center.card_results{
+                    if !matches!(op,CenterOp::StabilizationCheck|CenterOp::ComponentAnalysis|CenterOp::ComponentCleanup|CenterOp::ComponentResetBase){continue;}
+                    text.push_str(&format!("## {} · {}\n\n{}\n\n",center_label(op,ru),record_outcome(item),item.directory.display()));
+                    text.push_str(&stabilization_timeline(&item.directory));
+                    if let Some(v)=crate::repair_center::parse(&item.raw){
+                        for key in ["Readiness","Protection","FreeSpaceDelta","Detail","Error"]{if let Some(value)=v.get(key){text.push_str(&format!("- {key} · {}\n",crate::repair_center::render_json(value)));}}
+                        for measurement in [v.get("Execution"),v.get("Verification"),v.get("Checks").and_then(|c|c.get("ComponentStore"))].into_iter().flatten(){
+                            if let Some(fields)=component_store_fields(crate::repair_center::field(measurement,"Output")){
+                                for (((r,e),_),value) in COMPONENT_STORE_FIELDS.iter().zip(fields){text.push_str(&format!("- {} · {}\n",tr(r,e),value.unwrap_or("—")));}
+                            }
+                        }
+                    }
+                }
+                text.push_str(tr("\nОбъём освобождения заранее неизвестен. Обычная очистка и необратимый ResetBase требуют подтверждения.\n","\nReclaimable bytes are unknown. Standard cleanup and irreversible ResetBase require confirmation.\n"));
+                text.push_str(&log);
+                save_history_text(&self.reports_root,"Stabilization.md",&text,true,&mut center.message,ru);
+            }
+        });
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("stabilization-live")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false]);
+        if end {
+            scroll = scroll.vertical_scroll_offset(f32::MAX);
+        }
+        scroll.show(ui, |ui| {
+            if log.trim().is_empty(){ui.label(tr("Ожидание операции","Waiting for an operation"));}
+            for line in log
+                .lines()
+                .rev()
+                .take(180)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                let upper = line.to_uppercase();
+                let c = if upper.contains("FAIL") || upper.contains("ERROR") {
+                    egui::Color32::LIGHT_RED
+                } else if upper.contains("PARTIAL") || upper.contains("WARN") {
+                    ui::satin::GOLD
+                } else if upper.contains("VERIFIED") {
+                    egui::Color32::LIGHT_GREEN
+                } else if center.active_op.is_some() {
+                    egui::Color32::LIGHT_BLUE
+                } else {
+                    egui::Color32::LIGHT_GRAY
+                };
+                ui.add(egui::Label::new(egui::RichText::new(line).color(c)).selectable(true));
+            }
+        });
+    }
     fn repair_history_window(
         &mut self,
         ctx: &egui::Context,
@@ -2382,4 +2618,25 @@ mod v119_center_e2e {
                 .any(|f| f.name.ends_with("result.txt"))
         );
     }
+}
+
+fn stabilization_timeline(dir:&std::path::Path)->String{
+    let mut text=format!("WinDiag {} · {} · {}\n",crate::APP_VERSION,env!("WSD_BUILD_ID"),dir.file_name().unwrap_or_default().to_string_lossy());
+    if let Ok(data)=std::fs::read_to_string(dir.join("operation.json"))
+        && let Ok(op)=serde_json::from_str::<serde_json::Value>(&data){
+        text.push_str(&format!("{} · {} · {}\n",op["computer"],op["started_at"],op["kind"]));
+    }
+    text.push_str("\n| UTC | Stage | PID | Command | State | Exit | s | % | Evidence |\n|---|---|---|---|---|---|---|---|---|\n");
+    let events=std::fs::read_to_string(dir.join("stages.jsonl")).unwrap_or_default();
+    let mut prior=String::new();
+    for v in events.lines().filter_map(|s|serde_json::from_str::<serde_json::Value>(s).ok()){
+        let name=v["State"].as_str().unwrap_or("");
+        if prior==name{continue} prior=name.to_owned();
+        for k in ["At","Stage","Process","Command","State","ExitCode","Elapsed","Percent","Stdout"]{
+            let x=&v[k];text.push_str("| ");text.push_str(&if x.is_null(){"—".into()}else{x.as_str().map(str::to_owned).unwrap_or_else(||x.to_string()).replace('|',"\\|")});
+        }
+        text.push_str("|\n");
+    }
+    text.push_str("\nEvidence: operation.json · stages.jsonl · result.txt · stdout/stderr. If incomplete, confirm child exit and repeat readiness checks.\n");
+    text
 }

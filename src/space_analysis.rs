@@ -1108,6 +1108,7 @@ fn file_metadata(_: &Path, _: u64) -> std::io::Result<(FileIdentity, Option<u64>
 #[derive(Clone)]
 pub(crate) struct Volume {
     pub root: PathBuf,
+    pub info: String,
     pub capacity: Option<(u64, u64)>,
 }
 
@@ -1140,7 +1141,32 @@ pub(crate) fn volumes() -> Vec<Volume> {
             let measured = unsafe {
                 GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, &mut free)
             } != 0;
+            let mut label = [0u16; 261];
+            let mut fs = [0u16; 64];
+            let info = if measured
+                && unsafe {
+                    windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(
+                        wide.as_ptr(),
+                        label.as_mut_ptr(),
+                        261,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        fs.as_mut_ptr(),
+                        64,
+                    )
+                } != 0
+            {
+                format!(
+                    "{} {}",
+                    String::from_utf16_lossy(&label).trim_end_matches('\0'),
+                    String::from_utf16_lossy(&fs).trim_end_matches('\0')
+                )
+            } else {
+                "—".into()
+            };
             Some(Volume {
+                info,
                 root: PathBuf::from(format!("{}:\\", char::from(letter))),
                 capacity: measured.then_some((total.saturating_sub(free), free)),
             })
@@ -1154,24 +1180,7 @@ pub(crate) fn volumes() -> Vec<Volume> {
 }
 
 pub(crate) fn bytes(n: u64, ru: bool) -> String {
-    if n < 1024 {
-        return format!("{n} {}", if ru { "Б" } else { "B" });
-    }
-    let (value, suffix) = [
-        (1 << 40, ("ТиБ", "TiB")),
-        (1 << 30, ("ГиБ", "GiB")),
-        (1 << 20, ("МиБ", "MiB")),
-        (1 << 10, ("КиБ", "KiB")),
-    ]
-    .into_iter()
-    .find(|(base, _)| n >= *base)
-    .expect("known size unit");
-    let number = format!("{:.2}", n as f64 / value as f64);
-    if ru {
-        format!("{} {}", number.replace('.', ","), suffix.0)
-    } else {
-        format!("{number} {}", suffix.1)
-    }
+    crate::measure::display(n, ru)
 }
 
 #[derive(Clone, Copy)]
@@ -1787,5 +1796,17 @@ mod tests {
             );
             assert!(result.visited > 0 && result.status != Status::Error);
         }
+    }
+}
+
+pub(crate) fn redirected(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
     }
 }

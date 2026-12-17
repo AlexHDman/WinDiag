@@ -55,7 +55,15 @@ fn base64_bytes(bytes: &[u8]) -> String {
 
 /// Runs `cmd` (stdout captured, stdin/stderr closed) and returns its stdout.
 /// The process tree is killed when `timeout` expires.
-pub fn run_capture(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, RunError> {
+pub fn run_capture(cmd: Command, timeout: Duration) -> Result<Vec<u8>, RunError> {
+    run_capture_with_cancel(cmd, timeout, &std::sync::atomic::AtomicBool::new(false))
+}
+
+fn run_capture_with_cancel(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, RunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -70,8 +78,7 @@ pub fn run_capture(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, RunEr
         let result = stdout.read_to_end(&mut buf).map(|_| buf);
         let _ = tx.send(result);
     });
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let waited = guard.wait_or_cancel(&never, Some(timeout));
+    let waited = guard.wait_or_cancel(cancel, Some(timeout));
     drop(guard);
     match waited {
         Ok(_) => rx
@@ -196,6 +203,20 @@ pub const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'; try { [C
 /// Runs a read-only PowerShell script with `host` (`powershell.exe` on
 /// Windows) and returns its stdout as text.
 pub fn run_powershell(host: &str, script: &str, timeout: Duration) -> Result<String, RunError> {
+    run_powershell_with_cancel(
+        host,
+        script,
+        timeout,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn run_powershell_with_cancel(
+    host: &str,
+    script: &str,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, RunError> {
     // v1.0: UTF-8 output (Cyrillic event / title text was decoded lossily
     // from the OEM code page) and no CLIXML progress records in a hidden,
     // console-less host. Every caller passes a plain script body or an
@@ -216,7 +237,7 @@ pub fn run_powershell(host: &str, script: &str, timeout: Duration) -> Result<Str
         "-EncodedCommand",
     ])
     .arg(encoded_command(&script));
-    run_capture(cmd, timeout).map(|b| String::from_utf8_lossy(&b).into_owned())
+    run_capture_with_cancel(cmd, timeout, cancel).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// Large embedded support scripts remain inside the immutable executable; gzip

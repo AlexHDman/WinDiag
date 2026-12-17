@@ -301,7 +301,7 @@ pub fn draw_crash(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Acti
         s::TEXT,
         false,
     );
-    let list = segment(rect, 15., 147., w - 30., 137.);
+    let list = segment(rect, 15., 147., w - 30., 106.);
     text(
         &p,
         segment(rect, 16., 117., w - 32., 26.),
@@ -385,6 +385,40 @@ pub fn draw_crash(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Acti
                 });
         });
     }
+    let bar = segment(rect, 15., 256., w - 30., 30.);
+    s::surface(&p, bar, 5, s::TOOL);
+    let action_width = if head.newer { 132. } else { 112. };
+    text(
+        &p,
+        segment(bar, 8., 0., bar.width() - action_width - 18., 30.),
+        &head.windbg,
+        14.,
+        if head.newer { s::GOLD } else { s::TEXT },
+        true,
+    );
+    let (check, call) = if head.newer {
+        (tr("Обновить", "Update"), Action::UpdateAnalyzer)
+    } else {
+        (tr("Проверить", "Check"), Action::CheckAnalyzer)
+    };
+    if s::button(
+        ui,
+        segment(bar, bar.width() - action_width, 0., action_width, 30.),
+        Id::new("check-ms-windbg"),
+        check,
+        Some(Icon::Refresh),
+        !head.busy && !matches!(head.analyzer, AnalyzerButtonVm::Progress { .. }),
+        s::TOOL,
+        14.,
+    )
+    .on_hover_text(tr(
+        "Microsoft WinDbg · Проверка движка / обновление",
+        "Microsoft WinDbg · Test engine / update",
+    ))
+    .clicked()
+    {
+        actions.push(call);
+    }
     let manager = s::button(
         ui,
         segment(rect, 15., 291., w - 30., 45.),
@@ -417,11 +451,11 @@ pub fn draw_crash(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Acti
             None,
         ),
         Analyzer::Missing => (
-            tr("Установить анализатор", "Install analyzer").into(),
+            tr("Установить WinDbg", "Install WinDbg").into(),
             Icon::Cross,
             crate::ui::tokens::color::RED_ERROR,
             s::RED,
-            Some(Action::ShowAnalyzerLog),
+            Some(Action::InstallAnalyzer),
             None,
         ),
         Analyzer::Ready => (
@@ -483,7 +517,7 @@ pub fn draw_crash(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Acti
         ),
         (
             "refresh_crash_overview",
-            tr("Обновить", "Refresh"),
+            tr("Список дампов", "Refresh dumps"),
             Icon::Refresh,
             s::CYAN,
             s::TOOL,

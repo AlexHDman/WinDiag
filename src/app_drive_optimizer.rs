@@ -1,5 +1,8 @@
 impl WinStateDiagApp {
     fn poll_drive_optimizer(&mut self, ctx: &egui::Context) {
+        if let Some(files)=self.drive_optimizer.pump_storage(){
+            self.contribute_evidence("intellistorage","IntelliStorage 3.0",files);
+        }
         if let Some(receipt) = self.drive_optimizer.pump() {
             self.contribute_evidence("drive_optimization", "SSD / NVMe", receipt.files());
         }
@@ -63,7 +66,7 @@ impl WinStateDiagApp {
                 self.drive_optimizer.refresh_health();
             }
         }
-        if self.drive_optimizer.running() || self.drive_optimizer.observing() || self.drive_optimizer.busy_read() {
+        if self.drive_optimizer.arranging() || self.drive_optimizer.running() || self.drive_optimizer.observing() || self.drive_optimizer.busy_read() {
             ctx.request_repaint_after(Duration::from_millis(130));
         }
     }
@@ -74,6 +77,11 @@ impl WinStateDiagApp {
             || self.cleanup_mutating()
             || self.maintenance.mutating()
             || self.repair_center.plan.is_some();
+        for c in &self.ssd_candidates{
+            if let Some((r,duration,_))=self.ssd_results.get(&storage_topology::physical_disk_identity(&c.disk)){
+                self.drive_optimizer.link_performance(&c.disk,format!("B5 · R {:.1} / W {:.1} MiB/s · {:.2} s",r.summary_read_mib_s,r.summary_write_mib_s,duration));
+            }
+        }
         let elevated = crate::repair::elevated();
         if self.drive_optimizer.show(ctx,self.language == Language::Ru,elevated,other_work)
             && self.reference.is_none() && !cfg!(test) && self.drive_optimizer.dispatch(elevated,other_work)
@@ -81,6 +89,10 @@ impl WinStateDiagApp {
             self.begin_operation(false);
             self.claim_package("drive_optimization");
         }
+        if let Some(d)=self.drive_optimizer.take_target()&&let Some(idx)=self.ssd_candidates.iter().position(|c|c.disk.index==d.index&&storage_topology::physical_disk_identity(&c.disk)==storage_topology::physical_disk_identity(&d)&&storage_topology::benchmark_target_dir(c).is_ok()){
+            self.select_ssd_disk(idx);self.drive_optimizer.open=false;
+        }
+        if self.drive_optimizer.take_storage_claim(){self.begin_operation(false);self.claim_package("intellistorage");}
         if let Some(files) = self.drive_optimizer.take_snapshot_export() {
             self.begin_operation(false);
             self.claim_package("drive_snapshot");

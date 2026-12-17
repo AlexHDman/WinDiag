@@ -3,3 +3,6 @@
 # which are absent on machines without the VC++ Redistributable installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+qa-win = "build --locked --bin win_state_diag --no-default-features --features development"

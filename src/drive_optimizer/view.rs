@@ -137,16 +137,7 @@ fn unknown(ru: bool) -> &'static str {
 }
 
 fn size(value: Option<u64>, ru: bool) -> String {
-    value.map_or_else(
-        || unknown(ru).into(),
-        |n| {
-            format!(
-                "{:.1} {}",
-                n as f64 / (1_u64 << 30) as f64,
-                tr(ru, "ГиБ", "GiB")
-            )
-        },
-    )
+    value.map_or_else(|| unknown(ru).into(), |n| crate::measure::display(n, ru))
 }
 
 fn disk_name(d: &Disk, ru: bool) -> String {
@@ -229,9 +220,9 @@ fn service_text(value: &Option<Service>, ru: bool) -> String {
 }
 
 fn setting(ui: &mut Ui, title: &str, value: impl AsRef<str>, context: &str) {
-    fact(ui, title, value);
-    ui.label(context);
-    ui.add_space(5.);
+    ui.collapsing(format!("{} · {}", title, value.as_ref()), |ui| {
+        ui.label(context);
+    });
 }
 
 fn schedule(s: &Settings, ru: bool) -> String {
@@ -365,6 +356,17 @@ fn system_settings(ui: &mut Ui, s: &Settings, ru: bool) {
 
 fn counter_name(code: &str, ru: bool) -> &str {
     match code {
+        "Hours" => tr(ru, "Наработка, ч", "Power-on hours"),
+        "Cycles" => tr(ru, "Число включений", "Power cycles"),
+        "Read GB" => tr(ru, "Прочитано, ГБ", "Read, GB"),
+        "Written GB" => tr(ru, "Записано, ГБ", "Written, GB"),
+        "Spare %" => tr(ru, "Доступный резерв, %", "Available spare, %"),
+        "Used %" => tr(ru, "Израсходовано, %", "Used, %"),
+        "Critical warning" => tr(ru, "Критическое предупреждение", "Critical warning"),
+        "Unsafe shutdowns" => tr(ru, "Нештатные отключения", "Unsafe shutdowns"),
+        "Health" => tr(ru, "Состояние", "Health"),
+        "°C" => tr(ru, "Температура, °C", "Temperature, °C"),
+        "RPM" => tr(ru, "Обороты, об/мин", "RPM"),
         "MEDIA_DATA_INTEGRITY" => tr(ru, "Целостность данных", "Media and data integrity"),
         "ERROR_LOG_ENTRIES" => tr(ru, "Записи журнала контроллера", "Controller log entries"),
         "REALLOCATED" => tr(ru, "Переназначенные сектора", "Reallocated sectors"),

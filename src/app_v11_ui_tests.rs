@@ -135,6 +135,24 @@ fn satin_tabs_have_colored_numbers_separate_from_centered_titles() {
             } else {
                 accent
             };
+            #[cfg(feature = "satin-soft")]
+            let expected = {
+                // A 14% top-surface tint, without changing the tab geometry or text.
+                let top = if selection != page {
+                    idle.top
+                } else if page == Page::Maintenance {
+                    satin::VIOLET.top
+                } else {
+                    idle.top.gamma_multiply(1.44)
+                };
+                let blend =
+                    |a: u8, b: u8| (f32::from(a) * 0.86 + f32::from(b) * 0.14).round() as u8;
+                egui::Color32::from_rgb(
+                    blend(expected.r(), top.r()),
+                    blend(expected.g(), top.g()),
+                    blend(expected.b(), top.b()),
+                )
+            };
             assert!(output.shapes.iter().any(|shape|matches!(&shape.shape, egui::Shape::Rect(r) if r.rect==rect&&r.stroke.color==expected)));
             let num = (i + 1).to_string();
             assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==num&&t.pos.x<rect.center().x&&t.fallback_color==accent)));

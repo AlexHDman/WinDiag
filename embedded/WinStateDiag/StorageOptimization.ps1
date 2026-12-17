@@ -245,7 +245,7 @@ function Read-Inventory([bool]$readSettings) {
         $medium = Disk-Medium $disk $physical
         $diskRecords += @{
             key=$key; index=[uint32]$disk.Number; model=(Text-Value $disk.FriendlyName)
-            bus=(Storage-Bus $disk.BusType); media=$medium; direct=(Direct-Disk $disk)
+            bus=(Storage-Bus $disk.BusType); media=$medium; firmware=(Text-Value $disk.FirmwareVersion); direct=(Direct-Disk $disk)
             size=[uint64]$disk.Size; health_state=[string]$disk.HealthStatus
             serial=(Text-Value $disk.SerialNumber)
         }
@@ -267,7 +267,7 @@ function Read-Inventory([bool]$readSettings) {
             $media = if ($bus -eq 'NVMe') { 'SSD' } elseif ($matched) { Media-Name $matched.MediaType } else { 'Unknown' }
             $diskRecords += @{
                 key=$null; index=[uint32]$disk.Index; model=(Text-Value $disk.Model)
-                bus=$bus; media=$media; direct=$false; size=[uint64]$disk.Size
+                bus=$bus; media=$media; firmware=(Text-Value $disk.FirmwareRevision); direct=$false; size=[uint64]$disk.Size
                 health_state='Unknown'; serial=$serial
             }
         }

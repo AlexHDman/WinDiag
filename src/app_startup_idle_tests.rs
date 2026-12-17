@@ -65,7 +65,6 @@ fn frame(app: &mut WinStateDiagApp, ctx: &egui::Context) {
     app.poll_gpo();
     app.poll_passport();
     app.poll_crash_redetect();
-    app.poll_events();
     app.poll_ata_scan();
     app.poll_drive_optimizer(ctx);
     app.finalize_report_if_idle();
@@ -205,7 +204,7 @@ fn startup_runs_no_diagnostic_and_starts_no_collector_in_both_languages() {
         assert!(app.ata_scan.is_none() && app.ata_rx.is_none());
         assert!(app.crash.inventory.is_none() && app.crash_rx.is_none());
         assert!(app.gpo.is_none() && app.gpo_rx.is_none());
-        assert!(app.event_evidence.is_none() && app.events_rx.is_none());
+        assert!(app.event_evidence.is_none());
         assert!(app.nvme_rx.is_none() && app.session_cancel.is_none());
 
         // IDLE / "Ожидание запуска", and honest idle cards.

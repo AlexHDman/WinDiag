@@ -11,6 +11,7 @@ enum Adapter {
     Sensors,
     Events,
     IntelliBsod,
+    Incidents,
     Checks,
     Record(usize),
     Binary,
@@ -85,6 +86,8 @@ fn classify(name: &str) -> Adapter {
         || file.starts_with("minidump")
     {
         Adapter::Record(15)
+    } else if file.starts_with("incidents_") && ext == "json" {
+        Adapter::Incidents
     } else if file.starts_with("incident") || file.starts_with("freeze") {
         Adapter::Record(27)
     } else if file.starts_with("ssd_benchmark") || file.contains("benchmark_history") {
@@ -96,6 +99,8 @@ fn classify(name: &str) -> Adapter {
         || file.starts_with("winstatediagstorage")
     {
         Adapter::Record(10)
+    } else if file == "hosts_summary.json" {
+        Adapter::Record(27)
     } else if file.starts_with("expc_user_report") {
         Adapter::Record(29)
     } else if file.starts_with("expc_") && ext == "json" {
@@ -197,6 +202,7 @@ pub(super) fn project(source: &EvidenceFile, seeds: &[String], session_id: &str)
             Adapter::Sensors => "sensor",
             Adapter::Events => "event",
             Adapter::IntelliBsod => "intellibsod",
+            Adapter::Incidents => "incidents",
             Adapter::Checks => "check",
             Adapter::Record(_) => "evidence",
             Adapter::Binary => "binary",
@@ -251,7 +257,50 @@ pub(super) fn project(source: &EvidenceFile, seeds: &[String], session_id: &str)
         .flatten()
     {
         projection.structured = true;
+        if name.starts_with("repair_wsd-")
+            && !name.contains(['/', '\\'])
+            && name.ends_with(".json")
+            && let (Some(check), Some(id), Some(at)) = (
+                value["check"].as_str(),
+                value["repair_id"].as_str(),
+                value["completed_at"].as_str(),
+            )
+            && matches!(check, "SFC" | "DISM" | "CHKDSK")
+            && name == format!("repair_{}.json", id.to_ascii_lowercase())
+        {
+            let verified = value["status"] == "SUCCESS_VERIFIED"
+                && value["verified_result"] == "OK"
+                && value["verification"]["exit_code"] == 0
+                && value["reboot_required"] == false;
+            projection.repair = Some((check.into(), at.into(), verified));
+        }
+        if name.ends_with("/repair-command.json") {
+            projection.repair_started = value["started_at"].as_str().map(str::to_owned);
+        }
         projection.items = Some(value.as_array().map_or(1, Vec::len));
+        if name.starts_with("hardware_")
+            && value["Ram"]["TotalBytes"].as_u64().is_some_and(|v| v > 0)
+        {
+            projection.measured.push(8);
+        }
+        if name.starts_with("hardware_sensors")
+            && value["sensors"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|s| s["value"].is_number()))
+        {
+            projection.measured.push(12);
+        }
+        if name.starts_with("ssd_benchmark_")
+            && value["schema"] == "winstatediag.ssd_benchmark/1"
+            && value["read_mb_s"].is_number()
+        {
+            projection.measured.push(11);
+        }
+        if name == "storageanalysis.json"
+            && value["disks"].as_array().is_some_and(|d| !d.is_empty())
+        {
+            projection.measured.push(10);
+        }
         let root_status = Status::read(&value);
         projection.status = root_status;
         if root_status.is_issue() {
@@ -324,7 +373,11 @@ pub(super) fn project(source: &EvidenceFile, seeds: &[String], session_id: &str)
             }
             Adapter::Events => events(value, &mut projection),
             Adapter::IntelliBsod => intellibsod(value, &mut projection),
+            Adapter::Incidents => incidents(value, &mut projection),
             Adapter::Checks => checks(value, &mut projection),
+            Adapter::Record(_) if source.name.starts_with("Hosts_Summary") => {
+                projection.block(27, format!("Файл hosts · {}", render_value(&value)));
+            }
             Adapter::Record(section) => projection.block(
                 section,
                 "Все поля исходного JSON приведены в §29.".to_owned(),
@@ -411,10 +464,37 @@ fn default_section(adapter: Adapter) -> usize {
         Adapter::Drivers => 13,
         Adapter::Events => 17,
         Adapter::IntelliBsod => 15,
+        Adapter::Incidents => 16,
         Adapter::Checks => 5,
         Adapter::Record(i) => i,
         Adapter::Binary => 29,
     }
+}
+
+fn incidents(value: Value, out: &mut Projection) {
+    let Some(shutdowns) = value.get("unexpected_shutdowns").and_then(Value::as_u64) else {
+        out.coverage = Coverage::Schema;
+        out.block(
+            16,
+            "**PARTIAL** · Счётчик выключений отсутствует в источнике инцидентов.".into(),
+        );
+        return;
+    };
+    let confirmed = value
+        .get("incidents")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("bsod").and_then(Value::as_str) == Some("REGISTERED"))
+                .count()
+        });
+    let bsod = confirmed.map_or_else(|| "не установлено".to_owned(), |count| count.to_string());
+    out.block(16, format!(
+        "Неожиданные выключения по реестру инцидентов: **{shutdowns}**. Зарегистрированные BSOD: **{bsod}**. Исходный документ и ссылки на источники — §29."
+    ));
+    out.block(15, format!(
+        "Зарегистрированные BSOD по реестру инцидентов: **{bsod}**. Неожиданные выключения учитываются отдельно в §16."
+    ));
 }
 
 fn intellibsod(value: Value, out: &mut Projection) {
@@ -965,7 +1045,7 @@ fn checks(value: Value, out: &mut Projection) {
                 out.block(
                     section,
                     format!(
-                        "**{}** · {} · {} · первичные поля §29.",
+                        "Исходная проверка **{}** · {} · {} · первичные поля §29.",
                         Cell(label),
                         status.code(),
                         Cell(&detail(&check))
@@ -1062,6 +1142,18 @@ fn events(value: Value, out: &mut Projection) {
             }
             let mut sections: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
             for mut event in records {
+                if event.get("category").and_then(Value::as_str) == Some("planned_shutdown_history")
+                {
+                    out.block(17, format!(
+                        "**{}** · {} · {} · {} → {}. Связи с первичными записями в §29 (shutdown_history).",
+                        crate::events::SHUTDOWN_HISTORY_LABEL,
+                        Cell::from_value(event.pointer("/key/Service")),
+                        Cell::from_value(event.get("count")),
+                        Cell::from_value(event.get("first_seen")),
+                        Cell::from_value(event.get("last_seen"))
+                    ));
+                    continue;
+                }
                 let provider = event
                     .get("provider")
                     .and_then(Value::as_str)

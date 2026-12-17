@@ -87,7 +87,7 @@ function New-HardwareReportLines {
         $ri=$Passport.Ram.Intelligence
         $lines.Add("RAM configuration: $($ri.Status) / $($ri.Color)")
         foreach($key in @('CurrentMTs','ProfileMTs','CpuOfficialMTs','BoardOfficialMTs','PreviousMTs')) { $value=$ri.$key; if($null -eq $value){$value='UNKNOWN'}; $lines.Add("${key}: $value") }
-        $lines.Add("SPD source: $($ri.SpdAvailability); XMP active: UNKNOWN; stability: NOT_TESTED")
+        $lines.Add("SPD source: $($ri.SpdAvailability); XMP active: $($ri.XmpActive); stability: NOT_TESTED")
         if($null -ne $ri.TransferRateChangePercent){$lines.Add("Data rate change: $($ri.TransferRateChangePercent)%; performance change: NOT_MEASURED")}
         $lines.Add("Sources: $($ri.Sources -join '; ')")
         $lines.Add("Recommendation: $($ri.Recommendation)")
@@ -101,7 +101,7 @@ function New-HardwareReportLines {
         $lines.Add("- $($disk.Model), $($disk.Capacity), $($disk.MediaType) / $($disk.BusType)")
         $lines.Add("  Serial: $($disk.Serial); firmware: $($disk.Firmware); health: $($disk.Health)")
         $lines.Add("  Reason: $($disk.HealthReason)")
-        if ($disk.Reliability) { $lines.Add("  Reliability: temperature $($disk.Reliability.TemperatureC) C; wear $(if (($disk.Reliability.WearPercent -as [double]) -gt 0) { "$($disk.Reliability.WearPercent)%" } else { 'no reliable data' }); power-on $($disk.Reliability.PowerOnHours) h; read/write errors $($disk.Reliability.ReadErrorsTotal)/$($disk.Reliability.WriteErrorsTotal)") }
+        if ($disk.Reliability) { $lines.Add("  Reliability: temperature $(if ($null -eq $disk.Reliability.TemperatureC) { "unconfirmed" } else { "$($disk.Reliability.TemperatureC) C" }); wear $(if (($disk.Reliability.WearPercent -as [double]) -gt 0) { "$($disk.Reliability.WearPercent)%" } else { 'no reliable data' }); power-on $($disk.Reliability.PowerOnHours) h; read/write errors $($disk.Reliability.ReadErrorsTotal)/$($disk.Reliability.WriteErrorsTotal)") }
     }
     $lines.Add('')
     $lines.Add('[GPU]')

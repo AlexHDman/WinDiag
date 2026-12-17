@@ -79,7 +79,16 @@ impl Gate {
             force,
             ru: language == Language::Ru,
         };
+        #[cfg(feature = "production")]
         gate.load(ctx);
+        #[cfg(feature = "development")]
+        {
+            let _ = ctx;
+            gate.authorized = super::initialize_test_identity().is_ok();
+            if !gate.authorized {
+                std::process::exit(super::DENIED);
+            }
+        }
         gate
     }
 

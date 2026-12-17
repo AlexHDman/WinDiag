@@ -171,7 +171,7 @@ pub fn discover() -> Result<Vec<Shell>, LaunchError> {
         .into_iter()
         .filter_map(|entry| {
             let (version, shown, pre) = product_version(&entry.version)?;
-            if version[0] < 7 || !trusted_file(&entry.path) {
+            if version[0] <= 5 || !trusted_file(&entry.path) {
                 return None;
             }
             let arch = machine(&entry.path)?;
@@ -276,22 +276,145 @@ pub fn capture_placement() -> Option<Placement> {
     fitted(window, monitor.rcWork)
 }
 
-fn launch_args(place: Option<Placement>) -> String {
-    let base = "-NoLogo -NoProfile";
-    let Some(p) = place else {
-        return base.into();
+// Do not run a resizing PowerShell script in an interactive buffer. Let
+// conhost initialize its window before the first PSReadLine prompt instead.
+fn launch_args(_place: Option<Placement>) -> String {
+    "-NoLogo -NoProfile".into()
+}
+fn new_console(
+    path: &Path,
+    dir: &[u16],
+    file: &[u16],
+    place: Placement,
+) -> Result<(), LaunchError> {
+    use windows_sys::Win32::System::Threading::*;
+    let mut cmd: Vec<u16> = format!("\"{}\" {}", path.display(), launch_args(None))
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USEPOSITION | STARTF_USESIZE,
+        dwX: place.x as u32,
+        dwY: place.y as u32,
+        dwXSize: place.width as u32,
+        dwYSize: place.height as u32,
+        ..Default::default()
     };
-    let script = include_str!("../embedded/WinStateDiag/ConsolePlacement.ps1")
-        .replace("__X__", &p.x.to_string())
-        .replace("__Y__", &p.y.to_string())
-        .replace("__W__", &p.width.to_string())
-        .replace("__H__", &p.height.to_string());
-    format!(
-        "{base} -NoExit -EncodedCommand {}",
-        crate::ps_exec::encoded_command(&script)
-    )
+    let mut proc = PROCESS_INFORMATION::default();
+    // Both the system shell and approved pwsh installations have absolute paths.
+    // No inherited I/O handles or command payload from the discovery worker.
+    unsafe {
+        if CreateProcessW(
+            file.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            dir.as_ptr(),
+            &startup,
+            &mut proc,
+        ) == 0
+        {
+            return Err(LaunchError::Windows(
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(1),
+            ));
+        }
+        CloseHandle(proc.hThread);
+        CloseHandle(proc.hProcess);
+    }
+    Ok(())
 }
 
+pub fn resolve_mode(catalog: &[Shell], mode: u8) -> Option<&Shell> {
+    catalog
+        .iter()
+        .filter(|s| {
+            !s.preview
+                && match mode {
+                    1 => s.version[0] == 5,
+                    2 => s.version[0] > 5 && s.native,
+                    _ => true,
+                }
+        })
+        .max_by_key(|s| (s.version, s.native))
+}
+pub fn update_stable(
+    send: std::sync::mpsc::Sender<String>,
+    cancel: &Path,
+) -> Result<PathBuf, LaunchError> {
+    let dir = windows_dir().ok_or(LaunchError::Missing)?;
+    let system = system_shell(&dir);
+    if !trusted_file(&system) {
+        return Err(LaunchError::Missing);
+    }
+    let installed = discover()?;
+    let v = resolve_mode(&installed, 2).map_or([0; 4], |s| s.version);
+    let mut cmd = Command::new(&system);
+    cmd.args([
+        "-NoLogo",
+        "-NonInteractive",
+        "-NoProfile",
+        "-EncodedCommand",
+    ])
+    .arg(crate::ps_exec::encoded_command(include_str!(
+        "../scripts/Install-InteractivePowerShell.ps1"
+    )))
+    .current_dir(dir.join("System32"))
+    .env("WSD_PS_CANCEL", cancel)
+    .env("WSD_LOCAL_STABLE", format!("{}.{}.{}", v[0], v[1], v[2]))
+    .env("PSModulePath", system.parent().unwrap().join("Modules"))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let err = |e: std::io::Error| LaunchError::Discovery(e.to_string());
+    let mut child = crate::engine::ProcessGuard::spawn_servicing(cmd).map_err(err)?;
+    let pipe = child
+        .child_mut()
+        .stdout
+        .take()
+        .ok_or(LaunchError::Missing)?;
+    let mut status = String::new();
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+        if let Some(state) = line.strip_prefix("WSD_PS ") {
+            status = state.into();
+            let _ = send.send(status.clone());
+        }
+    }
+    let code = child.child_mut().wait().map_err(err)?;
+    let _ = std::fs::remove_file(cancel);
+    if status == "ERROR CANCELLED" {
+        return Err(LaunchError::Cancelled);
+    }
+    let Some((expected, _, false)) = status.strip_prefix("READY ").and_then(product_version) else {
+        return Err(LaunchError::Discovery(format!("{status} · {code}")));
+    };
+    let list = discover()?;
+    let found = resolve_mode(&list, 2)
+        .filter(|s| s.version >= expected && code.success())
+        .ok_or(LaunchError::SelectionUnavailable)?;
+    let mut probe = Command::new(&found.path);
+    probe
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Write($PSVersionTable.PSVersion.ToString())",
+        ])
+        .creation_flags(0x08000000);
+    let output = crate::ps_exec::run_capture(probe, Duration::from_secs(12))
+        .map_err(|e| LaunchError::Discovery(e.to_string()))?;
+    if product_version(String::from_utf8_lossy(&output).trim())
+        .is_none_or(|(real, _, pre)| pre || real[..3] != found.version[..3])
+    {
+        return Err(LaunchError::SelectionUnavailable);
+    }
+    Ok(found.path.clone())
+}
 pub fn launch(manual: Option<&Path>, place: Option<Placement>) -> Result<(), LaunchError> {
     let shells = discover()?;
     let program = selected(&shells, manual).ok_or(if manual.is_some() {
@@ -306,6 +429,11 @@ pub fn launch(manual: Option<&Path>, place: Option<Placement>) -> Result<(), Lau
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let file = wide(program.path.as_os_str());
     let dir = wide(system.as_os_str());
+    if crate::repair::elevated()
+        && let Some(placement) = place
+    {
+        return new_console(&program.path, &dir, &file, placement);
+    }
     let args = wide(std::ffi::OsStr::new(&launch_args(place)));
     let verb = wide(std::ffi::OsStr::new(if crate::repair::elevated() {
         "open"
@@ -404,7 +532,7 @@ mod tests {
                 height: 702
             }
         );
-        assert!(launch_args(Some(secondary)).contains("-NoExit -EncodedCommand"));
+        assert_eq!(launch_args(Some(secondary)), "-NoLogo -NoProfile");
         assert_eq!(launch_args(None), "-NoLogo -NoProfile");
     }
 
@@ -433,4 +561,15 @@ mod tests {
         assert!(selected(&shells, Some(Path::new("missing previous path"))).is_none());
         assert!(product_version("unknown").is_none());
     }
+}
+
+#[test]
+fn explicit_modes_prefer_stable_and_keep_51() {
+    let mut list = fixture_catalog();
+    assert_eq!(resolve_mode(&list, 0).unwrap().version[0], 7);
+    assert_eq!(resolve_mode(&list, 1).unwrap().version[0], 5);
+    assert!(!resolve_mode(&list, 2).unwrap().preview);
+    list.retain(|s| s.preview || s.version[0] == 5);
+    assert!(resolve_mode(&list, 2).is_none());
+    assert_eq!(resolve_mode(&list, 0).unwrap().version[0], 5);
 }

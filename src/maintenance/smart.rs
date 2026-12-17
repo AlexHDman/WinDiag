@@ -91,12 +91,7 @@ fn tr<'a>(ru: bool, russian: &'a str, english: &'a str) -> &'a str {
 }
 
 fn size(bytes: u64, ru: bool) -> String {
-    let exact = if bytes >= 1024 * 1024 {
-        format!("{:.2} {}", bytes as f64 / 1048576., tr(ru, "МиБ", "MiB"))
-    } else {
-        format!("{} {}", bytes, tr(ru, "Б", "B"))
-    };
-    if ru { exact.replace('.', ",") } else { exact }
+    crate::measure::display(bytes, ru)
 }
 
 fn button(
@@ -529,6 +524,42 @@ Duration: {} ms
             .map(|(i, _)| i)
             .collect();
         let mut changed = false;
+        let eligible: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|i| preview.data.objects[*i].can_clean(&preview.jobs))
+            .collect();
+        if !eligible.is_empty() {
+            let selected = eligible
+                .iter()
+                .filter(|i| !self.deselected.contains(*i))
+                .count();
+            let mut all = selected == eligible.len();
+            let partial = selected > 0 && !all;
+            if ui
+                .add(
+                    egui::Checkbox::new(
+                        &mut all,
+                        format!(
+                            "{} · {selected}/{}",
+                            tr(ru, "Вся группа", "Entire group"),
+                            eligible.len()
+                        ),
+                    )
+                    .indeterminate(partial),
+                )
+                .changed()
+            {
+                for i in eligible {
+                    if all {
+                        self.deselected.remove(&i);
+                    } else {
+                        self.deselected.insert(i);
+                    }
+                }
+                changed = true;
+            }
+        }
         ScrollArea::vertical()
             .id_salt(rule)
             .max_height(165.)
@@ -721,49 +752,160 @@ Duration: {} ms
             "Файлы будут удалены безвозвратно.",
             "Files will be permanently deleted.",
         ));
-        let mut totals = BTreeMap::<&str, (usize, u64)>::new();
-        for item in &plan.choices {
-            let bucket = totals.entry(&plan.jobs[item.job].rule).or_default();
-            bucket.0 += 1;
-            bucket.1 = bucket.1.saturating_add(item.size());
+        let mut groups = BTreeMap::<String, BTreeMap<&str, Vec<usize>>>::new();
+        let mut logical = 0u64;
+        for (index, item) in plan.choices.iter().enumerate() {
+            let id = plan.jobs[item.job].rule.as_str();
+            let owner = self
+                .db
+                .iter()
+                .flat_map(|d| &d.rules)
+                .find(|r| r.id == id)
+                .map(|r| r.application.trim())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(id);
+            groups
+                .entry(owner.to_owned())
+                .or_default()
+                .entry(id)
+                .or_default()
+                .push(index);
+            logical = logical.saturating_add(item.size());
         }
-        let logical = totals
-            .values()
-            .map(|total| total.1)
-            .fold(0, u64::saturating_add);
+        let mut groups: Vec<_> = groups
+            .into_iter()
+            .map(|(name, cats)| {
+                let total = cats
+                    .values()
+                    .flatten()
+                    .map(|i| plan.choices[*i].size())
+                    .fold(0u64, u64::saturating_add);
+                (total, name, cats)
+            })
+            .collect();
+        groups.sort_by_key(|g| std::cmp::Reverse(g.0));
         ui.label(format!(
-            "{} {} · {} · {} {}",
+            "{} {} · {} {} · {} · {} {}",
+            tr(ru, "Приложений и источников", "Apps and sources"),
+            groups.len(),
             tr(ru, "Файлов", "Files"),
             plan.choices.len(),
             size(logical, ru),
-            tr(ru, "Оценка выделенного места", "Estimated allocated space"),
+            tr(ru, "На диске (оценка)", "Allocated (estimate)"),
             size(plan.selected_estimate, ru)
         ));
+        let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.), Sense::hover());
+        let mut x = track.left();
+        for (i, (bytes, _, _)) in groups.iter().enumerate() {
+            let right = (x + track.width() * (*bytes as f64 / logical.max(1) as f64) as f32)
+                .min(track.right());
+            let color = [
+                s::CYAN,
+                egui::Color32::from_rgb(110, 140, 240),
+                egui::Color32::from_rgb(190, 132, 240),
+                egui::Color32::from_rgb(245, 187, 87),
+            ][i % 4];
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x, track.top()),
+                    egui::pos2(right, track.bottom()),
+                ),
+                0.,
+                color,
+            );
+            x = right;
+        }
         ScrollArea::vertical()
             .id_salt("smart-clean-plan")
-            .max_height((ui.ctx().content_rect().height() - 245.).max(95.))
+            .max_height((ui.ctx().content_rect().height() - 285.).max(90.))
             .show(ui, |ui| {
-                for (id, (count, bytes)) in totals {
-                    let title = self
+                for (bytes, name, cats) in groups {
+                    let count = cats.values().map(Vec::len).sum::<usize>();
+                    let allocated = cats
+                        .values()
+                        .flatten()
+                        .map(|i| plan.choices[*i].allocated())
+                        .fold(0u64, u64::saturating_add);
+                    let icon = self
                         .db
                         .iter()
-                        .flat_map(|db| &db.rules)
-                        .find(|r| r.id == id)
-                        .map_or(id, |r| r.title.get(ru));
-                    ui.label(format!("{title} · {count} · {}", size(bytes, ru)));
-                }
-                egui::CollapsingHeader::new(tr(ru, "Пути к файлам", "File paths")).show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("smart-clean-plan-paths")
-                        .max_height(135.)
-                        .show_rows(ui, 22., plan.choices.len(), |ui, rows| {
-                            for index in rows {
-                                let path = plan.choices[index].path.display().to_string();
-                                ui.add(egui::Label::new(&path).truncate())
-                                    .on_hover_text(path);
-                            }
+                        .flat_map(|d| &d.rules)
+                        .find(|r| cats.contains_key(r.id.as_str()))
+                        .map_or(Icon::Apps, |r| match group(r) {
+                            "browsers" => Icon::World,
+                            "system_cache" => Icon::Chip,
+                            "temporaries" => Icon::Folder,
+                            "thumbnail" => Icon::Layers,
+                            _ => Icon::Apps,
                         });
-                });
+                    egui::CollapsingHeader::new(format!(
+                        "{name} · {count} · {} · {} {}",
+                        size(bytes, ru),
+                        tr(ru, "на диске", "allocated"),
+                        size(allocated, ru)
+                    ))
+                    .icon(move |ui, opening, response| {
+                        icon.draw(
+                            ui.painter(),
+                            response.rect,
+                            if opening > 0.5 { s::GOLD } else { s::CYAN },
+                        );
+                    })
+                    .id_salt(("app", &name))
+                    .show(ui, |ui| {
+                        for (id, rows) in cats {
+                            let title = self
+                                .db
+                                .iter()
+                                .flat_map(|d| &d.rules)
+                                .find(|r| r.id == id)
+                                .map_or(id, |r| r.title.get(ru));
+                            let subtotal = rows
+                                .iter()
+                                .map(|i| plan.choices[*i].size())
+                                .fold(0u64, u64::saturating_add);
+                            let allocated = rows
+                                .iter()
+                                .map(|i| plan.choices[*i].allocated())
+                                .fold(0u64, u64::saturating_add);
+                            let title = format!(
+                                "{title} · {} {}",
+                                tr(ru, "на диске", "allocated"),
+                                size(allocated, ru)
+                            );
+                            egui::CollapsingHeader::new(format!(
+                                "{title} · {} · {}",
+                                rows.len(),
+                                size(subtotal, ru)
+                            ))
+                            .id_salt(("rule", id))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt(("objects", id))
+                                    .max_height(138.)
+                                    .show_rows(ui, 22., rows.len(), |ui, range| {
+                                        for i in range {
+                                            let item = &plan.choices[rows[i]];
+                                            let path = item.path.display().to_string();
+                                            ui.add(
+                                                egui::Label::new(format!(
+                                                    "{} · {path}",
+                                                    size(item.size(), ru)
+                                                ))
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(path);
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                    ui.add(
+                        egui::ProgressBar::new((bytes as f64 / logical.max(1) as f64) as f32)
+                            .desired_height(4.)
+                            .fill(s::CYAN),
+                    );
+                }
             });
         let mut run = false;
         let mut cancel = false;

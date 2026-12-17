@@ -425,7 +425,16 @@ pub fn build(text: &str, t: &Texts<'_>) -> Option<Passport> {
         };
         rows.push(plain(
             "Настройка RAM",
-            text_of(i.get("Recommendation")).unwrap_or_else(|| "Нет данных".into()),
+            if onboard {
+                if ru {
+                    "Распаянная память LPDDR. Профиль XMP неприменим."
+                } else {
+                    "Onboard LPDDR. XMP does not apply."
+                }
+                .into()
+            } else {
+                text_of(i.get("Recommendation")).unwrap_or_else(|| "Нет данных".into())
+            },
             kind,
         ));
         for (key, label) in [
@@ -435,6 +444,9 @@ pub fn build(text: &str, t: &Texts<'_>) -> Option<Passport> {
             ("BoardOfficialMTs", "Плата: без разгона"),
             ("PreviousMTs", "Предыдущая сессия"),
         ] {
+            if onboard && key == "ProfileMTs" {
+                continue;
+            }
             rows.push(b.config(
                 ram_title,
                 label,
@@ -463,7 +475,15 @@ pub fn build(text: &str, t: &Texts<'_>) -> Option<Passport> {
             if text_of(i.get("SpdAvailability")).as_deref() == Some("IMPORTED") {
                 "Импортированный DDR4 SPD; совпадение серийного номера и Part Number"
             } else {
-                "Недоступен; XMP не определён"
+                if onboard {
+                    if ru {
+                        "LPDDR · XMP неприменим"
+                    } else {
+                        "LPDDR · XMP not applicable"
+                    }
+                } else {
+                    "Недоступен; XMP не определён"
+                }
             }
             .into(),
             Kind::Unconfirmed,

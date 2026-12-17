@@ -9,6 +9,7 @@ fn disk(index: u32, media: Media, bus: &str) -> Disk {
         media,
         direct: true,
         size: 1_000_204_886_016,
+        firmware: String::new(),
         health_state: "Healthy".into(),
         serial: "SYNTHETIC-SERIAL".into(),
     }
@@ -372,6 +373,8 @@ fn receipt_persists_and_is_exported_once_in_same_md_and_zip() {
 #[cfg(windows)]
 #[ignore = "Native Windows read-only inventory and selected SMART provider"]
 fn native_read_only_inventory() {
+    #[cfg(windows)]
+    crate::ata_smart::HARDWARE_TEST.set(true);
     let timer = Instant::now();
     let s = inventory().expect("Windows Storage inventory");
     eprintln!(
@@ -389,6 +392,52 @@ fn native_read_only_inventory() {
     assert!(s.volumes.iter().any(|v| v.disk_key.is_some()));
     for d in s.disks.iter().filter(|d| d.can_read_smart()) {
         let sample = read_health(d);
+        #[cfg(windows)]
+        if d.bus.eq_ignore_ascii_case("NVMe") {
+            let h = nvme_health::collect(
+                &nvme_health::windows_source::WindowsNvmeReader,
+                &d.physical(),
+                &now(),
+            );
+            if let Some(log) = h.smart {
+                eprintln!(
+                    "NVMe #{} critical={} K={} spare={}/{} used={} units R/W={}/{} cmds R/W={}/{} busy_min={} cycles={} hours={} unsafe={} media={} errors={} temp_min={}/{} sensors={}",
+                    d.index,
+                    log.critical_warning,
+                    log.composite_temperature_k,
+                    log.available_spare_percent,
+                    log.available_spare_threshold_percent,
+                    log.percentage_used,
+                    log.data_units_read,
+                    log.data_units_written,
+                    log.host_read_commands,
+                    log.host_write_commands,
+                    log.controller_busy_time_minutes,
+                    log.power_cycles,
+                    log.power_on_hours,
+                    log.unsafe_shutdowns,
+                    log.media_and_data_integrity_errors,
+                    log.error_information_log_entries,
+                    log.warning_temperature_time_minutes,
+                    log.critical_temperature_time_minutes,
+                    log.temperature_sensors_k.iter().flatten().count()
+                );
+            }
+        }
+        if !d.bus.eq_ignore_ascii_case("NVMe") {
+            let ata = crate::ata_smart::read(d.index);
+            eprintln!("{} {} {:?} {}", d.index, d.bus, ata.state, ata.detail);
+            eprintln!(
+                "disk {} ATA attributes={} selected={:?}",
+                d.index,
+                ata.attributes.len(),
+                ata.attributes
+                    .iter()
+                    .filter(|a| matches!(a.id, 5 | 9 | 12 | 194 | 197 | 198 | 199))
+                    .map(|a| (a.id, a.raw, a.failing()))
+                    .collect::<Vec<_>>()
+            );
+        }
         eprintln!(
             "Windows SMART {} {} status={} temperature={} hours={} health_detail={}",
             d.index,
@@ -403,6 +452,183 @@ fn native_read_only_inventory() {
 
 impl Window {
     pub(crate) fn seed_qa(&mut self, stage: &str) {
+        if stage == "150-samsung" {
+            self.seed_qa("149-ssd");
+            let s = self.snapshot.as_mut().unwrap();
+            let d = &mut s.disks[1];
+            d.model = "Samsung SSD 860 EVO 250GB".into();
+            d.size = 250_059_350_016;
+            d.firmware = "RVT03B6Q".into();
+            let key = d.key.clone().unwrap();
+            let attributes = [
+                (5, 0, 100, 100, 10),
+                (9, 35356, 92, 92, 0),
+                (12, 241, 99, 99, 0),
+                (177, 45, 97, 97, 0),
+                (179, 0, 100, 100, 10),
+                (181, 0, 100, 100, 10),
+                (182, 0, 100, 100, 10),
+                (183, 0, 100, 100, 10),
+                (187, 0, 100, 100, 0),
+                (190, 33, 67, 42, 0),
+                (195, 0, 200, 200, 0),
+                (199, 3, 99, 99, 0),
+                (235, 89, 99, 99, 0),
+                (241, 18338893428, 99, 99, 0),
+            ]
+            .into_iter()
+            .map(
+                |(id, raw, current, worst, threshold)| ata_smart::Attribute {
+                    id,
+                    raw,
+                    current,
+                    worst,
+                    threshold: Some(threshold),
+                },
+            )
+            .collect();
+            let a = ata_smart::AtaSmart {
+                state: ata_smart::AtaState::Ok,
+                attributes,
+                detail: String::new(),
+            };
+            self.health
+                .insert(key, ata_reading("2026-12-17T09:38:52", &a, &d.model));
+            self.tab = view::Tab::Smart;
+            self.intel.decimal = true;
+            return;
+        }
+        if let Some(mode) = stage.strip_prefix("149-") {
+            self.seed_qa("main");
+            self.open = mode != "badge";
+            let s = self.snapshot.as_mut().unwrap();
+            for d in &mut s.disks {
+                d.serial = format!("SAMPLE-{:04}", d.index);
+                d.firmware = "QA01".into();
+                d.model = match d.index {
+                    0 => "WDC WD10JPVT-55A1YT0",
+                    1 => "SATA SSD 1TB",
+                    2 => "WDC WD10SPZX-24Z10",
+                    3 => "Samsung SSD 980 PRO 500GB",
+                    _ => "NVMe SSD 2TB",
+                }
+                .into();
+            }
+            let d = s.disks[match mode {
+                "ssd" => 1,
+                "nvme" => 3,
+                _ => 0,
+            }]
+            .clone();
+            self.select.choose_disk(&d);
+            let key = d.key.clone().unwrap();
+            if d.index != 3 {
+                let hours = if matches!(mode, "normal" | "ssd") {
+                    5100
+                } else {
+                    54081
+                };
+                let attributes = [
+                    (1, 0),
+                    (3, 1490),
+                    (4, 4256),
+                    (5, 0),
+                    (7, 0),
+                    (9, hours),
+                    (10, 0),
+                    (12, 4256),
+                    (187, 0),
+                    (188, 0),
+                    (192, 811),
+                    (193, 42060),
+                    (194, 29),
+                    (196, 0),
+                    (197, if mode == "critical" { 7 } else { 0 }),
+                    (198, 0),
+                    (199, 0),
+                    (206, 73),
+                ]
+                .into_iter()
+                .map(|(id, raw)| ata_smart::Attribute {
+                    id,
+                    current: 100,
+                    worst: 94,
+                    raw,
+                    threshold: if mode == "missing" || id == 206 {
+                        None
+                    } else {
+                        Some(10)
+                    },
+                })
+                .collect();
+                self.health.insert(
+                    key.clone(),
+                    Health {
+                        at: "2026-12-16T00:33:34+03:00".into(),
+                        source: "ATA SMART · QA".into(),
+                        status: if mode == "missing" { "PARTIAL" } else { "OK" }.into(),
+                        hours: Some(hours.to_string()),
+                        temperature_c: Some(29.),
+                        power_cycles: Some("4256".into()),
+                        ata_attributes: attributes,
+                        errors: ["REALLOCATED", "PENDING", "UNCORRECTABLE", "INTERFACE_CRC"]
+                            .into_iter()
+                            .map(|n| {
+                                (
+                                    n.into(),
+                                    if mode == "critical" && n == "PENDING" {
+                                        "7"
+                                    } else {
+                                        "0"
+                                    }
+                                    .into(),
+                                )
+                            })
+                            .collect(),
+                        ..Health::default()
+                    },
+                );
+            }
+            self.intel.decimal = mode == "decimal";
+            self.tab = match mode {
+                "hdd" | "ssd" | "nvme" | "badge" => view::Tab::Overview,
+                "comparison" | "victoria" | "cdi" => view::Tab::Compare,
+                "history" => view::Tab::History,
+                "maintenance" => view::Tab::Maintenance,
+                "performance" => view::Tab::Performance,
+                _ => view::Tab::Smart,
+            };
+            if mode == "history" {
+                self.samples.seed_qa(&key);
+            }
+            if mode == "progress" {
+                self.intel.seed_progress(&d);
+            }
+            if self.tab == view::Tab::Compare {
+                let mut readings = Vec::new();
+                for (source, temp) in [("Victoria", "30"), ("CrystalDiskInfo", "29")] {
+                    let mut r = external::Reading {
+                        at: "2026-12-16T00:34:18+03:00".into(),
+                        source: source.into(),
+                        mode: "FIXTURE".into(),
+                        status: "MATCH_MODEL_SERIAL".into(),
+                        ..Default::default()
+                    };
+                    if mode == "victoria" && source == "Victoria" {
+                        r.status = "MANUAL_REQUIRED".into()
+                    } else if mode == "cdi" && source == "CrystalDiskInfo" {
+                        r.status = "EXE_MISSING".into()
+                    } else {
+                        r.metrics = self.health[&key].metrics();
+                        r.metrics.insert("°C".into(), temp.into());
+                    }
+                    readings.push(r)
+                }
+                self.intel.sources.insert(key, readings);
+            }
+            return;
+        }
+
         let hdd = matches!(stage, "hdd" | "running" | "result");
         let d = if hdd {
             disk(2, Media::Hdd, "SATA")
@@ -532,11 +758,11 @@ fn single_nvme_fixture_health(disk: &PhysicalDiskInfo) -> nvme_health::NvmeHealt
     page[4] = 10;
     page[5] = 5;
     for (offset, count) in [
-        (32, 10_000_000_u128),
-        (48, 40_000_000),
-        (112, 50),
-        (128, 15_000),
-        (144, 30),
+        (32, 10_273_358_u128),
+        (48, 41_256_266),
+        (112, 55),
+        (128, 15_724),
+        (144, 31),
     ] {
         page[offset..offset + 16].copy_from_slice(&count.to_le_bytes());
     }
@@ -545,7 +771,7 @@ fn single_nvme_fixture_health(disk: &PhysicalDiskInfo) -> nvme_health::NvmeHealt
         disk_index: disk.index,
         model: disk.model.clone(),
         bus_type: disk.bus_type.clone(),
-        captured_at: "2026-01-01T12:00:00+00:00".into(),
+        captured_at: "2026-12-07T22:52:00+03:00".into(),
         source: nvme_health::WINDOWS_API_SOURCE.into(),
         status: nvme_health::ProbeStatus::Ok,
         status_detail: None,
@@ -624,7 +850,7 @@ fn single_nvme_fixture_provider_failure_still_shows_one_nvme_in_b4_and_b5() {
     );
     assert_eq!(
         (h.read_bytes, h.written_bytes),
-        (Some(5_120_000_000_000), Some(20_480_000_000_000))
+        (Some(5_259_959_296_000), Some(21_123_208_192_000))
     );
     assert_eq!(
         (
@@ -632,7 +858,7 @@ fn single_nvme_fixture_provider_failure_still_shows_one_nvme_in_b4_and_b5() {
             h.power_cycles.as_deref(),
             h.unsafe_shutdowns.as_deref()
         ),
-        (Some("15000"), Some("50"), Some("30"))
+        (Some("15724"), Some("55"), Some("31"))
     );
     assert_eq!(
         nvme_health::wear_disagreement(&single_nvme_fixture_health(&single_nvme_fixture_device())),
@@ -787,4 +1013,270 @@ fn native_inventory_142_read_only() {
             .count(),
         now.elapsed().as_millis()
     );
+}
+
+#[test]
+#[ignore = "Explicit duration, headless egui windows with synthetic disk data"]
+fn intellistorage_soak() {
+    let path = std::env::var("WSD_149_SOAK").unwrap();
+    let span = std::env::var("WSD_149_SECS")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        .min(7200);
+    let ctx = egui::Context::default();
+    let start = Instant::now();
+    let mut window = Window::default();
+    window.seed_qa("main");
+    window.open = true;
+    let mut frames = 0;
+    let mut changes = 0;
+    while start.elapsed().as_secs() < span && !Path::new(&format!("{path}.finish")).exists() {
+        if frames % 15 == 0 {
+            let s = window.snapshot.as_ref().unwrap();
+            let d = &s.disks[changes % s.disks.len()];
+            window.select.choose_disk(d);
+            window.tab = if changes % 2 == 0 {
+                view::Tab::Smart
+            } else {
+                view::Tab::Overview
+            };
+            window.open = true;
+            changes += 1;
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1366., 768.),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {
+            window.show(&ctx, true, true, false);
+        });
+        out.textures_delta.clear();
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        std::hint::black_box(&primitives);
+        if frames % 15 == 12 {
+            window.open = false;
+        }
+        if frames % 100 == 0 {
+            eprintln!(
+                "elapsed={} frames={} cycles={} keys={} samples={}",
+                start.elapsed().as_secs(),
+                frames,
+                changes,
+                window.health.len(),
+                window.snapshot.as_ref().unwrap().disks.len()
+            );
+        }
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(165));
+    }
+    assert!(changes > 1);
+    eprintln!(
+        "elapsed={} frames={} cycles={}",
+        start.elapsed().as_secs(),
+        frames,
+        changes
+    );
+}
+
+#[test]
+fn storage149_identity_selection_rev_and_disconnect() {
+    let mut window = Window::default();
+    window.seed_qa("149-normal");
+    let mut d = window.selected_disk().unwrap().clone();
+    let rev = window.inventory_revision;
+    assert!(window.valid_result(&d, rev));
+    assert!(!window.valid_result(&d, rev + 1));
+    let mut other = d.clone();
+    other.index = 42;
+    other.key = Some("a".repeat(64));
+    other.serial = "OTHER-SERIAL".into();
+    assert_ne!(other.fingerprint(), d.fingerprint());
+    window.snapshot.as_mut().unwrap().disks.push(other.clone());
+    for _ in 0..30 {
+        window.choose(&other);
+        assert!(window.valid_result(&d, rev));
+        assert_eq!(window.tab, view::Tab::Smart);
+        window.choose(&d);
+    }
+    window
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .disks
+        .retain(|q| q.key != d.key);
+    assert!(!window.valid_result(&d, rev));
+    assert!(window.selected_disk().is_none());
+    d.bus = "USB".into();
+    d.serial.clear();
+    assert!(d.fingerprint().is_none());
+    assert!(!d.can_read_smart());
+}
+#[test]
+fn storage149_alarm_boundaries_media_and_crc() {
+    for (id, raw, level) in [
+        (9, 54081, 2),
+        (5, 1, 3),
+        (197, 1, 4),
+        (198, 4, 4),
+        (199, 1, 2),
+        (206, 99, 0),
+    ] {
+        let mut a = ata_smart::Attribute {
+            id,
+            raw,
+            current: 45,
+            worst: 42,
+            threshold: None,
+        };
+        assert_eq!(intelli::severity(&a), level);
+        a.threshold = Some(0);
+        assert_eq!(intelli::severity(&a), level);
+        a.threshold = Some(45);
+        assert_eq!(intelli::severity(&a), 4);
+    }
+    let mut w = Window::default();
+    w.seed_qa("149-critical");
+    let d = w.selected_disk().unwrap().clone();
+    assert!(w.risky(&d.physical()));
+    let h = unavailable_health("access");
+    assert!(!h.usable());
+    assert_eq!(h.level(), 0);
+    assert!(!h.metrics().contains_key("°C"));
+    let n = Health {
+        critical_warning: Some(1),
+        ..Health::default()
+    };
+    assert_eq!(n.level(), 4);
+}
+#[test]
+fn storage149_multiple_sources_only_exact_matches() {
+    let mut d = disk(4, Media::Hdd, "SATA");
+    d.model = "WDC Exact".into();
+    d.serial = "REF-A11".into();
+    let block = "Model : WDC Exact\n Serial Number : REF-A11\n Firmware : A11\n Temperature : 31 C\n Power On Hours : 54081 hours\n Power On Count : 4256 count\n-- S.M.A.R.T. --------------------------------------------------------------\nID Cur Wor Thr RawValues(6) Attribute Name\n05 100 100 __0 000000000001 Reallocated\nC5 100 100 __0 000000000002 Pending\n";
+    let report = format!(
+        "(01) WDC Exact\n{}\n(02) WDC Exact\n{block}",
+        block.replace("REF-A11", "OTHER")
+    );
+    let got = external::parse(&d, report.as_bytes(), false).unwrap();
+    assert_eq!(got.metrics["Hours"], "54081");
+    assert_eq!(got.metrics["PENDING"], "2");
+    assert_eq!(got.raw[&5], "1");
+    assert_eq!(got.mode, "COPY_EXIT");
+    assert!(!serde_json::to_string(&got).unwrap().contains("REF-A11"));
+    assert!(external::parse(&d, block.replace("REF-A11", "WRONG").as_bytes(), false).is_err());
+    assert!(external::parse(&d, block.repeat(2).as_bytes(), false).is_err());
+    assert!(external::parse(&d, b"Model: WDC Exact\nSerial Number: REF-A11\n", false).is_err());
+    let manual =
+        "Model: WDC Exact\nS/N: REF-A11\nID Current Worst Threshold Raw\n197 100 100 10 12\n";
+    let v = external::parse(&d, manual.as_bytes(), true).unwrap();
+    assert_eq!(v.metrics["PENDING"], "12");
+    assert_eq!(v.mode, "MANUAL");
+    assert_eq!(intelli::combined(&Health::default(), &[got, v]), 4);
+    assert_eq!(intelli::difference("°C", &["29", "30"]), 2);
+    assert_eq!(intelli::difference("PENDING", &["0", "2"]), 4);
+    assert_eq!(intelli::difference("Hours", &["11", "11"]), 1);
+}
+#[test]
+fn storage149_stale_or_nonlocal_manual_report_is_not_live() {
+    let mut d = disk(5, Media::Hdd, "SATA");
+    d.model = "Fixture".into();
+    let path = std::env::temp_dir().join(format!("wd149-report-{}.txt", std::process::id()));
+    let report = "Model: Fixture\nSerial Number: SYNTHETIC-SERIAL\nTemperature: 34 C\n";
+    let mut f = fs::File::create_new(&path).unwrap();
+    f.write_all(report.as_bytes()).unwrap();
+    drop(f);
+    assert!(
+        external::ingest(&d, &path, SystemTime::now() + Duration::from_secs(10), true).is_err()
+    );
+    fs::remove_file(path).unwrap();
+    assert!(
+        external::parse(
+            &d,
+            format!("Computer Name: NONLOCAL-WD149-CONTROL\n{report}").as_bytes(),
+            true
+        )
+        .is_err()
+    );
+}
+#[test]
+fn storage149_history_and_late_updates() {
+    let mut w = Window::default();
+    w.seed_qa("149-hdd");
+    let d = w.selected_disk().unwrap().clone();
+    let k = d.key.clone().unwrap();
+    let old = w.health[&k].clone();
+    w.remember_health(k.clone(), old.clone());
+    w.remember_health(k.clone(), unavailable_health("denied"));
+    assert_eq!(w.intel.previous[&k].hours, old.hours);
+    assert!(!w.health[&k].usable());
+    let n = Health {
+        errors: BTreeMap::from([("REALLOCATED".to_owned(), "3".to_owned())]),
+        ..old
+    };
+    w.health.insert(k.clone(), n);
+    w.samples.0.insert(k.clone(),vec![live::Point{at:"2026-11-30".into(),epoch:12,evidence:serde_json::json!({"source":w.health[&k].source,"errors":{"REALLOCATED":"1"}}),temperature_c:None,used_percent:None,written_bytes:None}]);
+    assert_eq!(w.rating(&d), 4);
+}
+
+#[test]
+fn storage150_samsung_860_field() {
+    let model = "Samsung SSD 860 EVO 250GB";
+    let n = ata_smart::host_writes(model, Some(18338893428)).unwrap();
+    assert_eq!(n, 18338893428 * 512);
+    let mut window = Window::default();
+    window.seed_qa("150-samsung");
+    let disk = window.selected_disk().unwrap();
+    let reading = &window.health[disk.key.as_ref().unwrap()];
+    assert_eq!(reading.written_bytes, Some(n));
+    assert_eq!(reading.vendor_wear, Some((177, 97)));
+    assert_eq!(reading.temperature_c, Some(33.));
+    assert_eq!(window.crc_delta(disk), None);
+    assert!(
+        window
+            .benchmark_hold(Some(&disk.physical()), true)
+            .is_none()
+    );
+    assert_eq!(window.rating(disk), 2);
+    window.seed_qa("149-critical");
+    assert!(
+        window
+            .benchmark_hold(Some(&window.selected_disk().unwrap().physical()), true)
+            .is_some()
+    );
+    assert_eq!(format!("{:.2}", n as f64 / 1.5e12), "6.26");
+    assert_eq!(
+        ata_smart::host_writes("Samsung SSD 860 EVO 500GB", Some(12)),
+        None
+    );
+    assert_eq!(ata_smart::host_writes(model, Some(u64::MAX)), None);
+    for id in [177, 179, 181, 182, 183, 190, 195, 235, 241] {
+        assert!(ata_smart::samsung_name(id, true).is_some());
+    }
+    assert!(ata_smart::crc_message(3, None, true).contains("неизвестна"));
+    assert!(ata_smart::crc_message(3, Some(0), true).contains("нет"));
+    assert!(ata_smart::crc_message(4, Some(1), true).contains("подключение"));
+}
+#[test]
+#[ignore = "Read-only official CrystalDiskInfo /CopyExit in disposable directory"]
+fn storage150_native_cdi() {
+    let s = inventory().unwrap();
+    let d = s
+        .disks
+        .iter()
+        .find(|d| d.can_read_smart() && d.fingerprint().is_some())
+        .expect("no physical disk");
+    let r = external::collect(d, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    eprintln!(
+        "CDI {} metrics={} attributes={}",
+        r.status,
+        r.metrics.len(),
+        r.raw.len()
+    );
+    assert_eq!(r.status, "MATCH_MODEL_SERIAL");
+    assert!(!r.raw.is_empty());
 }

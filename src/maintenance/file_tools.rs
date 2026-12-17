@@ -117,7 +117,7 @@ impl Filter {
             || crate::ssd_history::now_unix().saturating_sub(object.dates().1)
                 >= u64::from(self.age_days) * 86400;
         age_ok
-            && object.size() >= u64::from(self.minimum_mib) * 1024 * 1024
+            && object.size() >= u64::from(self.minimum_mib) * 1_000_000
             && (self.category == Category::All || self.category == Category::for_path(&object.path))
             && (self.extension.trim().is_empty()
                 || object.path.extension().is_some_and(|ext| {
@@ -521,7 +521,7 @@ impl Tools {
                         .add(
                             egui::DragValue::new(&mut self.filter.minimum_mib)
                                 .prefix(tr(ru, "Минимум ", "Minimum "))
-                                .suffix(" MiB"),
+                                .suffix(" MB"),
                         )
                         .changed();
                     changed |= ui

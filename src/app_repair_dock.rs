@@ -106,7 +106,7 @@ impl RepairCenterState {
             | CenterOp::UpdateDeepCleanup
             | CenterOp::UpdateRepair => Some(RepairDetail::Update),
             CenterOp::ComponentAnalysis | CenterOp::ComponentCleanup => {
-                Some(RepairDetail::ComponentStore)
+                Some(RepairDetail::Stabilization)
             }
             CenterOp::ComponentResetBase | CenterOp::StabilizationCheck => {
                 Some(RepairDetail::Stabilization)
@@ -202,7 +202,7 @@ impl WinStateDiagApp {
             .filter(|op| **op != CenterOp::VolumeInventory)
         {
             use crate::repair_center::OperationProgress;
-            let OperationProgress { phase, percent } = self
+            let OperationProgress { ref phase, percent, idle, ref watch, stage_seconds } = self
                 .repair_center
                 .progress
                 .lock()
@@ -225,6 +225,7 @@ impl WinStateDiagApp {
                 format!("{label} · {}", self.repair_center.target)
             };
             dock.phase = match (op, phase.as_str()) {
+                (_, "SCAN_HEALTH")=>"DISM · ScanHealth",(_, "VERIFY_SFC")=>"SFC · VerifyOnly",(_, "ANALYZE_STORE")=>"WinSxS · AnalyzeComponentStore",
                 (_, "VERIFY") => tr("Проверка результата", "Verifying result"),
                 (_, "SEARCH") => tr("Поиск обновлений", "Searching for updates"),
                 (CenterOp::CheckVolume(_), "TOOL") => {
@@ -240,6 +241,10 @@ impl WinStateDiagApp {
                 ),
             }
             .into();
+            if !watch.is_empty(){
+                dock.phase.push_str(&format!(" · {stage_seconds}s · {} {idle}s",tr("активность","last activity")));
+                if matches!(watch.as_str(),"TIMEOUT"|"EXTENDED_WAIT"|"SILENT"){dock.phase.push_str(tr(" · ожидание процесса"," · waiting for process"));}
+            }
         } else if let Some((_, plan)) = self.repair_ui.active.as_ref() {
             let progress = self
                 .repair_ui
@@ -742,6 +747,16 @@ impl WinStateDiagApp {
 }
 
 fn read_dock_log(dir: &Path) -> Vec<String> {
+    if let Ok(data)=std::fs::read_to_string(dir.join("stages.jsonl")) {
+        let mut lines=Vec::new();
+        for v in data.lines().filter_map(|line|serde_json::from_str::<serde_json::Value>(line).ok()){
+            let status=v["State"].as_str().unwrap_or("");
+            if matches!(status,"ACTIVE"|"SILENT"){continue;}
+            let line=format!("{} · {} · {}",v["Stage"].as_str().unwrap_or(""),status,v["ExitCode"].as_i64().map(|x|format!("exit {x}")).unwrap_or_default());
+            if lines.last()!=Some(&line){lines.push(line)}
+        }
+        return lines
+    }
     use std::io::{Read, Seek, SeekFrom};
     let newest = std::fs::read_dir(dir)
         .into_iter()
@@ -778,10 +793,10 @@ fn read_dock_log(dir: &Path) -> Vec<String> {
     }
     let output = crate::repair::decode(&data);
     let mut lines: Vec<_> = output
-        .lines()
+        .split(['\r','\n'])
         .rev()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.contains('%') && !l.starts_with("WSD_REPAIR_PROGRESS"))
         .take(18)
         .map(|l| l.chars().take(350).collect())
         .collect();

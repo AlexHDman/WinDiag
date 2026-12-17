@@ -177,6 +177,29 @@ pub(crate) fn draw_tabs_at(
             );
         }
         satin::surface(p, rect, 9, colors);
+        if page == Page::Hardware {
+            let n = vm.drives.rows.iter().filter(|d| d.alert >= 2).count();
+            if n > 0 {
+                let at = rect.right_top() + egui::vec2(-12., 12.);
+                let worst = vm.drives.rows.iter().map(|r| r.alert).max().unwrap_or(0);
+                p.circle_filled(
+                    at,
+                    9.,
+                    match worst {
+                        4 => Color32::from_rgb(255, 93, 92),
+                        3 => Color32::from_rgb(255, 151, 75),
+                        _ => satin::GOLD,
+                    },
+                );
+                p.text(
+                    at,
+                    egui::Align2::CENTER_CENTER,
+                    n.to_string(),
+                    egui::FontId::proportional(12.),
+                    Color32::BLACK,
+                );
+            }
+        }
         let digit_slot = (rect.width() * 0.16).clamp(22., 43.);
         let digit_x = rect.left() + digit_slot;
         satin::label(
@@ -326,7 +349,11 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
     for (k, (x, h)) in cols
         .iter()
         .zip([
-            "№",
+            if vm.lang == crate::i18n::Language::Ru {
+                "№"
+            } else {
+                "No."
+            },
             d.stages_col_stage,
             d.stages_col_exec,
             d.stages_col_result,
@@ -435,7 +462,18 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
                 egui::pos2(cols[2], row_rect.center().y + 9.0),
                 vec2(cols[3] - cols[2] - 16.0, 4.0),
             );
-            if let Some(fraction) = row.fraction {
+            ui.interact(
+                Rect::from_min_max(
+                    egui::pos2(cols[2], row_rect.top()),
+                    egui::pos2(cols[3], row_rect.bottom()),
+                ),
+                ui.id().with(("a9_progress_tip", i)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(&row.full_label);
+            if vm.animate {
+                super::spectrum::paint(ui, bar, row.fraction, c::BLUE_STAGE);
+            } else if let Some(fraction) = row.fraction {
                 paint::progress_bar(
                     &p,
                     bar,
@@ -444,8 +482,6 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
                     c::BLUE_STAGE,
                     None,
                 );
-            } else if vm.animate {
-                super::spectrum::paint(ui, bar, None, c::BLUE_STAGE);
             } else {
                 paint::progress_bar(&p, bar, paint::BAR_STAGE, None, c::BLUE_STAGE, None);
             }
@@ -550,7 +586,7 @@ pub fn draw_stages_table(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut V
             egui::pos2(rect.right() - 92.0, row_rect.top() + 6.0),
             vec2(72.0, pitch - 16.0),
         );
-        let enabled = row.result.is_some();
+        let enabled = row.result.is_some() || (row.active && (11..=13).contains(&row.number));
         if paint::button(
             ui,
             btn,
@@ -591,9 +627,9 @@ pub fn stage_table_columns(x0: f32) -> [f32; 6] {
     [
         x0,
         x0 + 34.0,
-        x0 + 240.0,
+        x0 + 222.0,
         x0 + 350.0,
-        x0 + 440.0,
+        x0 + 410.0,
         x0 + 606.0,
     ]
 }
@@ -1092,6 +1128,33 @@ fn journal_menu(ui: &mut Ui, vm: &DashboardVm, actions: &mut Vec<Action>) {
     let ru = vm.lang == i18n::Language::Ru;
     for (title, action, enabled) in [
         (d.journal_open_button, Action::OpenJournal, true),
+        (
+            if ru {
+                "Обезличенная сводка ZIP (только счётчики)"
+            } else {
+                "Private ZIP summary (counts only)"
+            },
+            Action::ShareCounts,
+            vm.session_zip_ready && !vm.session_zip_busy,
+        ),
+        (
+            if ru {
+                "Открыть AI.md"
+            } else {
+                "Open AI.md"
+            },
+            Action::SnapshotMarkdown,
+            vm.markdown_ready && !vm.session_zip_busy,
+        ),
+        (
+            if ru {
+                "Сохранить AI.md…"
+            } else {
+                "Save AI.md…"
+            },
+            Action::SaveMarkdown,
+            vm.markdown_ready && !vm.session_zip_busy,
+        ),
         (d.journal_clear_button, Action::ClearLog, true),
         (
             if ru {
@@ -1137,20 +1200,20 @@ pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mu
     let ru = vm.lang == i18n::Language::Ru;
     let controls = [
         (
-            "ИИ",
-            "AI",
-            "Сохранить технический ZIP с первичными данными диагностики",
-            "Save a technical ZIP with original diagnostic evidence",
-            Action::ExportReportZip,
-            vm.session_zip_ready,
-            ReportAction::Ai,
+            "Постер 1",
+            "Poster 1",
+            "Светлый постер",
+            "Light poster",
+            Action::CreatePoster(true),
+            !vm.session_zip_busy,
+            ReportAction::Poster,
         ),
         (
-            "Постер",
-            "Poster",
-            "Создать наглядный отчёт для клиента",
-            "Create a visual report for the customer",
-            Action::CreatePoster,
+            "Постер 2",
+            "Poster 2",
+            "Тёмный постер",
+            "Dark poster",
+            Action::CreatePoster(false),
             !vm.session_zip_busy,
             ReportAction::Poster,
         ),
@@ -1160,34 +1223,16 @@ pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mu
             "Открыть папку отчётов",
             "Open the reports folder",
             Action::OpenFolder,
-            done || vm.markdown_ready,
+            true,
             ReportAction::Folder,
         ),
         (
-            ".md",
-            ".md",
-            "Сохранить единый инженерный отчёт для анализа в ИИ",
-            "Save the complete engineering report for AI analysis",
-            Action::SnapshotMarkdown,
-            vm.markdown_ready && !vm.session_zip_busy,
-            ReportAction::Markdown,
-        ),
-        (
-            "Копия",
-            "Copy",
-            "Сохранить копию снимка Markdown",
-            "Save a copy of the Markdown snapshot",
-            Action::SaveMarkdown,
-            vm.markdown_ready && !vm.session_zip_busy,
-            ReportAction::Copy,
-        ),
-        (
             "ZIP",
             "ZIP",
-            "Экспортировать оригиналы в ZIP",
-            "Export original evidence as ZIP",
+            "Сохранить AI.md и Evidence.json",
+            "Save AI.md and Evidence.json",
             Action::ExportReportZip,
-            vm.session_zip_ready || done && !vm.markdown_ready && !vm.session_zip_busy,
+            !vm.session_zip_busy && (vm.session_zip_ready || done && !vm.markdown_ready),
             ReportAction::Zip,
         ),
     ];
@@ -1231,6 +1276,11 @@ pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mu
         let title = if ru { rus } else { eng };
         let width = widths[i] + padding;
         let slot = Rect::from_min_size(pos2(x, y), vec2(width, BUTTON_HEIGHT));
+        #[cfg(feature = "development")]
+        if ready && matches!(action, Action::ExportReportZip) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("qa-zip"), slot.center()));
+        }
         #[cfg(test)]
         if trace {
             ui.ctx()
@@ -1258,7 +1308,7 @@ pub fn draw_journal_compact(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mu
         if response.clicked() {
             actions.push(action);
         }
-        if i == 0 {
+        if i == 2 {
             response.context_menu(|ui| journal_menu(ui, vm, actions));
         }
         x += width + gap;

@@ -634,6 +634,12 @@ fn installer_states_success_failure_and_redetection() {
         version: "10.0.1.2".into(),
     };
     app.accept_install_msg(InstallMsg::Verified(proof.clone()));
+    assert!(
+        matches!(app.crash.install, InstallState::Failed(_)),
+        "SDK CDB alone must not prove package installation"
+    );
+    crate::dump_manager::analyzer::sample_package(true);
+    app.accept_install_msg(InstallMsg::Verified(proof.clone()));
     assert_eq!(app.crash.install, InstallState::Succeeded);
     assert_eq!(app.crash_vm().analyzer, Button::Ready);
     assert_eq!(app.dump_manager.analyzer_check(), Some(&proof));

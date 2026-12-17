@@ -6,6 +6,8 @@ pub(crate) enum Tab {
     #[default]
     Overview,
     Smart,
+    Compare,
+    Performance,
     Writes,
     History,
     Maintenance,
@@ -31,10 +33,7 @@ fn date(raw: &str, ru: bool) -> String {
 }
 
 fn rate(v: Option<f64>, ru: bool) -> String {
-    v.map_or_else(
-        || unknown(ru).into(),
-        |v| format!("{:.2} {}", v / 1048576., tr(ru, "МиБ/с", "MiB/s")),
-    )
+    v.map_or_else(|| unknown(ru).into(), |v| crate::measure::rate(v, ru))
 }
 
 fn graph(ui: &mut Ui, values: &[Option<f64>], color: Color32) {
@@ -128,7 +127,15 @@ impl Window {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         use crate::ui::dialog;
-        let size = dialog::fit(ctx.content_rect(), vec2(1040., 652.));
+        self.intel.opened.get_or_insert_with(SystemTime::now);
+        let size = dialog::fit(
+            ctx.content_rect(),
+            if self.intel.expanded {
+                ctx.content_rect().size() - vec2(24., 24.)
+            } else {
+                vec2(1160., 740.)
+            },
+        );
         let light = self.light || ctx.theme() == egui::Theme::Light;
         let modal =
             dialog::modal(ctx, egui::Id::new("drive_optimization"), size, light).show(ctx, |ui| {
@@ -157,18 +164,28 @@ impl Window {
                 {
                     self.refresh(true);
                 }
+                if ui
+                    .put(
+                        Rect::from_min_size(refresh.left_top() - vec2(42., 0.), vec2(36., 34.)),
+                        egui::Button::new(if self.intel.expanded { "−" } else { "+" }),
+                    )
+                    .on_hover_text(tr(ru, "Изменить размер", "Resize"))
+                    .clicked()
+                {
+                    self.intel.expanded = !self.intel.expanded
+                }
                 let mut title = dialog::region(
                     ui,
                     "drive_header",
-                    Rect::from_min_max(head.min, pos2(refresh.left() - 7., head.bottom())),
+                    Rect::from_min_max(head.min, pos2(refresh.left() - 49., head.bottom())),
                 );
                 title.add(
                     egui::Label::new(
                         RichText::new(if rect.width() >= 740. {
                             tr(
                                 ru,
-                                "Накопители · Состояние и обслуживание",
-                                "Drives · Health and maintenance",
+                                "IntelliStorage 3.0 · Накопители",
+                                "IntelliStorage 3.0 · Drives",
                             )
                         } else {
                             tr(ru, "Состояние и обслуживание", "Health and maintenance")
@@ -282,6 +299,26 @@ impl Window {
                 };
                 card.bottom = card.top;
             }
+            let rank = self.rating(disk);
+            if rank >= 2 {
+                let pulse = if ui.input(|i| i.focused)
+                    && ui.style().animation_time > 0.0
+                    && motion_allowed()
+                    && !picked
+                    && disk
+                        .key
+                        .as_ref()
+                        .and_then(|k| self.intel.acknowledged.get(k))
+                        .copied()
+                        != Some(rank)
+                {
+                    ui.ctx().request_repaint_after(Duration::from_millis(130));
+                    0.82 + 0.16 * ui.input(|i| (i.time * 2.).sin() as f32)
+                } else {
+                    1.
+                };
+                card.border = grade(rank, ru).1.gamma_multiply(pulse);
+            }
             satin::surface(ui.painter(), rect, 9, card);
             let icon = if disk.bus == "NVMe" {
                 satin::Icon::Chip
@@ -293,7 +330,11 @@ impl Window {
             icon.draw(
                 ui.painter(),
                 Rect::from_min_size(rect.min + vec2(8., 9.), vec2(22., 22.)),
-                satin::INFO,
+                if rank >= 2 {
+                    grade(rank, ru).1
+                } else {
+                    satin::INFO
+                },
             );
             let h = disk.key.as_ref().and_then(|key| self.health.get(key));
             let letters = s
@@ -316,7 +357,9 @@ impl Window {
             let temp = h
                 .and_then(|h| h.temperature_c)
                 .map_or("—".into(), |v| format!("{v:.0} °C"));
-            let status = if h.is_some_and(|h| h.critical) {
+            let status = if rank >= 2 {
+                grade(rank, ru).0
+            } else if h.is_some_and(|h| h.critical) {
                 tr(ru, "Внимание", "Attention")
             } else if h.is_some_and(|h| h.status == "OK") {
                 "OK"
@@ -360,13 +403,9 @@ impl Window {
         elevated: bool,
         other_work: bool,
     ) {
-        egui::ScrollArea::vertical()
-            .id_salt(("drive_detail", &self.select.disk_key))
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.details(ui, ru, elevated, other_work));
+        ui.set_max_height(height);
+        self.details(ui, ru, elevated, other_work);
     }
-
     fn details(&mut self, ui: &mut Ui, ru: bool, elevated: bool, other_work: bool) {
         if let Some(m) = self.notice.as_deref().or(self.inventory_error.as_deref()) {
             ui.label(error_text(m, ru));
@@ -407,18 +446,56 @@ impl Window {
             }
             return;
         };
-        ui.heading(&d.model);
-        fact(
-            ui,
+        let rank = self.rating(&d);
+        if let Some(k) = &d.key {
+            self.intel.acknowledged.insert(k.clone(), rank);
+        }
+        let (status, color) = grade(rank, ru);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(format!("#{} · {}", d.index, d.model));
+            ui.colored_label(color, RichText::new(status).strong())
+                .on_hover_text(advice(rank, ru));
+        });
+        let h = d.key.as_ref().and_then(|k| self.health.get(k));
+        let serial = d
+            .serial
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        let line = format!(
+            "{} · {} · {} · FW {} · S/N …{} · SMART {} · {} · {} h",
             media(d.media, ru),
-            format!(
-                "{} · {} · {} {}",
-                d.bus,
-                size(Some(d.size), ru),
-                tr(ru, "Диск", "Disk"),
-                d.index
-            ),
+            d.bus,
+            size(Some(d.size), ru),
+            if d.firmware.is_empty() {
+                "—"
+            } else {
+                &d.firmware
+            },
+            if serial.is_empty() { "—" } else { &serial },
+            h.map_or("—", |v| v.status.as_str()),
+            h.and_then(|h| h.temperature_c)
+                .map_or("—".into(), |v| format!("{v:.0} °C")),
+            h.and_then(|h| h.hours.as_deref()).unwrap_or("—")
         );
+        ui.label(line)
+            .on_hover_text(format!("{} · {}", d.model, d.serial));
+        if rank >= 2 {
+            if let Some(crc) = h
+                .and_then(|v| v.errors.get("INTERFACE_CRC"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0 && rank == 2)
+            {
+                ui.colored_label(color, ata_smart::crc_message(crc, self.crc_delta(&d), ru));
+            } else {
+                ui.colored_label(color, advice(rank, ru));
+            }
+        }
+        self.storage_toolbar(ui, &d, ru, other_work);
         let s = self.snapshot.as_ref().unwrap();
         let mut selected = None;
         ui.horizontal_wrapped(|ui| {
@@ -458,6 +535,11 @@ impl Window {
             for (t, label) in [
                 (Tab::Overview, tr(ru, "Обзор", "Overview")),
                 (Tab::Smart, "SMART"),
+                (Tab::Compare, tr(ru, "Сравнение", "Comparison")),
+                (
+                    Tab::Performance,
+                    tr(ru, "Производительность", "Performance"),
+                ),
                 (Tab::Writes, tr(ru, "Запись", "Writes")),
                 (Tab::History, tr(ru, "История", "History")),
                 (Tab::Maintenance, tr(ru, "Обслуживание", "Maintenance")),
@@ -466,25 +548,48 @@ impl Window {
             }
         });
         ui.separator();
-        match self.tab {
+        if self.tab == Tab::Smart
+            && d.key
+                .as_ref()
+                .and_then(|k| self.health.get(k))
+                .is_some_and(|h| !h.ata_attributes.is_empty())
+        {
+            self.smart_details(ui, &d, ru);
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt(("detail",d.index,self.tab as u8)).max_height(ui.available_height()).auto_shrink([false,false]).show(ui,|ui| match self.tab {
+            Tab::Compare=>self.comparison(ui,&d,ru,other_work),
+            Tab::Performance=>{
+                ui.strong(&d.model);
+                if let Some(text)=self.intel.performance.get(&physical_disk_identity(&d.physical())){ui.label(text);}else{ui.label(unknown(ru));}
+                ui.label(tr(ru,"Короткий замер B5 не определяет устойчивую скорость. Запуск отдельно в B5.","A short B5 sample does not establish sustained speed. Start separately in B5."));
+                let enabled=rank<3&&!other_work&&d.fingerprint().is_some()&&self.benchmark_candidates().unwrap_or_default().iter().any(|c|c.disk.index==d.index&&crate::storage_topology::benchmark_target_dir(c).is_ok());
+                if ui.add_enabled(enabled,egui::Button::new(tr(ru,"Выбрать в B5","Select in B5"))).clicked(){self.intel.target=Some(d.physical());}
+            }
             Tab::Overview => self.overview(ui, &d, ru),
             Tab::Smart => self.smart_details(ui, &d, ru),
             Tab::Writes => self.write_details(ui, &d, ru, other_work),
             Tab::History => self.history_details(ui, &d, ru),
             Tab::Maintenance => self.maintenance(ui, &d, ru, elevated, other_work),
-        }
+        });
     }
 
     fn overview(&self, ui: &mut Ui, d: &Disk, ru: bool) {
         let h = d.key.as_ref().and_then(|k| self.health.get(k));
         let v = self.selected_volume().cloned();
-        let critical = h.is_some_and(|h| h.critical) || d.health_state == "Unhealthy";
+        let critical = self.rating(d) >= 3;
         let scans = ["REALLOCATED", "PENDING", "UNCORRECTABLE", "INTERFACE_CRC"];
         ui.strong(if critical {
             tr(
                 ru,
                 "Сначала резервная копия и диагностика.",
                 "Back up and diagnose the drive first.",
+            )
+        } else if self.rating(d) == 2 {
+            tr(
+                ru,
+                "Рекомендована дополнительная проверка SMART.",
+                "Additional SMART inspection recommended.",
             )
         } else if d.media == Media::Hdd
             && h.is_some_and(|x| {
@@ -675,8 +780,24 @@ impl Window {
     }
 
     fn smart_details(&mut self, ui: &mut Ui, d: &Disk, ru: bool) {
-        let h = d.key.as_ref().and_then(|k| self.health.get(k));
-        let Some(h) = h else {
+        let current = d.key.as_ref().and_then(|k| self.health.get(k));
+        let previous = d.key.as_ref().and_then(|k| self.intel.previous.get(k));
+        if !current.is_some_and(Health::usable) && previous.is_some() {
+            ui.colored_label(
+                satin::GOLD,
+                tr(
+                    ru,
+                    "Предыдущее чтение · текущих данных нет",
+                    "Previous reading · current data unavailable",
+                ),
+            );
+        }
+        let Some(h) = current
+            .filter(|h| h.usable())
+            .or(previous)
+            .or(current)
+            .cloned()
+        else {
             ui.label(unknown(ru));
             return;
         };
@@ -686,64 +807,58 @@ impl Window {
             format!("{} · {}", h.source, date(&h.at, ru)),
         );
         if h.status != "OK" {
-            ui.label(if h.status == "ACCESS_DENIED" {
-                tr(
-                    ru,
-                    "Отказано в доступе. Используйте права администратора и обновите данные.",
-                    "Access denied. Use administrator rights and refresh.",
-                )
-            } else {
-                tr(ru, "Данные SMART недоступны.", "SMART data unavailable.")
-            });
+            ui.weak(format!(
+                "{} · {}",
+                h.status,
+                h.detail.as_deref().unwrap_or("—")
+            ));
         }
         if !h.ata_attributes.is_empty() {
-            egui::ScrollArea::horizontal()
-                .id_salt("ata_smart_columns")
-                .show(ui, |ui| {
-                    egui::Grid::new("ata_smart_attributes")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for title in [
-                                tr(ru, "Атрибут", "Attribute"),
-                                tr(ru, "Значение", "Value"),
-                                tr(ru, "Порог", "Threshold"),
-                                "RAW",
-                                tr(ru, "Состояние", "Status"),
-                            ] {
-                                ui.strong(title);
-                            }
-                            ui.end_row();
-                            for attr in &h.ata_attributes {
-                                ui.label(format!(
-                                    "{} · {}",
-                                    attr.id,
-                                    crate::ata_smart::attribute_name(attr.id)
-                                ));
-                                ui.label(attr.current.to_string());
-                                ui.label(attr.threshold.map_or("—".into(), |n| n.to_string()));
-                                ui.label(format!("0x{:012X}", attr.raw));
-                                if attr.failing() {
-                                    ui.colored_label(
-                                        satin::GOLD,
-                                        tr(ru, "Достигнут порог", "Threshold reached"),
-                                    );
-                                } else {
-                                    ui.label(if attr.threshold.is_some_and(|n| n > 0) {
-                                        tr(ru, "Выше порога", "Above threshold")
-                                    } else {
-                                        tr(ru, "Нет порога", "Threshold unavailable")
-                                    });
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-            ui.weak(tr(
-                ru,
-                "Значение и порог нормализованы. RAW сохраняет код производителя.",
-                "Value and threshold are normalized. RAW preserves the vendor encoding.",
-            ));
+            let samsung = ata_smart::evo250(&d.model);
+            if samsung {
+                if let Some(bytes) = h.written_bytes {
+                    let tb = bytes as f64 / 1e12;
+                    ui.label(format!(
+                        "{tb:.2} TB · {:.2}% / 150 TBW · {}",
+                        tb / 1.5,
+                        tr(
+                            ru,
+                            "гарантийный ориентир, не остаток ресурса",
+                            "warranty reference, not remaining life"
+                        )
+                    ));
+                }
+                if let Some(a) = h.ata_attributes.iter().find(|v| v.id == 177) {
+                    ui.label(format!(
+                        "177 · {} {} · RAW {}",
+                        tr(ru, "норм.", "normalized"),
+                        a.current,
+                        a.raw
+                    ));
+                }
+            }
+            if let Some(n) = h
+                .errors
+                .get("INTERFACE_CRC")
+                .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0 && self.rating(d) != 2)
+            {
+                ui.label(ata_smart::crc_message(n, self.crc_delta(d), ru));
+            }
+            self.ata_table(ui, &h, ru, samsung);
         } else if let Some(warning) = h.critical_warning {
+            ui.collapsing(
+                tr(
+                    ru,
+                    "Команды, время и термодатчики",
+                    "Commands, time and thermal sensors",
+                ),
+                |ui| {
+                    for (k, v) in &h.counters {
+                        fact(ui, k, v);
+                    }
+                },
+            );
             let known = |value: Option<String>| value.unwrap_or_else(|| "—".into());
             let mut rows = vec![
                 (
@@ -966,7 +1081,7 @@ impl Window {
         }
         let t = &self.monitor.totals;
         if t.disk_series.len() > 1 {
-            ui.strong(tr(ru, "Активность диска · МиБ/с", "Disk activity · MiB/s"));
+            ui.strong(tr(ru, "Активность диска · MB/s", "Disk activity · MB/s"));
             graph(
                 ui,
                 &t.disk_series.iter().copied().collect::<Vec<_>>(),
@@ -1035,6 +1150,35 @@ impl Window {
     }
 
     fn history_details(&self, ui: &mut Ui, d: &Disk, ru: bool) {
+        if let Some(key) = &d.key {
+            let points = self.samples.points(key);
+            for w in points.windows(2).take(3) {
+                if w[0].evidence["source"] != w[1].evidence["source"] {
+                    continue;
+                }
+                if let Some(errors) = w[0].evidence["errors"].as_object() {
+                    for (k, v) in errors {
+                        if let (Some(n), Some(o)) = (
+                            v.as_str().and_then(|x| x.parse::<u128>().ok()),
+                            w[1].evidence["errors"][k]
+                                .as_str()
+                                .and_then(|x| x.parse::<u128>().ok()),
+                        ) && n != o
+                        {
+                            ui.label(format!(
+                                "{} · {} · {}",
+                                w[0].at,
+                                counter_name(k, ru),
+                                n.checked_sub(o).map_or_else(
+                                    || tr(ru, "Сброс счётчика", "Counter reset").into(),
+                                    |n| format!("+{n}")
+                                )
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let Some(key) = &d.key else { return };
         let p = self.samples.points(key);
         if let [new, old, ..] = p {
@@ -1044,8 +1188,8 @@ impl Window {
                     tr(ru, "Оценка среднего за сутки", "Estimated daily average"),
                     format!(
                         "{:.2} {} · {} {}",
-                        daily / 1073741824.,
-                        tr(ru, "ГиБ/сут по интервалу", "GiB/day from an interval of"),
+                        daily / 1e9,
+                        tr(ru, "GB/сут по интервалу", "GB/day from an interval of"),
                         new.epoch - old.epoch,
                         tr(ru, "с", "s")
                     ),
@@ -1201,16 +1345,650 @@ impl Window {
                 }
             });
         } else {
-            ui.label(if self.monitor.running() {
-                tr(
-                    ru,
-                    "Идёт наблюдение за записью",
-                    "Write monitoring is active",
+            let state = if self.monitor.running() {
+                tr(ru, "Идёт наблюдение за записью", "Write monitoring active").to_string()
+            } else if let Some(j) = &self.intel.job {
+                format!(
+                    "{} · {}/9 · {:.1} s",
+                    j.name,
+                    j.stage,
+                    j.timer.elapsed().as_secs_f32()
                 )
+            } else if let Some(d) = self.selected_disk() {
+                if let Some(h) = d.key.as_ref().and_then(|k| self.health.get(k)) {
+                    let label = if !h.usable() {
+                        tr(ru, "Источник недоступен", "Source unavailable")
+                    } else if !h.ata_attributes.is_empty()
+                        && h.ata_attributes.iter().all(|a| a.threshold.is_none())
+                    {
+                        tr(ru, "Пороги недоступны", "Thresholds unavailable")
+                    } else {
+                        tr(ru, "SMART обновлён", "SMART updated")
+                    };
+                    format!("{label} · {} · {}", date(&h.at, ru), h.source)
+                } else {
+                    tr(ru, "Ожидание SMART", "Waiting for SMART").into()
+                }
             } else {
-                tr(ru, "Операция не запущена", "No operation started")
-            });
+                tr(ru, "Ожидание выбора накопителя", "Select a drive").into()
+            };
+            ui.label(state);
         }
         false
+    }
+}
+
+use super::super::intelli::{Mode, difference, severity};
+fn grade(v: u8, ru: bool) -> (&'static str, Color32) {
+    match v {
+        4 => (
+            tr(ru, "Критично", "Critical"),
+            Color32::from_rgb(249, 90, 97),
+        ),
+        3 => (
+            tr(ru, "Проверить", "Inspect"),
+            Color32::from_rgb(255, 157, 64),
+        ),
+        2 => (tr(ru, "Внимание", "Attention"), satin::GOLD),
+        1 => (tr(ru, "Норма", "Normal"), Color32::from_rgb(38, 191, 129)),
+        _ => (tr(ru, "Нет оценки", "Unrated"), Color32::GRAY),
+    }
+}
+fn attribute(id: u8, ru: bool) -> &'static str {
+    if !ru {
+        return if ata_smart::attribute_name(id).is_empty() {
+            "Vendor attribute"
+        } else {
+            ata_smart::attribute_name(id)
+        };
+    }
+    match id {
+        1 => "Ошибки чтения",
+        3 => "Время раскрутки",
+        4 => "Запуски и остановки",
+        5 => "Переназначенные сектора",
+        7 => "Ошибки позиционирования",
+        9 => "Наработка",
+        10 => "Повторные раскрутки",
+        12 => "Циклы питания",
+        187 => "Неисправимые ошибки команд",
+        188 => "Тайм-ауты команд",
+        192 => "Аварийные отключения",
+        193 => "Циклы парковки головок",
+        194 => "Температура",
+        196 => "События переназначения",
+        197 => "Нестабильные сектора",
+        198 => "Неисправимые сектора",
+        199 => "Ошибки интерфейса UDMA CRC",
+        _ => "Атрибут производителя",
+    }
+}
+fn advice(rating: u8, ru: bool) -> &'static str {
+    match rating {
+        4 => tr(
+            ru,
+            "Сохраните данные. Избегайте нагрузки до проверки носителя.",
+            "Protect data first. Avoid load pending investigation.",
+        ),
+        3 => tr(
+            ru,
+            "Сверьте источники, проверьте резервную копию и динамику ошибок.",
+            "Compare sources and verify backup and error trends.",
+        ),
+        2 => tr(
+            ru,
+            "Проверьте резервную копию и наблюдайте динамику SMART. Возраст сам по себе не означает отказ.",
+            "Verify backup and monitor SMART. Age alone does not imply failure.",
+        ),
+        1 => tr(
+            ru,
+            "По доступным показателям срочных действий нет.",
+            "No urgent action on available evidence.",
+        ),
+        _ => tr(
+            ru,
+            "Данных недостаточно. Обновите SMART или сравните источники.",
+            "Insufficient evidence. Refresh SMART or compare sources.",
+        ),
+    }
+}
+impl Window {
+    fn ata_table(&mut self, ui: &mut Ui, h: &Health, ru: bool, samsung: bool) {
+        let attr = |id, lang| {
+            if samsung {
+                ata_smart::samsung_name(id, lang).unwrap_or_else(|| attribute(id, lang))
+            } else {
+                attribute(id, lang)
+            }
+        };
+        let mut rows = h.ata_attributes.iter().collect::<Vec<_>>();
+        let i = &mut self.intel;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut i.decimal, false, "HEX");
+            ui.selectable_value(&mut i.decimal, true, "DEC");
+            let current = rows.iter().find(|a| Some(a.id) == i.selected);
+            let text = |a: &ata_smart::Attribute| {
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    a.id,
+                    attr(a.id, ru),
+                    a.current,
+                    a.worst,
+                    a.threshold.map_or("—".into(), |t| t.to_string()),
+                    a.raw,
+                    grade(severity(a), ru).0
+                )
+            };
+            if ui
+                .button(tr(ru, "Копировать таблицу", "Copy table"))
+                .clicked()
+            {
+                ui.ctx()
+                    .copy_text(rows.iter().map(|a| text(a)).collect::<Vec<_>>().join("\n"))
+            }
+            if let Some(a) = current {
+                if ui.button(tr(ru, "Строку", "Copy row")).clicked() {
+                    ui.ctx().copy_text(text(a))
+                }
+                if ui.button("RAW").clicked() {
+                    ui.ctx().copy_text(if i.decimal {
+                        a.raw.to_string()
+                    } else {
+                        format!("{:012X}", a.raw)
+                    })
+                }
+            }
+        });
+        rows.sort_by_key(|a| match i.sort {
+            1 => 0,
+            2 => a.current as u64,
+            3 => a.worst as u64,
+            4 => a.threshold.map_or(256, u64::from),
+            5 => a.raw,
+            6 => severity(a) as u64,
+            _ => a.id as u64,
+        });
+        if i.sort == 1 {
+            rows.sort_by_key(|a| attr(a.id, ru))
+        }
+        if i.descending {
+            rows.reverse()
+        }
+        let widths = [
+            34.,
+            (ui.available_width() - 522.).clamp(145., 480.),
+            72.,
+            65.,
+            61.,
+            124.,
+            110.,
+        ];
+        egui::ScrollArea::horizontal()
+            .id_salt("smart-wide")
+            .show(ui, |ui| {
+                ui.set_min_width(widths.iter().sum::<f32>() + 60.);
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.horizontal(|ui| {
+                    for (n, label) in [
+                        "ID",
+                        tr(ru, "Атрибут", "Attribute"),
+                        tr(ru, "Текущее", "Current"),
+                        tr(ru, "Худшее", "Worst"),
+                        tr(ru, "Порог", "Threshold"),
+                        "RAW",
+                        tr(ru, "Состояние", "Assessment"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        if ui
+                            .add_sized(
+                                [widths[n], 24.],
+                                egui::Button::new(*label).selected(i.sort == n),
+                            )
+                            .clicked()
+                        {
+                            i.descending = i.sort == n && !i.descending;
+                            i.sort = n
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("smart-body", &self.select.disk_key))
+                    .max_height((ui.available_height() - 28.).max(95.))
+                    .show(ui, |ui| {
+                        for a in rows {
+                            let (status, color) = grade(severity(a), ru);
+                            let hint = format!(
+                                "{} · {} · RAW {} / 0x{:012X}\n{}",
+                                a.id,
+                                attr(a.id, false),
+                                a.raw,
+                                a.raw,
+                                if a.failing() {
+                                    tr(
+                                        ru,
+                                        "Достигнут порог производителя",
+                                        "Vendor threshold reached",
+                                    )
+                                } else if a.threshold.unwrap_or(0) == 0 {
+                                    tr(ru, "Нет действующего порога", "No active threshold")
+                                } else {
+                                    tr(ru, "Значение выше порога", "Above threshold")
+                                }
+                            );
+                            ui.push_id(a.id, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (n, t) in [
+                                        a.id.to_string(),
+                                        attr(a.id, ru).to_owned(),
+                                        a.current.to_string(),
+                                        a.worst.to_string(),
+                                        a.threshold.map_or("—".to_string(), |n| n.to_string()),
+                                        if i.decimal {
+                                            a.raw.to_string()
+                                        } else {
+                                            format!("{:012X}", a.raw)
+                                        },
+                                        status.into(),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let mut rt = RichText::new(t);
+                                        if n == 6 || n == 0 {
+                                            rt = rt.color(color)
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                [widths[n], 21.],
+                                                egui::Button::new(rt)
+                                                    .frame(false)
+                                                    .selected(i.selected == Some(a.id))
+                                                    .truncate(),
+                                            )
+                                            .on_hover_text(&hint)
+                                            .clicked()
+                                        {
+                                            i.selected = Some(a.id)
+                                        }
+                                    }
+                                })
+                            });
+                        }
+                    });
+            });
+    }
+    fn storage_toolbar(&mut self, ui: &mut Ui, d: &Disk, ru: bool, blocked: bool) {
+        let ready = !blocked
+            && !self.busy_read()
+            && !self.running()
+            && !self.observing()
+            && d.fingerprint().is_some();
+        if let Some(j) = &self.intel.job {
+            let labels = if ru {
+                [
+                    "Проверка идентификатора",
+                    "Получение данных",
+                    "Чтение SMART / NVMe",
+                    "Данные Victoria",
+                    "Данные CrystalDiskInfo",
+                    "Сопоставление",
+                    "История",
+                    "Заключение",
+                    "Обновление отчёта",
+                ]
+            } else {
+                [
+                    "Identity",
+                    "Native data",
+                    "SMART / NVMe",
+                    "Victoria",
+                    "CrystalDiskInfo",
+                    "Comparison",
+                    "History",
+                    "Assessment",
+                    "Report",
+                ]
+            };
+            if !self.intel.minimized {
+                let phase = |n| {
+                    if j.stage < n {
+                        tr(ru, "ожидание", "waiting")
+                    } else if j.stage == n {
+                        tr(ru, "чтение", "reading")
+                    } else {
+                        tr(ru, "опрос завершён", "checked")
+                    }
+                };
+                ui.weak(format!(
+                    "WinDiag · {}   Victoria · {}   CrystalDiskInfo · {}",
+                    phase(3),
+                    if matches!(j.mode, Mode::Advanced | Mode::Visual) {
+                        tr(ru, "вручную", "manual")
+                    } else if j.mode == Mode::Import {
+                        phase(4)
+                    } else {
+                        "—"
+                    },
+                    if matches!(j.mode, Mode::Advanced | Mode::Visual) {
+                        phase(5)
+                    } else {
+                        "—"
+                    }
+                ));
+
+                ui.strong(format!(
+                    "{} · {}",
+                    tr(
+                        ru,
+                        "Комплексная диагностика накопителя",
+                        "Advanced drive diagnostics"
+                    ),
+                    j.name
+                ));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "{}/9 · {} · {:.0} s",
+                    j.stage,
+                    labels[j.stage - 1],
+                    j.timer.elapsed().as_secs_f32()
+                ));
+                if ui
+                    .button(if self.intel.minimized { "+" } else { "−" })
+                    .clicked()
+                {
+                    self.intel.minimized = !self.intel.minimized
+                }
+                if ui.button(tr(ru, "Отмена", "Cancel")).clicked() {
+                    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (mode, title) in [
+                (Mode::Selected, tr(ru, "Обновить SMART", "Refresh SMART")),
+                (Mode::All, tr(ru, "Все диски", "Refresh all")),
+                (
+                    Mode::Advanced,
+                    tr(ru, "Фоновая диагностика", "Background diagnostics"),
+                ),
+                (
+                    Mode::Visual,
+                    tr(ru, "Визуальная диагностика", "Visual diagnostics"),
+                ),
+            ] {
+                if ui.add_enabled(ready, egui::Button::new(title)).clicked() {
+                    self.request_storage(mode, None);
+                    if matches!(mode, Mode::Advanced | Mode::Visual) {
+                        self.tab = Tab::Compare
+                    }
+                }
+            }
+            if !self.intel.workspace.children.is_empty()
+                && ui
+                    .button(tr(ru, "Расположить окна", "Arrange windows"))
+                    .clicked()
+            {
+                self.intel.workspace.request = Some(Instant::now());
+            }
+        });
+        if !self.intel.message.is_empty() {
+            ui.weak(match self.intel.message.as_str() {
+                "EVIDENCE_READY" => tr(
+                    ru,
+                    "Результат передан в отчёт",
+                    "Evidence submitted to report",
+                ),
+                "CANCELLED" => tr(ru, "Операция отменена", "Operation cancelled"),
+                "DISK_CHANGED" => tr(
+                    ru,
+                    "Состав дисков изменился. Обновите список.",
+                    "Drives changed. Refresh inventory.",
+                ),
+                v => v,
+            });
+        }
+    }
+    fn comparison(&mut self, ui: &mut Ui, d: &Disk, ru: bool, blocked: bool) {
+        use crate::portable_tools::{CRYSTALDISKINFO, VICTORIA};
+        let Some(k) = d.key.as_ref() else {
+            ui.label(unknown(ru));
+            return;
+        };
+        if !self.intel.log.is_empty() {
+            ui.collapsing(
+                tr(ru, "Журнал получения данных", "Acquisition log"),
+                |ui| {
+                    for line in &self.intel.log {
+                        ui.monospace(line);
+                    }
+                },
+            );
+        }
+        let h = self.health.get(k);
+        let native = h.map(Health::metrics).unwrap_or_default();
+        let sources = self.intel.sources.get(k).map_or(&[][..], Vec::as_slice);
+        ui.strong(tr(ru, "Сравнение источников", "Source comparison"));
+        for tool in [VICTORIA, CRYSTALDISKINFO] {
+            let state = super::super::intelli::latest(sources, tool.name);
+            let label = match state.map(|s| s.status.as_str()) {
+                None => tr(ru, "нет запроса импорта", "no import requested"),
+                Some("MATCH_MODEL_SERIAL") => tr(
+                    ru,
+                    "импортировано · модель и серийный номер совпали",
+                    "imported · model and serial verified",
+                ),
+                Some("MANUAL_REQUIRED") => {
+                    tr(ru, "нужен свежий текст SMART", "fresh SMART text required")
+                }
+                Some("PARTIAL_NO_ATTRIBUTES") => tr(
+                    ru,
+                    "идентификация подтверждена, без таблицы SMART",
+                    "identity confirmed, SMART table missing",
+                ),
+                Some("START_ERROR_740") => tr(
+                    ru,
+                    "для чтения запустите WinDiag от администратора",
+                    "restart WinDiag as administrator to read SMART",
+                ),
+                Some("EXISTING_INSTANCE") => tr(
+                    ru,
+                    "закройте отдельное окно и повторите получение",
+                    "close the other instance and retry acquisition",
+                ),
+                Some("STALE_OR_INVALID_REPORT") => tr(
+                    ru,
+                    "сохраните новый отчёт после открытия B4",
+                    "save a new report after opening B4",
+                ),
+                Some("MODEL_SERIAL_MISMATCH") => tr(
+                    ru,
+                    "модель и серийный номер не подтверждены",
+                    "model and serial not verified",
+                ),
+                Some("EXE_MISSING") => tr(ru, "укажите EXE в C8", "locate the executable in C8"),
+                Some(_) => tr(
+                    ru,
+                    "нет проверенных данных, см. журнал",
+                    "no verified data, see log",
+                ),
+            };
+            ui.label(format!("{} · {label}", tool.name));
+        }
+        let sources_for = |name: &str| super::super::intelli::latest(sources, name);
+        let arrays = [
+            Some(&native),
+            sources_for(VICTORIA.name).map(|s| &s.metrics),
+            sources_for(CRYSTALDISKINFO.name).map(|s| &s.metrics),
+        ];
+        egui::ScrollArea::horizontal()
+            .id_salt("metrics")
+            .show(ui, |ui| {
+                egui::Grid::new("metric-table")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for t in [
+                            tr(ru, "Показатель", "Metric"),
+                            "WinDiag",
+                            "Victoria",
+                            "CrystalDiskInfo",
+                            tr(ru, "Сверка", "Comparison"),
+                        ] {
+                            ui.strong(t);
+                        }
+                        ui.end_row();
+                        let keys = arrays
+                            .iter()
+                            .flatten()
+                            .flat_map(|a| a.keys())
+                            .collect::<std::collections::BTreeSet<_>>();
+                        for name in keys {
+                            ui.label(counter_name(name, ru));
+                            let mut values = vec![];
+                            for m in arrays {
+                                let v = m.and_then(|m| m.get(name));
+                                if let Some(v) = v {
+                                    values.push(v.as_str())
+                                }
+                                ui.label(v.map_or("—", String::as_str));
+                            }
+                            let n = difference(name, &values);
+                            ui.colored_label(
+                                grade(n, ru).1,
+                                match n {
+                                    1 => tr(ru, "Согласовано", "Match"),
+                                    2 => tr(ru, "Допустимо", "Tolerance"),
+                                    3 => tr(ru, "Проверить", "Inspect"),
+                                    4 => tr(ru, "Противоречие", "Conflict"),
+                                    _ => "—",
+                                },
+                            );
+                            ui.end_row()
+                        }
+                    });
+            });
+        if let Some(h) = h {
+            ui.weak(format!("WinDiag · {} · {} · {}", h.source, h.at, h.status));
+        }
+        for r in sources {
+            if !super::super::intelli::latest(sources, &r.source)
+                .is_some_and(|v| std::ptr::eq(v, r))
+            {
+                ui.weak(tr(
+                    ru,
+                    "Предыдущий результат · повторное чтение не подтверждено",
+                    "Previous reading · refresh not confirmed",
+                ));
+            }
+            ui.collapsing(
+                format!(
+                    "{} {} · {} · {} · {}",
+                    r.source, r.version, r.at, r.mode, r.status
+                ),
+                |ui| {
+                    ui.monospace(serde_json::to_string_pretty(r).unwrap_or_default());
+                },
+            );
+        }
+        ui.separator();
+        ui.label(tr(ru,"C8 только открывает программу. Расширенный режим B4 запрашивает новый отчёт CrystalDiskInfo. В Victoria выберите диск по модели и серийному номеру. Сохраните свежий текст SMART с Model и Serial Number. Выбор диска вручную.","C8 only opens tools. B4 advanced mode requests a new CrystalDiskInfo report. Select the matching model and serial in Victoria. Save a fresh SMART text with Model and Serial Number. Manual disk selection."));
+        for event in &self.intel.workspace.events {
+            ui.weak(event);
+        }
+        for tool in [VICTORIA, CRYSTALDISKINFO] {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !blocked && !self.busy_read() && !self.running() && !self.observing(),
+                        egui::Button::new(format!("{} {}", tr(ru, "Открыть", "Open"), tool.name)),
+                    )
+                    .clicked()
+                {
+                    self.intel.workspace.open_tools(d, &[tool]);
+                    self.intel.workspace_opened = true;
+                }
+                let path = external::resolve(tool);
+                ui.label(if path.is_ok() {
+                    tr(ru, "Найдена", "Found")
+                } else {
+                    tr(ru, "Укажите EXE", "Locate EXE")
+                })
+                .on_hover_text(
+                    path.as_ref()
+                        .map_or_else(|s| s.clone(), |p| p.display().to_string()),
+                );
+                if ui.button(tr(ru, "Изменить путь", "Change path")).clicked()
+                    && let Ok(root) = external::kit()
+                    && let crate::win_dialog::SavePick::Path(p) =
+                        crate::win_dialog::open_tool(&root, tool.name, true)
+                    && let Err(e) = crate::portable_tools::save(&root, tool, &p)
+                {
+                    self.intel.message = e.to_string()
+                }
+            });
+        }
+        let enabled = !blocked && !self.busy_read() && !self.running() && !self.observing();
+        if !self.intel.workspace_opened {
+            ui.weak(tr(
+                ru,
+                "Отчёт должен быть создан после открытия этого окна.",
+                "Use a report generated after opening this window.",
+            ));
+        }
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(tr(ru, "Импорт отчёта Victoria…", "Import Victoria report…")),
+            )
+            .clicked()
+        {
+            let start = self
+                .intel
+                .workspace
+                .anchor
+                .clone()
+                .filter(|(key, _)| Some(key.clone()) == d.fingerprint())
+                .map_or_else(
+                    || *self.intel.opened.get_or_insert_with(SystemTime::now),
+                    |p| p.1,
+                );
+            let dir = external::resolve(VICTORIA)
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.join("LOGS")))
+                .unwrap_or_default();
+            if let crate::win_dialog::SavePick::Path(path) =
+                crate::win_dialog::open_storage_text(&dir, "Victoria SMART")
+            {
+                self.request_storage(Mode::Import, Some((path, start)))
+            }
+        }
+    }
+}
+
+fn motion_allowed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 1i32;
+        // Respect reduced motion even when the eframe style enables animation.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            );
+        }
+        enabled != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }

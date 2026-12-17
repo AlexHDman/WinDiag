@@ -31,6 +31,7 @@ struct CenterSettings {
     stabilization_cleanup: bool,
     stabilization_reset: bool,
     stabilization_backup: bool,
+    create_point: bool,
     stabilization_verify: bool,
 }
 
@@ -54,6 +55,7 @@ impl Default for CenterSettings {
             stabilization_cleanup: true,
             stabilization_reset: false,
             stabilization_backup: false,
+            create_point: false,
             stabilization_verify: true,
         }
     }
@@ -184,7 +186,9 @@ fn selected_source_image<'a>(
             .candidate
             .as_deref()
             .is_none_or(|p| p == field(image, "Candidate"))
-            && source.index.is_none_or(|i| source_image_index(image) == Some(i))
+            && source
+                .index
+                .is_none_or(|i| source_image_index(image) == Some(i))
     });
     matches.next().filter(|_| matches.next().is_none())
 }
@@ -379,7 +383,8 @@ impl WinStateDiagApp {
                 Some(allow),
                 None,
             );
-            if run.clicked() && let Some(op) = operation.clone()
+            if run.clicked()
+                && let Some(op) = operation.clone()
             {
                 if op.mutating() {
                     a.stage = Some(op);
@@ -483,29 +488,10 @@ impl WinStateDiagApp {
             .as_ref()
             .and_then(|r| parse(&r.raw))
             .is_some_and(|v| field(&v, "Status") == "STABILIZATION_READY");
-        for (title, help) in [
-            (
-                tr("1 · Готовность", "1 · Readiness"),
-                tr(
-                    "Права, системный диск и признаки ожидающего обслуживания.",
-                    "Elevation, the system disk and pending servicing.",
-                ),
-            ),
-            (
-                tr("2 · Целостность", "2 · Integrity"),
-                "DISM ScanHealth · SFC VerifyOnly · AnalyzeComponentStore",
-            ),
-            (
-                tr("3 · Снимок состояния", "3 · State snapshot"),
-                tr(
-                    "Сохраняет результаты проверок и сведения о Windows. Это диагностический снимок.",
-                    "Stores check results and Windows inventory as a diagnostic snapshot.",
-                ),
-            ),
-        ] {
-            setup_text(ui, title);
-            ui.label(help);
-        }
+        ui.label(tr("1 Готовность  →  2 DISM  →  3 SFC  →  4 WinSxS","1 Readiness  →  2 DISM  →  3 SFC  →  4 WinSxS"));
+        ui.label(tr("5 Рекомендации  →  6 Защита и резервная копия  →  7 Подтверждение и работа","5 Recommendations  →  6 Protection and backup  →  7 Confirm and run"));
+        ui.label(tr("8 Повторная проверка  →  9 Сравнение до и после","8 Verify again  →  9 Before and after"));
+        ui.small(tr("Диагностический снимок не заменяет резервную копию.","A diagnostic snapshot does not replace a backup."));
         if repair_button(
             ui,
             tr("Проверить готовность", "Check readiness"),
@@ -525,19 +511,53 @@ impl WinStateDiagApp {
             if let Some(readiness) = parse(&r.raw).and_then(|v| v.get("Readiness").cloned()) {
                 let reason = field(&readiness, "Reason");
                 let status = match reason {
-                    "PENDING_REBOOT" => tr("Windows ожидает перезагрузку.", "Windows has a pending reboot."),
-                    "MSI_TRANSACTION_ACTIVE" => tr("Выполняется транзакция Windows Installer.", "A Windows Installer transaction is active."),
-                    "MSI_TRANSACTION_UNCONFIRMED" => tr("Состояние транзакции Windows Installer не подтверждено.", "Windows Installer transaction state is unconfirmed."),
-                    "PENDING_SERVICING" => tr("Есть ожидающие пакеты Windows.", "Windows has pending packages."),
-                    "WINDIAG_SERVICING_ACTIVE" => tr("Другая операция WinDiag уже выполняется.", "Another WinDiag servicing operation is active."),
-                    "ADMIN_REQUIRED" => tr("Откройте WinDiag с правами администратора.", "Open WinDiag as administrator."),
-                    "INTEGRITY_NOT_CONFIRMED" => tr("Проверки целостности не подтвердили готовность.", "Integrity checks did not confirm readiness."),
+                    "PENDING_REBOOT" => tr(
+                        "Windows ожидает перезагрузку.",
+                        "Windows has a pending reboot.",
+                    ),
+                    "MSI_TRANSACTION_ACTIVE" => tr(
+                        "Выполняется транзакция Windows Installer.",
+                        "A Windows Installer transaction is active.",
+                    ),
+                    "MSI_TRANSACTION_UNCONFIRMED" => tr(
+                        "Состояние транзакции Windows Installer не подтверждено.",
+                        "Windows Installer transaction state is unconfirmed.",
+                    ),
+                    "PENDING_SERVICING" => tr(
+                        "Есть ожидающие пакеты Windows.",
+                        "Windows has pending packages.",
+                    ),
+                    "WINDIAG_SERVICING_ACTIVE" => tr(
+                        "Другая операция WinDiag уже выполняется.",
+                        "Another WinDiag servicing operation is active.",
+                    ),
+                    "ADMIN_REQUIRED" => tr(
+                        "Откройте WinDiag с правами администратора.",
+                        "Open WinDiag as administrator.",
+                    ),
+                    "INTEGRITY_NOT_CONFIRMED" => tr(
+                        "Проверки целостности не подтвердили готовность.",
+                        "Integrity checks did not confirm readiness.",
+                    ),
+                    "" if ready=>tr("Предварительная проверка пройдена.","Preflight passed."),
                     "READY" => tr("Предварительная проверка пройдена.", "Preflight passed."),
-                    _ => tr("Не удалось подтвердить готовность. См. журнал.", "Readiness could not be confirmed. See log."),
+                    _ => tr(
+                        "Не удалось подтвердить готовность. См. журнал.",
+                        "Readiness could not be confirmed. See log.",
+                    ),
                 };
-                ui.label(status).on_hover_text(format!("{reason} · {}", field(&readiness,"Error")));
-                if let Some(count)=crate::repair_center::number(&readiness,"PendingRenameItems") && count>0.0 {
-                    ui.label(format!("{}: {count}",tr("Записей в очереди переименования","Pending file rename entries")));
+                ui.label(status)
+                    .on_hover_text(format!("{reason} · {}", field(&readiness, "Error")));
+                if let Some(count) = crate::repair_center::number(&readiness, "PendingRenameItems")
+                    && count > 0.0
+                {
+                    ui.label(format!(
+                        "{}: {count}",
+                        tr(
+                            "Записей в очереди переименования",
+                            "Pending file rename entries"
+                        )
+                    ));
                 }
             }
             if repair_button(
@@ -554,7 +574,7 @@ impl WinStateDiagApp {
             self.center_show_record(ui, r, ru);
         }
         ui.separator();
-        setup_text(ui, tr("4 · Подготовка очистки", "4 · Prepare cleanup"));
+        setup_text(ui, tr("6 · Подготовка очистки", "6 · Prepare cleanup"));
         let settings = &mut self.repair_center.settings;
         repair_toggle(
             ui,
@@ -577,6 +597,32 @@ impl WinStateDiagApp {
             &mut settings.stabilization_verify,
             false,
         );
+        if let Some(value) = check.as_ref().and_then(|r| parse(&r.raw))
+            && let Some(protection) = value.get("Protection")
+        {
+            ui.label(format!(
+                "{} · {} · {} {} {}",
+                tr("Восстановление системы", "System restore"),
+                field(protection, "State"),
+                field(protection, "Latest"),
+                field(protection, "Time"),
+                field(protection, "Reason")
+            ));
+        }
+        repair_toggle(
+            ui,
+            "create-restore-point",
+            tr(
+                "Создать и проверить точку восстановления до очистки",
+                "Create and verify a restore point before cleanup",
+            ),
+            &mut settings.create_point,
+            false,
+        );
+        ui.label(tr(
+            "Точка не гарантирует откат. При ошибке её создания очистка не начнётся.",
+            "Restore is not guaranteed. A requested point must be verified before cleanup.",
+        ));
         if settings.stabilization_reset {
             ui.label(tr(
                 "Установленные обновления после ResetBase нельзя будет удалить.",
@@ -624,7 +670,7 @@ impl WinStateDiagApp {
             })
             .cloned()
         {
-            setup_text(ui, tr("5 · Выполнение и итог", "5 · Execution and outcome"));
+            setup_text(ui, tr("7–9 · Выполнение и итог", "7–9 · Execution and outcome"));
             self.center_show_record(ui, &result, ru);
         }
     }
@@ -772,7 +818,8 @@ fn draw_dism_source_settings(
             if let Some(value) = probe {
                 let reason = field(value, "Reason");
                 if !reason.is_empty() {
-                    ui.label(dism_source_reason(reason, ru)).on_hover_text(reason);
+                    ui.label(dism_source_reason(reason, ru))
+                        .on_hover_text(reason);
                 }
                 if !rows(value, "Candidates").is_empty() {
                     ui.collapsing(
@@ -789,14 +836,16 @@ fn draw_dism_source_settings(
                                     } else {
                                         dism_source_reason(note, ru)
                                     }
-                                )).on_hover_text(note);
+                                ))
+                                .on_hover_text(note);
                             }
                         },
                     );
                 }
                 for item in rows(value, "Images") {
                     let candidate = field(item, "Candidate");
-                    let Some(index) = source_image_index(item).filter(|_| !candidate.is_empty()) else {
+                    let Some(index) = source_image_index(item).filter(|_| !candidate.is_empty())
+                    else {
                         continue;
                     };
                     let label = format!(
@@ -823,7 +872,8 @@ fn draw_dism_source_settings(
                 }
                 if settings.source.index.is_none()
                     && settings.source.candidate.is_none()
-                    && let Some(chosen) = selected_source_image(settings, value).filter(|image| status_allows_source(image))
+                    && let Some(chosen) = selected_source_image(settings, value)
+                        .filter(|image| status_allows_source(image))
                 {
                     ui.label(format!(
                         "{} · {} · {} #{}",
@@ -1000,7 +1050,10 @@ fn dism_source_reason(code: &str, ru: bool) -> &'static str {
             "Подтверждён набор SWM. Перед ремонтом будет подготовлен и проверен отдельный WIM.",
             "The SWM set was verified. An independent WIM is prepared and checked before repair.",
         ),
-        "SWM_HEADER_INVALID" | "SWM_PARTS_INCOMPLETE" | "SWM_PARTS_MISMATCH" | "SWM_FIRST_PART_REQUIRED" => tr(
+        "SWM_HEADER_INVALID"
+        | "SWM_PARTS_INCOMPLETE"
+        | "SWM_PARTS_MISMATCH"
+        | "SWM_FIRST_PART_REQUIRED" => tr(
             "Не подтверждён полный комплект SWM. Выберите первую часть или другой источник.",
             "The complete SWM set was not verified. Choose its first part or another source.",
         ),
@@ -1009,9 +1062,14 @@ fn dism_source_reason(code: &str, ru: bool) -> &'static str {
             "Windows directory metadata is unverified.",
         ),
         "WINDOWS_UPDATE" => "Windows Update",
-        "INDEX_LIMIT" => tr("Достигнут предел проверки индексов.", "Image index check limit reached."),
-        _ => tr("Не удалось подтвердить источник. Подробности в подсказке и журнале.",
-            "The source could not be verified. See the tooltip and log."),
+        "INDEX_LIMIT" => tr(
+            "Достигнут предел проверки индексов.",
+            "Image index check limit reached.",
+        ),
+        _ => tr(
+            "Не удалось подтвердить источник. Подробности в подсказке и журнале.",
+            "The source could not be verified. See the tooltip and log.",
+        ),
     }
 }
 

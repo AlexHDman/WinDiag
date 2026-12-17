@@ -128,6 +128,7 @@ impl AnalyzerCheck {
         serde_json::json!({
             "state": status, "windbg_package_installed": package.as_ref().map(|p| p.0),
             "windbg_package_version": package.as_ref().and_then(|p| p.1.as_deref()),
+            "offline_probe": version.map(|_|"USER_MDMP_MODULE_EXCEPTION_VERIFIED"),"last_verified":verification(),
             "cdb_available": version.is_some(), "cdb_version": version,
             "cdb_architecture": version.map(|_| arch), "discovery_source": source,
             "signature_verification": version.map(|_| "MICROSOFT_VALID"),
@@ -165,8 +166,32 @@ fn resolve(force: bool) -> AnalyzerCheck {
     result
 }
 
+#[cfg(test)]
+thread_local! {static QA_PACKAGE: std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};}
+#[cfg(test)]
+pub(crate) fn sample_package(installed: bool) {
+    QA_PACKAGE.set(Some(installed));
+}
+pub(crate) fn package() -> Option<(bool, Option<String>)> {
+    #[cfg(test)]
+    if let Some(installed) = QA_PACKAGE.get() {
+        return Some((installed, installed.then(|| "1.2612.1001.0".to_owned())));
+    }
+    PACKAGE.lock().ok().and_then(|v| v.clone())
+}
+static VERIFIED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn verification() -> Option<String> {
+    VERIFIED.lock().ok().and_then(|v| v.clone())
+}
 fn discover() -> AnalyzerCheck {
-    let search = ps_exec::run_powershell("powershell.exe", DISCOVERY, Duration::from_secs(10))
+    if let Ok(mut cache) = PACKAGE.lock() {
+        *cache = None;
+    }
+
+    if let Ok(mut verified) = VERIFIED.lock() {
+        *verified = None;
+    }
+    let search = ps_exec::run_powershell("powershell.exe", DISCOVERY, Duration::from_secs(20))
         .map_err(|err| err.to_string())
         .and_then(|out| {
             serde_json::from_str::<Discovery>(out.trim()).map_err(|err| err.to_string())
@@ -258,7 +283,12 @@ fn probe_candidate(path: &str) -> Result<String, String> {
     })?;
     match exit {
         CaptureExit::Exited(code) if code.success() => {
-            version_in(&out).ok_or_else(|| "CDB exited without its version banner".into())
+            let version = version_in(&out).ok_or("CDB exited without its version banner")?;
+            verify_engine(&verified.program)?;
+            if let Ok(mut v) = VERIFIED.lock() {
+                *v = Some(crate::repair::timestamp());
+            }
+            Ok(version)
         }
         CaptureExit::Exited(code) => Err(format!("cdb -version: {code}")),
         CaptureExit::TimedOut => Err("cdb -version timed out".into()),
@@ -266,6 +296,121 @@ fn probe_candidate(path: &str) -> Result<String, String> {
     }
 }
 
+// Synthetic x64 MINIDUMP. No customer bytes or executable content.
+// Five streams: SystemInfo, ThreadList, ModuleList, Exception, MiscInfo.
+fn health_dump() -> [u8; 2048] {
+    let mut b = [0u8; 2048];
+    for (offset, value) in [
+        (0, 0x504d444du32),
+        (4, 0xa793),
+        (8, 5),
+        (12, 32),
+        (20, 1711111111),
+        (96, 0x60009),
+        (100, 0x01010001),
+        (104, 10),
+        (112, 19045),
+        (116, 2),
+        (120, 152),
+        (160, 1),
+        (164, 1),
+        (188, 0x500000),
+        (196, 64),
+        (200, 600),
+        (204, 1232),
+        (208, 704),
+        (224, 1),
+        (228, 0x400000),
+        (236, 0x3000),
+        (244, 1711111111),
+        (248, 536),
+        (352, 1),
+        (360, 0x80000003),
+        (376, 0x401000),
+        (512, 1232),
+        (516, 704),
+        (752, 0x100003),
+        (856, 0x500000),
+        (952, 0x401000),
+        (1940, 24),
+        (1944, 1),
+        (1948, 1234),
+    ] {
+        b[offset..offset + 4].copy_from_slice(&value.to_le_bytes())
+    }
+    for (i, v) in [
+        7u32, 56, 96, 3, 52, 160, 4, 112, 224, 6, 168, 352, 15, 24, 1940,
+    ]
+    .iter()
+    .enumerate()
+    {
+        b[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[536] = 22;
+    for (i, c) in b"WDProbe.exe".iter().enumerate() {
+        b[540 + 2 * i] = *c;
+    }
+    b
+}
+fn health_output(out: &str) -> bool {
+    out.lines()
+        .any(|s| s.starts_with("Last event:") && s.contains("80000003"))
+        && out
+            .lines()
+            .any(|s| s.split_whitespace().nth(2) == Some("WDProbe"))
+        && out.contains("Windows 10 Version 19045")
+        && !out.contains("WaitForEvent failed")
+}
+fn verify_engine(program: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+    let root =
+        std::env::temp_dir().join(format!("WinDiag-Probe-{}", crate::repair::operation_id()));
+    fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let file = root.join("probe.dmp");
+    let test = || -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(1)
+            .open(&file)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&health_dump()).map_err(|e| e.to_string())?;
+        drop(f);
+        let _locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .map_err(|e| e.to_string())?;
+        let mut c = Command::new(program);
+        c.current_dir(&root).args([
+            "-sins",
+            "-y",
+            ".",
+            "-i",
+            ".",
+            "-z",
+            "probe.dmp",
+            "-c",
+            ".lastevent;lm m WDProbe;q",
+        ]);
+        let (out, exit) = ps_exec::run_capture_observed_controlled(
+            c,
+            Duration::from_secs(18),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .map_err(|e| e.to_string())?;
+        if matches!(exit,CaptureExit::Exited(code) if code.success()) && health_output(&out) {
+            Ok(())
+        } else {
+            Err("ENGINE_UNAVAILABLE: CDB did not return the expected module and exception from the local test dump".into())
+        }
+    };
+    let result = test();
+    let _ = fs::remove_file(file);
+    let _ = fs::remove_dir(root);
+    result
+}
 fn version_in(out: &str) -> Option<String> {
     out.lines().find_map(|line| {
         let lower = line.trim().to_ascii_lowercase();
@@ -369,6 +514,9 @@ try {
                 if (!$id -or $id.GetAttribute('Name') -cne 'Microsoft.WinDbg' -or $id.GetAttribute('Publisher') -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
                     throw 'The package identity is not Microsoft.WinDbg.'
                 }
+                if ($id.HasAttribute('ProcessorArchitecture')) {
+                    if ($id.GetAttribute('ProcessorArchitecture') -notin @('x64','neutral')) {throw 'INCOMPATIBLE MSIX'}
+                } elseif (!$manifest.SelectSingleNode("//*[local-name()='Package' and @Type='application' and (@Architecture='x64' or @Architecture='neutral')]")) {throw 'INCOMPATIBLE bundle'}
             } finally { $reader.Dispose() }
         } finally { $stream.Dispose() }
     } finally { $zip.Dispose() }
@@ -394,7 +542,7 @@ fn package_path(path: &Path) -> bool {
             })
 }
 
-pub(super) fn install_package(path: &Path) -> Result<(), String> {
+pub(crate) fn install_package(path: &Path) -> Result<(), String> {
     use std::{
         fs::{self, OpenOptions},
         os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -420,7 +568,7 @@ pub(super) fn install_package(path: &Path) -> Result<(), String> {
     let meta = guard.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file()
         || meta.file_attributes() & 0x400 != 0
-        || meta.len() > 1024 * 1024 * 1024
+        || meta.len() > 2 * 1024 * 1024 * 1024
         || fs::symlink_metadata(&path).is_err()
     {
         return Err("Invalid local WinDbg package".into());
@@ -451,6 +599,15 @@ pub(super) fn install_package(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn engine_needs_both_structured_observations() {
+        assert!(!health_output(
+            "Windows 10 Version 19045\nLast event: 80000003"
+        ));
+        assert!(health_output(
+            "Windows 10 Version 19045\nLast event: x 80000003\n0 1 WDProbe T"
+        ));
+    }
     #[test]
     fn actual_version_banner_is_required() {
         assert_eq!(

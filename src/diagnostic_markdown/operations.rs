@@ -40,6 +40,20 @@ impl Operation {
 }
 
 fn shared(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "storageobservation_",
+        "storageanalysis.json",
+        "storage_inventory",
+        "ssd_benchmark_",
+        "storage_correlation",
+        "ram_details",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "computer_passport.json"
@@ -245,4 +259,84 @@ pub(super) fn render(
         out,
         "\nОбщих источников сессии: {shared}. Источников истории ремонта: {historical}. Принадлежность операции не подтверждена: {unassigned}. Карта наблюдений — §30.\n"
     )
+}
+
+// Isolated replay only. Restore a single complete receipt from the 1.49
+// archive. Never infer a FULL boundary from the time of the oldest event.
+#[cfg(test)]
+impl super::Report {
+    pub(super) fn restore_dispatch(&mut self, files: &[EvidenceFile]) {
+        let mut ops = from_archive(files);
+        let [op] = ops.as_mut_slice() else {
+            return;
+        };
+        if op.state != "COMPLETED" {
+            return;
+        }
+        let Some(manifest) = files
+            .iter()
+            .find(|f| f.name == "manifest.json")
+            .and_then(|f| serde_json::from_slice::<serde_json::Value>(&f.bytes).ok())
+        else {
+            return;
+        };
+        let Some(id) = manifest["operation_id"].as_str() else {
+            return;
+        };
+        if !id.starts_with(&format!("{}:op-", self.session.session_id)) {
+            return;
+        }
+        let Some(source) = files
+            .iter()
+            .find(|f| f.name == "AI.md")
+            .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+        else {
+            return;
+        };
+        let mut rows = source
+            .lines()
+            .map(|s| {
+                s.trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| {
+                r.len() == 8
+                    && r[0] == id
+                    && r[1] == op.mode
+                    && r[4] == "COMPLETED"
+                    && r[7] == "LIVE_DISPATCH"
+            });
+        let Some(row) = rows.next() else {
+            return;
+        };
+        if rows.next().is_some() {
+            return;
+        }
+        let (Some(start), Some(end), Some(inner_start), Some(inner_end)) = (
+            super::local_clock(row[2]),
+            super::local_clock(row[3]),
+            super::local_clock(&op.started),
+            op.finished.as_deref().and_then(super::local_clock),
+        ) else {
+            return;
+        };
+        if !(start <= inner_start && inner_start <= inner_end && inner_end <= end) {
+            return;
+        }
+        let scope = files
+            .iter()
+            .filter(|f| archived_scope(f, std::slice::from_ref(op)) == op.id)
+            .map(|f| f.name.clone())
+            .collect();
+        op.id = id.into();
+        op.started = row[2].into();
+        op.finished = Some(row[3].into());
+        op.provenance = "ARCHIVE_LIVE_DISPATCH";
+        self.remember_contribution(scope, Some(id.into()));
+        self.operations = ops;
+        self.completed = true;
+    }
 }

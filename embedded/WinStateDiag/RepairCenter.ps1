@@ -344,7 +344,59 @@ function Is-BootRepairPending([string]$Drive,[string]$Serial) {
  }
  $false
 }
+# Read only newly appended bytes. A pending byte sequence belongs to one pipe.
+# Decode complete records only, including the final unterminated record on EOF.
+function New-RepairStream {
+ @{Offset=0L;Bytes=[IO.MemoryStream]::new();Width=0;Percent=$null;Lines=[Collections.Generic.Queue[string]]::new();Tail=''}
+}
+function Read-RepairStream($State,[string]$Path,[bool]$Final) {
+ $file=[IO.File]::Open($Path,'Open','Read','ReadWrite')
+ try{
+  $file.Position=$State.Offset
+  if($file.Length -eq $State.Offset -and !$Final){return}
+  $file.CopyTo($State.Bytes);$State.Offset=$file.Position
+ }finally{$file.Dispose()}
+ $buf=$State.Bytes.ToArray()
+ if(!$buf.Length){return}
+ if(!$State.Width){
+  if($buf.Length -lt 16 -and !$Final){return}
+  $odd=0;for($i=1;$i -lt [Math]::Min(128,$buf.Length);$i+=2){if($buf[$i] -le 4){$odd++}}
+  $State.Width=if(($buf[0] -eq 255 -and $buf[1] -eq 254) -or $odd -gt [Math]::Min(128,$buf.Length)/4){2}else{1}
+ }
+ $w=$State.Width;$start=0
+ $enc=if($w -eq 2){[Text.Encoding]::Unicode}else{[Text.Encoding]::GetEncoding(28591)}
+ # ISO-8859-1 is only a one-to-one delimiter index for variable-width input.
+ $view=$enc.GetString($buf,0,($buf.Length-($buf.Length%$w)))
+ foreach($sep in [regex]::Matches($view,'[\r\n]+|\z')){
+  $end=$sep.Index*$w
+  $partial=($sep.Length -eq 0 -and !$Final)
+  if($end -gt $start){
+   $line=if($w -eq 2){$view.Substring(($start/$w),($end-$start)/$w).TrimStart([char]0xfeff)}else{
+    $bytes=[byte[]]::new($end-$start);[Array]::Copy($buf,$start,$bytes,0,$bytes.Length);Decode-NativeBytes $bytes
+   }
+   $State.Tail=$line
+   $hits=[regex]::Matches($line,'(?<![\d.,-])(\d{1,3}(?:[.,]\d+)?)\s*%')
+   foreach($hit in $hits){
+    $pct=[double]::Parse($hit.Groups[1].Value.Replace(',','.'),[Globalization.CultureInfo]::InvariantCulture)
+    if($pct -ge 0 -and $pct -le 100){$State.Percent=$pct}
+   }
+   if(!$partial -and $line.Trim() -and $line -notmatch '^\s*\[?[\s=\d.,%#\-]+\]?\s*$'){
+    if($State.Lines.Count -ge 128){[void]$State.Lines.Dequeue()}
+    $State.Lines.Enqueue($line)
+   }
+  }
+  if(!$partial){$start=$end+$sep.Length*$w}
+ }
+ $State.Bytes.SetLength(0)
+ if($start -lt $buf.Length){$State.Bytes.Write($buf,$start,($buf.Length-$start))}
+}
+function Get-RepairWatchState([string]$Phase,[double]$Idle,[bool]$Alive,[bool]$Stop) {
+ $limit=switch($Phase){'ANALYZE_STORE'{1200};'VERIFY_SFC'{900};'SCAN_HEALTH'{1200};default{1800}}
+ $state=if(!$Alive){'EXITED'}elseif($Stop){'CANCEL_PENDING'}elseif($Idle -ge $limit+600){'TIMEOUT'}elseif($Idle -ge $limit){'EXTENDED_WAIT'}elseif($Idle -ge 60){'SILENT'}else{'ACTIVE'}
+ @{State=$state;Threshold=$limit;Grace=600}
+}
 function Native([string]$Name,[string[]]$Arguments,$Schedule=$null,[string]$ProgressPhase='TOOL'){
+ if(Test-Path -LiteralPath (Join-Path $Evidence 'cancel-requested.txt')){throw 'STOP_BEFORE_NATIVE_STAGE'}
  $p=New-Object Diagnostics.Process
  $p.StartInfo.FileName=Join-Path ([Environment]::GetFolderPath('System')) $Name
  $p.StartInfo.Arguments=$Arguments -join ' '
@@ -362,9 +414,46 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null,[string]$Prog
   if(!$Schedule){$p.StandardInput.Close()}
   $outTask=$p.StandardOutput.BaseStream.CopyToAsync($outFile);$errTask=$p.StandardError.BaseStream.CopyToAsync($errFile)
   $lastPercent=$null;$phaseTimer=[Diagnostics.Stopwatch]::StartNew()
-  while(!$p.WaitForExit(350)){
+  $streams=@((New-RepairStream),(New-RepairStream))
+  $lastActivity=0;$lastProgress=$null;$lastPulse=-10;$previous='';$timedOut=$false
+  $timeline=Join-Path $Evidence 'stages.jsonl'
+  $emit={
+    param($status,$exit)
+    $item=[ordered]@{At=[datetime]::UtcNow.ToString('o');Stage=$ProgressPhase;Id=$stage;Command=$command;Process=$p.Id;State=$status;ExitCode=$exit;Elapsed=$elapsed.Elapsed.TotalSeconds;LastActivity=$lastActivity;LastProgress=$lastProgress;Percent=$lastPercent;TimeoutSource='native inactivity + grace';Threshold=$policy.Threshold;Grace=$policy.Grace;Stdout=[IO.Path]::GetFileName($outPath);Stderr=[IO.Path]::GetFileName($errPath)}
+    try{[IO.File]::AppendAllText($timeline,(($item|ConvertTo-Json -Compress)+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))}catch{}
+  }
+  $policy=Get-RepairWatchState $ProgressPhase 0 $true $false
+  & $emit 'STARTED' $null
+  do {
+   $done=$p.WaitForExit(350)
+   if($done){[Threading.Tasks.Task]::WaitAll(@($outTask,$errTask));$outFile.Flush($true);$errFile.Flush($true)}
+   foreach($index in 0,1){
+    $state=$streams[$index];$state.Percent=$null
+    Read-RepairStream $state @($outPath,$errPath)[$index] $done
+    if($null -ne $state.Percent -and $state.Percent -ne $lastPercent){
+     $lastPercent=$state.Percent;$lastProgress=$elapsed.Elapsed.TotalSeconds;Write-RepairProgress $ProgressPhase $lastPercent
+    }
+   }
+   if($done){break}
+   $cpu=try{$p.Refresh();$p.TotalProcessorTime.Ticks}catch{0}
+   $now=$elapsed.Elapsed.TotalSeconds;$snapshot="$($outFile.Length)/$($errFile.Length)/$cpu"
+   if($snapshot -ne $previous){$previous=$snapshot;$lastActivity=$now}
+   $idle=$now-$lastActivity
+   $stop=Test-Path -LiteralPath (Join-Path $Evidence 'cancel-requested.txt')
+   $watch=Get-RepairWatchState $ProgressPhase $idle $true $stop
+   if($watch.State -ne $policy.State -or $now-$lastPulse -ge 10){
+    $lastPulse=$now;$policy=$watch
+    & $emit $watch.State $null
+    try{[Console]::WriteLine('WSD_REPAIR_PROGRESS '+(@{Phase=$ProgressPhase;Percent=$lastPercent;ActivityAge=[int]$idle;Watch=$watch.State;StageSeconds=[int]$now}|ConvertTo-Json -Compress))}catch{}
+   }
+   # Never terminate servicing. Preserve a timeout while continuing to supervise a live child.
+   if($watch.State -eq 'TIMEOUT' -and !$timedOut){
+    $timedOut=$true
+    try{[IO.File]::WriteAllText((Join-Path $Evidence 'cancel-requested.txt'),'TIMEOUT')}catch{}
+    try{[IO.File]::WriteAllText((Join-Path $Evidence 'timeout.json'),(@{Status='TIMEOUT';Phase=$ProgressPhase;Process=$p.Id;Command=$command;Evidence='stages.jsonl';Next='Check child exit before retry'}|ConvertTo-Json))}catch{}
+   }
    if($outFile.Length -gt 0){
-    $tail=Read-RepairTail $outPath
+    $tail=$streams[0].Tail
     if($Schedule -and !$answered){
      $answer=Find-SchedulePrompt $tail
      if($null -ne $answer){
@@ -377,19 +466,16 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null,[string]$Prog
       $p.StandardInput.Close();$answered=$true
      }
     }
-    $hits=[regex]::Matches($tail,'(?<!\d)(\d{1,3}(?:[.,]\d+)?)\s*%')
-    if($hits.Count){
-     $n=[double]::Parse($hits[$hits.Count-1].Groups[1].Value.Replace(',','.'),[Globalization.CultureInfo]::InvariantCulture)
-     if($n -ge 0 -and $n -le 100 -and $n -ne $lastPercent){Write-RepairProgress $ProgressPhase $n;$lastPercent=$n}
-    }
    }
    if($Schedule -and !$answered -and $phaseTimer.Elapsed.TotalSeconds -ge 90){
     # An unrecognized prompt gets EOF, never blind consent or termination.
     $p.StandardInput.Close();$answered=$true
    }
-  }
-  [Threading.Tasks.Task]::WaitAll(@($outTask,$errTask))
-  $outFile.Flush($true);$errFile.Flush($true);$code=$p.ExitCode
+  } while(!$done)
+  $code=$p.ExitCode
+  & $emit 'EXITED' $code
+  if($timedOut){throw 'NATIVE_TIMEOUT'}
+  foreach($state in $streams){$state.Bytes.Dispose()}
  } finally {$outFile.Dispose();if($errFile){$errFile.Dispose()};$p.Dispose()}
  if($Name -ieq 'chkdsk.exe' -and $Operation -eq 'CheckVolume') {
   $out=Convert-WinDiagChkdskBytes ([IO.File]::ReadAllBytes($outPath))
@@ -412,6 +498,25 @@ function Native([string]$Name,[string[]]$Arguments,$Schedule=$null,[string]$Prog
  }
 
  [pscustomobject]@{ExitCode=$code;Output=$text;Command=$command;DurationSeconds=$elapsed.Elapsed.TotalSeconds;RebootRequired=($code -in @(3010,1641));SchedulePrompt=($null -ne (Find-SchedulePrompt $text));Scheduled=($Schedule -and (Test-ScheduledAck $text))}
+}
+function Get-RepairProtection {
+ try {
+  $points=@(Get-ComputerRestorePoint -ErrorAction Stop | Sort-Object SequenceNumber -Descending)
+  if(!$points.Count){return @{State='NO_POINTS_ENABLEMENT_UNKNOWN';Sequence=-1}}
+  $p=$points[0]
+  return @{State='QUERY_OK_ENABLEMENT_UNKNOWN';Latest=[string]$p.Description;Time=[string]$p.CreationTime;Sequence=[long]$p.SequenceNumber}
+ } catch {return @{State='UNAVAILABLE';Reason=$_.Exception.Message}}
+}
+function Confirm-RepairProtection($Options) {
+ $old=Get-RepairProtection
+ if(!$Options -or $Options.CreatePoint -isnot [bool] -or !$Options.CreatePoint){return $old}
+ if($old.State -eq 'UNAVAILABLE'){throw "RESTORE_POINT_UNAVAILABLE: $($old.Reason)"}
+ $name='EXPC WinDiag '+[guid]::NewGuid().ToString('N')
+ Checkpoint-Computer -Description $name -RestorePointType MODIFY_SETTINGS -ErrorAction Stop -WarningAction SilentlyContinue
+ $new=Get-RepairProtection
+ if($new.Latest -ne $name -or $new.Sequence -le $old.Sequence){throw 'RESTORE_POINT_NOT_VERIFIED: disabled, throttled or unavailable'}
+ $new.State='CREATED_VERIFIED'
+ return $new
 }
 try {
  if($Operation -notin @('Analyze','AnalyzeProduct','AnalyzeInstaller','MsiInstall','UpdateCache','UpdateDeepCleanup','UpdateRepair','CheckVolume','RepairVolume','ScheduleVolume','ProbeScheduled','VolumeInventory','MsiRepair','MsiRemove','ComponentAnalysis','ComponentCleanup','ComponentResetBase','ThumbnailCleanup','CheckSfc','CheckDism','UpdateCheck','UpdateSearch','PreviousAnalysis','PreviousWindowsCleanup','VerifyPreviousWindows','DismCheckHealth','DismSourceProbe','DismRestore','SfcVerifyFile','SfcRepairFile','SfcRestore','StabilizationCheck')){throw 'Неизвестная операция'}
@@ -444,6 +549,7 @@ try {
    Assert-ServicingIdle ($Operation -in @("MsiInstall","MsiRemove","MsiRepair"))
   }
   $expected=if($ExpectedJSON){$ExpectedJSON|ConvertFrom-Json}else{$null}
+  if($Operation -in @('CheckSfc','CheckDism','ComponentAnalysis','DismCheckHealth','StabilizationCheck','SfcVerifyFile') -and (Get-Process -Name sfc,dism -ErrorAction SilentlyContinue)){throw 'WINDIAG_SERVICING_ACTIVE'}
   $result=$null
   if (($mutating -or $Operation -eq 'CheckVolume') -and (Test-RepairStopRequested)) {
    Send-RepairResult @{Status='CANCELLED'; CancelPhase='BEFORE_START'}
@@ -462,7 +568,7 @@ try {
     }
    }
    'DismRestore' {$result=Invoke-DismRestore $expected}
-   'StabilizationCheck' {$result=Invoke-StabilizationCheck}
+   'StabilizationCheck' {$result=Invoke-StabilizationCheck; $result.Protection=Get-RepairProtection}
    {$_ -in @('SfcVerifyFile','SfcRepairFile','SfcRestore')} {
     $result=Invoke-RepairSfc $Target ($Operation -ne 'SfcVerifyFile')
    }
@@ -686,6 +792,9 @@ try {
      $result=@{Status='CANCELLED';CancelPhase='BEFORE_RESETBASE';SnapshotPath=$preflight.SnapshotPath;Checks=$preflight.Checks}
      break
     }
+    $protection=Confirm-RepairProtection $expected
+    $gate=Get-StabilizationReadiness
+    if(!$gate.Ready){$result=@{Status='BLOCKED';Readiness=$gate;Protection=$protection};break}
     $before=try{Get-RepairFreeSpace}catch{''}
     Write-RepairProgress 'TOOL'
     $run=Native 'dism.exe' @('/Online','/Cleanup-Image','/StartComponentCleanup','/ResetBase')
@@ -704,11 +813,19 @@ try {
       elseif($run.ExitCode -ne 0){'FAILED'}
       elseif(!$verify -or !(Test-RepairComponentAnalysis $verify) -or ($scan -and !(Test-RepairHealthy $scan 'DISM'))){'VERIFICATION_FAILED'}
       else{'CLEANUP_COMPLETED'}
-    $result=@{Status=$status;Execution=$run;Verification=$verify;VerificationScanHealth=$scan;
+    $result=@{Status=$status;Execution=$run;Verification=$verify;VerificationScanHealth=$scan;Protection=$protection;
       BeforeFree=$before;AfterFree=$after;FreeSpaceDelta=Compare-FreeSpace $before $after;SnapshotPath=$preflight.SnapshotPath;Checks=$preflight.Checks}
    }
    {$_ -in @('ComponentAnalysis','ComponentCleanup')} {
     $cleanup=$Operation -ne 'ComponentAnalysis'
+    $protection=$null
+    if($cleanup){
+     $gate=Get-StabilizationReadiness
+     if(!$gate.Ready){$result=@{Status='BLOCKED';Readiness=$gate};break}
+     $protection=Confirm-RepairProtection $expected
+     $gate=Get-StabilizationReadiness
+     if(!$gate.Ready){$result=@{Status='BLOCKED';Readiness=$gate;Protection=$protection};break}
+    }
     $before=if($cleanup){try{Get-RepairFreeSpace}catch{''}}else{''}
     $args=@('/Online','/Cleanup-Image',$(if($cleanup){'/StartComponentCleanup'}else{'/AnalyzeComponentStore'}))
     Write-RepairProgress 'TOOL'
@@ -719,7 +836,7 @@ try {
      $verify=Native 'dism.exe' @('/Online','/Cleanup-Image','/AnalyzeComponentStore')
     }
     $after=if($cleanup){try{Get-RepairFreeSpace}catch{''}}else{''}
-    $result=@{Status=if($r.RebootRequired){'REBOOT_REQUIRED'}elseif($r.ExitCode -ne 0){'FAILED'}elseif(!$cleanup){'COMPONENT_ANALYZED'}elseif($verify.ExitCode -eq 0){'CLEANUP_COMPLETED'}else{'PARTIAL'};Execution=$r;Verification=$verify;FreeSpaceDelta=Compare-FreeSpace $before $after}
+    $result=@{Status=if($r.RebootRequired){'REBOOT_REQUIRED'}elseif($r.ExitCode -ne 0){'FAILED'}elseif(!$cleanup){'COMPONENT_ANALYZED'}elseif($verify.RebootRequired){'REBOOT_REQUIRED'}elseif($verify.ExitCode -eq 0 -and (Test-RepairComponentAnalysis $verify)){'CLEANUP_COMPLETED'}else{'PARTIAL'};Execution=$r;Verification=$verify;Protection=$protection;BeforeFree=$before;AfterFree=$after;FreeSpaceDelta=Compare-FreeSpace $before $after}
    }
   }
   Send-RepairResult $result
@@ -729,6 +846,6 @@ try {
  if($Operation -in @('ComponentResetBase','StabilizationCheck') -and !$result -and !$leaseHeld) {
   Send-RepairResult (Save-StabilizationGate 'SERVICING_LOCK_UNCONFIRMED' $errorText)
  }else{
-  Send-RepairResult @{Status='FAILED';Error=$errorText}
+  Send-RepairResult @{Status=if($errorText -eq 'NATIVE_TIMEOUT' -or (Test-Path -LiteralPath (Join-Path $Evidence 'timeout.json'))){'TIMEOUT'}elseif($errorText -in @('CANCELLED','STOP_BEFORE_NATIVE_STAGE')){ 'CANCELLED' }else{'FAILED'};Error=$errorText}
  }
 }

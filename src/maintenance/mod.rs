@@ -3,6 +3,7 @@ mod discover;
 pub(crate) use discover::{active_local_appdata, windows as windows_root};
 mod file_tools;
 mod files;
+pub(crate) mod hosts;
 mod native;
 mod rules;
 mod smart;
@@ -251,6 +252,7 @@ pub struct Maintenance {
     settings_open: bool,
     file_tools: file_tools::Tools,
     startup_tools: startup::Tools,
+    pub(crate) hosts: hosts::Editor,
     result_open: bool,
     smart: Option<smart::State>,
     operation_started: bool,
@@ -523,6 +525,12 @@ impl Maintenance {
 
     pub fn take_operation_started(&mut self) -> bool {
         std::mem::take(&mut self.operation_started)
+    }
+
+    pub fn take_hosts_journal(&mut self) -> Option<String> {
+        let entry = self.hosts.take_journal()?;
+        self.history.push(entry.clone());
+        Some(entry)
     }
 
     pub fn take_evidence(&mut self) -> Option<Vec<EvidenceFile>> {

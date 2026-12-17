@@ -156,6 +156,17 @@ pub enum Operation {
     ComponentResetBase,
 }
 impl Operation {
+    pub(crate) fn supervised(&self) -> bool {
+        matches!(
+            self,
+            Self::StabilizationCheck
+                | Self::ComponentAnalysis
+                | Self::CheckVolume(_)
+                | Self::CheckSystem(_)
+                | Self::SfcFile { .. }
+                | Self::DismCheckHealth
+        )
+    }
     pub fn mutating(&self) -> bool {
         matches!(
             self,
@@ -427,6 +438,57 @@ pub fn rows<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 pub struct OperationProgress {
     pub phase: String,
     pub percent: Option<f32>,
+    pub idle: u64,
+    pub stage_seconds: u64,
+    pub watch: String,
+}
+impl OperationProgress {
+    pub fn workflow(&self) -> Option<f32> {
+        let completed = match self.phase.as_str() {
+            "READINESS" => 0.,
+            "SCAN_HEALTH" => 1.,
+            "VERIFY_SFC" => 2.,
+            "ANALYZE_STORE" => 3.,
+            _ => return None,
+        };
+        Some(
+            ((completed + self.percent.unwrap_or_default().clamp(0., 100.) / 100.) / 4.0_f32)
+                .min(0.999),
+        )
+    }
+    pub fn purpose(&self, ru: bool) -> Option<&'static str> {
+        match self.phase.as_str() {
+            "READINESS" => Some(if ru {
+                "Готовность Windows"
+            } else {
+                "Windows readiness"
+            }),
+            "SCAN_HEALTH" => Some("DISM · ScanHealth"),
+            "VERIFY_SFC" => Some("SFC · VerifyOnly"),
+            "ANALYZE_STORE" => Some("WinSxS · AnalyzeComponentStore"),
+            _ => None,
+        }
+    }
+}
+#[test]
+fn workflow_cannot_certify_its_own_completion() {
+    for phase in ["READINESS", "SCAN_HEALTH", "VERIFY_SFC", "ANALYZE_STORE"] {
+        for percent in [
+            None,
+            Some(-1.),
+            Some(0.),
+            Some(97.9),
+            Some(100.),
+            Some(101.),
+        ] {
+            let p = OperationProgress {
+                phase: phase.into(),
+                percent,
+                ..Default::default()
+            };
+            assert!((0.0..1.0).contains(&p.workflow().unwrap()));
+        }
+    }
 }
 
 pub type LiveProgress = Arc<Mutex<OperationProgress>>;
@@ -676,6 +738,10 @@ pub(crate) fn load_history(root: &Path, identity: &str, cancel: &AtomicBool) -> 
             continue;
         }
         let mut detail = read_bounded(&path.join("result.txt"), 4 * 1024 * 1024)
+            .or_else(|| {
+                read_bounded(&path.join("supervision.json"), 65536)
+                    .map(|v| format!("WSD_REPAIR_CENTER {v}"))
+            })
             .or_else(|| native_history_result(&path))
             .unwrap_or_default();
         let mut boot_detail = String::new();
@@ -824,12 +890,13 @@ pub fn run(
         std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let q = json::string;
         let record = format!(
-            "{{\"computer\":{},\"operation\":{},\"kind\":{},\"confirmed\":{},\"producer_version\":{},\"started_at\":{},\"planned_command\":{}}}",
+            "{{\"computer\":{},\"operation\":{},\"kind\":{},\"confirmed\":{},\"producer_version\":{},\"build_id\":{},\"started_at\":{},\"planned_command\":{}}}",
             q(&identity),
             q(op.label()),
             q(op.parameters().0),
             op.mutating(),
             q(crate::APP_VERSION),
+            q(env!("WSD_BUILD_ID")),
             q(&crate::repair::timestamp()),
             q(&op.command_preview())
         );
@@ -890,7 +957,9 @@ pub fn run(
             expected
         };
         let expected = match &op {
-            Operation::VerifyPreviousWindows | Operation::ComponentResetBase => snapshot.clone(),
+            Operation::VerifyPreviousWindows
+            | Operation::ComponentResetBase
+            | Operation::ComponentCleanup => snapshot.clone(),
             Operation::DismSourceProbe(source) => {
                 serde_json::json!({"Source":source.json()}).to_string()
             }
@@ -904,7 +973,9 @@ pub fn run(
             _ => expected,
         };
         let script = payload(kind, target, &dir, &expected, &root);
-        let protect_servicing = op.mutating() || matches!(op, Operation::CheckVolume(_));
+        // Servicing uses a cooperative stage watchdog. A workflow deadline would kill
+        // the third native reader even when every individual check is healthy.
+        let protect_servicing = op.mutating() || op.supervised();
         let servicing = protect_servicing.then_some(dir.as_path());
         let raw = match run_process(&script, &cancel, servicing, Some(&progress)) {
             Ok(raw) => normalize_result(&op, raw)?,
@@ -976,7 +1047,11 @@ pub fn run(
         },
         Err(e) => {
             let _ = std::fs::write(dir.join("failure.txt"), &e);
-            let code = if cancel.load(Ordering::SeqCst) {
+            let code = if e.starts_with("TIMEOUT ·") {
+                "TIMEOUT"
+            } else if e.starts_with("CANCEL_PENDING ·") {
+                "CANCEL_PENDING"
+            } else if cancel.load(Ordering::SeqCst) {
                 "CANCELLED"
             } else {
                 "FAILED"
@@ -986,7 +1061,14 @@ pub fn run(
                 json::string(code),
                 format_args!("\"Error\":{}", json::string(&e))
             );
-            let _ = std::fs::write(dir.join("result.txt"), &raw);
+            if !dir.join("supervision.json").exists() {
+                let _ = std::fs::write(dir.join("result.txt"), &raw);
+            }
+            let id = dir.file_name().unwrap_or_default().to_string_lossy();
+            let terminal = serde_json::json!({"repair_id":id,"computer":identity,"check":op.parameters().0,"source":"REPAIR_CENTER","status":code,"repair_status":"RESULT_UNKNOWN","error":e,"completed_at":crate::repair::timestamp(),"elapsed_ms":start.elapsed().as_millis()});
+            if !dir.join("supervision.json").exists() {
+                let _ = std::fs::write(dir.join(format!("result-{id}.json")), terminal.to_string());
+            }
             ResultRecord {
                 directory: dir,
                 raw,
@@ -1212,6 +1294,8 @@ pub fn status_label(code: &str) -> &str {
         "COMPARISON" => "Сравнение отчётов",
         "REMOVAL_VERIFIED" => "Удаление продукта подтверждено",
         "REBOOT_REQUIRED" => "Требуется ручная перезагрузка",
+        "TIMEOUT" => "Истекло время наблюдения · проверьте состояние процесса",
+        "CANCEL_PENDING" => "Ожидается безопасная остановка",
         "FAILED" => "Ошибка выполнения",
         "PRODUCT_ANALYZED" => {
             "Анализ выбранной программы завершён; отсутствие событий не доказывает исправность"
@@ -1312,26 +1396,43 @@ fn run_process(
         let mut chunk = [0u8; 16384];
         loop {
             let n = stdout.read(&mut chunk)?;
-            if n == 0 {
+            let eof = n == 0;
+            if eof && parsed == bytes.len() {
                 break;
             }
+            let n = if eof {
+                chunk[0] = b'\n';
+                1
+            } else {
+                n
+            };
             let keep = n.min((16 * 1024 * 1024 + 1usize).saturating_sub(bytes.len()));
             bytes.extend_from_slice(&chunk[..keep]);
             if let Some(progress) = &progress
-                && let Some(end) = chunk[..keep].iter().rposition(|&b| b == b'\n')
+                && let Some(end) = chunk[..keep]
+                    .iter()
+                    .rposition(|&b| matches!(b, b'\n' | b'\r'))
             {
                 let end = bytes.len() - keep + end + 1;
                 let text = String::from_utf8_lossy(&bytes[parsed..end]);
                 for line in text
-                    .lines()
+                    .split(['\r', '\n'])
                     .filter_map(|line| line.strip_prefix("WSD_REPAIR_PROGRESS "))
                 {
                     if let Some(value) = json::parse(line.trim()) {
                         let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                         if field(&value, "Phase") != p.phase {
-                            p.percent = None;
+                            *p = OperationProgress::default();
                         }
                         p.phase = field(&value, "Phase").into();
+                        if let Some(n) = number(&value, "ActivityAge") {
+                            p.idle = n as u64;
+                            p.watch = field(&value, "Watch").into();
+                            p.stage_seconds =
+                                number(&value, "StageSeconds").unwrap_or_default() as u64;
+                        } else {
+                            p.idle = 0;
+                        }
                         if let Some(n) =
                             number(&value, "Percent").filter(|n| (0.0..=100.0).contains(n))
                         {
@@ -1340,6 +1441,12 @@ fn run_process(
                     }
                 }
                 parsed = end;
+            }
+            if eof {
+                if keep > 0 {
+                    bytes.pop();
+                }
+                break;
             }
         }
         Ok::<_, std::io::Error>(bytes)
@@ -1366,7 +1473,14 @@ fn run_process(
     let sent = input.write_all(script.as_bytes());
     drop(input);
     let end = if let Some(directory) = servicing {
+        // The worker owns the global servicing mutex. Detaching only relinquishes
+        // the UI wait. Its pipes remain drained and the child retains its lease.
         let mut signalled = false;
+        let mut requested = None;
+        let mut pulse = Instant::now();
+        let mut last_len = 0;
+        let mut sampled = None;
+        let timeline = directory.join("stages.jsonl");
         loop {
             if !signalled
                 && (cancel.load(Ordering::SeqCst) || crate::engine::SHUTDOWN.load(Ordering::SeqCst))
@@ -1376,6 +1490,32 @@ fn run_process(
                     crate::repair::timestamp(),
                 )
                 .is_ok();
+            }
+            if signalled {
+                requested.get_or_insert_with(Instant::now);
+            }
+            if sampled.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+                sampled = Some(Instant::now());
+                let len = std::fs::metadata(&timeline).map_or(0, |m| m.len());
+                if len > last_len {
+                    pulse = Instant::now();
+                    last_len = len;
+                }
+                let timed = directory.join("timeout.json").is_file()
+                    || pulse.elapsed() >= Duration::from_secs(2400);
+                let stopping = requested.is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
+                if (timed || stopping) && matches!(guard.child_mut().try_wait(), Ok(None)) {
+                    let _ = std::fs::write(
+                        directory.join("cancel-requested.txt"),
+                        crate::repair::timestamp(),
+                    );
+                    let state = if timed { "TIMEOUT" } else { "CANCEL_PENDING" };
+                    let record = serde_json::json!({"Status":state,"Supervisor":guard.child_mut().id(),"At":crate::repair::timestamp(),"OperationComplete":false,"VerifyBeforeRetry":true});
+                    let _ = std::fs::write(directory.join("supervision.json"), record.to_string());
+                    return Err(format!(
+                        "{state} · Проверка не завершена. Процесс обслуживания не прерван. Проверьте журнал перед повторным запуском."
+                    ));
+                }
             }
             match guard.child_mut().try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -1387,6 +1527,13 @@ fn run_process(
         guard.wait_or_cancel(cancel, Some(Duration::from_secs(300)))
     };
     drop(guard);
+    let draining = Instant::now();
+    while !runner.is_finished() || !err_reader.is_finished() {
+        if draining.elapsed() >= Duration::from_secs(10) {
+            return Err("TIMEOUT · Не закрыт канал вывода. Проверьте журнал операции.".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let bytes = runner
         .join()
         .map_err(|_| "Чтение результата прервано")?
@@ -1414,6 +1561,71 @@ fn run_process(
 #[cfg(test)]
 mod process_tests {
     use super::*;
+    #[test]
+    fn stalled_supervision_releases_ui_and_preserves_worker() {
+        let dir = std::env::temp_dir().join(format!("wd-watch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = format!(
+            r#"$dir='{}'
+        [IO.File]::WriteAllText("$dir\timeout.json",'{{}}')
+        for($i=0;$i -lt 80;$i++){{if(Test-Path "$dir\cancel-requested.txt"){{break}};Start-Sleep -Milliseconds 100}}
+        [IO.File]::WriteAllText("$dir\exited.txt",'safe')"#,
+            dir.display().to_string().replace('\'', "''")
+        );
+        let start = Instant::now();
+        let err = run_process(&script, &AtomicBool::new(false), Some(&dir), None).unwrap_err();
+        assert!(err.starts_with("TIMEOUT") && start.elapsed().as_secs() < 8);
+        assert!(dir.join("supervision.json").exists());
+        for _ in 0..40 {
+            if std::fs::read_to_string(dir.join("exited.txt"))
+                .ok()
+                .as_deref()
+                == Some("safe")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("exited.txt")).unwrap(),
+            "safe"
+        );
+        for file in [
+            "supervision.json",
+            "cancel-requested.txt",
+            "timeout.json",
+            "exited.txt",
+        ] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    #[ignore = "303 seconds of real elapsed time, harmless markers only"]
+    fn supervised_stabilization_exceeds_300s() {
+        assert!(Operation::StabilizationCheck.supervised());
+        let folder = std::env::temp_dir().join(format!("wsd146-clock-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let start = Instant::now();
+        let progress = LiveProgress::default();
+        let test = r#"foreach($name in 'SCAN_HEALTH','VERIFY_SFC','ANALYZE_STORE'){
+          [Console]::WriteLine('WSD_REPAIR_PROGRESS '+(@{Phase=$name;Percent=97.9}|ConvertTo-Json -Compress))
+          Start-Sleep -Seconds 101
+        }
+        [Console]::Write('WSD_REPAIR_CENTER {"Status":"OK"}')"#;
+        let raw = run_process(
+            test,
+            &AtomicBool::new(false),
+            Some(&folder),
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(start.elapsed().as_secs() > 300);
+        assert_eq!(progress.lock().unwrap().phase, "ANALYZE_STORE");
+        assert_eq!(field(&parse(&raw).unwrap(), "Status"), "OK");
+        println!("elapsed={:?}", start.elapsed());
+        std::fs::remove_dir(folder).unwrap();
+    }
     #[test]
     fn read_worker_cancels_and_drains_oversized_output_without_deadlock() {
         if crate::ps_exec::test_host().is_none() {

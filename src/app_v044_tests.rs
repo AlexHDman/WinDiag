@@ -142,10 +142,22 @@ fn page_tabs_switch_between_diagnostics_and_hardware() {
         assert!(texts.iter().any(|t| t == d.gpo_row_label));
         // v1.0: report actions live in the journal header; the idle
         // "Диагностика не выполнялась" block is gone.
+        assert!(texts.iter().any(|t| t
+            == if lang == Language::Ru {
+                "Постер 1"
+            } else {
+                "Poster 1"
+            }));
+        assert!(texts.iter().any(|t| t
+            == if lang == Language::Ru {
+                "Постер 2"
+            } else {
+                "Poster 2"
+            }));
         assert!(
-            texts
+            !texts
                 .iter()
-                .any(|t| t == if lang == Language::Ru { "ИИ" } else { "AI" })
+                .any(|t| matches!(t.as_str(), "ИИ" | "AI" | "Копия" | "Copy"))
         );
         assert!(!texts.iter().any(|t| t == d.result_idle));
         // GPO / ADMX is a very small secondary card (title + one line).

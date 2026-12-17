@@ -48,43 +48,40 @@ pub fn directory(primary: &Path, fallback: &Path) -> Result<(PathBuf, Option<Str
     }
 }
 fn exe_hash() -> String {
-    #[cfg(test)]
+    crate::manifest::binary_sha256().unwrap_or("UNKNOWN").into()
+}
+
+pub(crate) fn recovered_status(result: &[u8], failure: bool) -> &'static str {
+    let raw = String::from_utf8_lossy(result);
+    let status = raw.lines().rev().find_map(|line| {
+        line.trim_start_matches('\u{feff}')
+            .strip_prefix("WSD_REPAIR_CENTER ")
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+    });
+    match status
+        .as_ref()
+        .and_then(|v| v.get("Status"))
+        .and_then(|v| v.as_str())
     {
-        "SYNTHETIC_TEST_EXE".into()
-    }
-    #[cfg(not(test))]
-    {
-        static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        HASH.get_or_init(|| {
-            let Ok(p) = std::env::current_exe() else {
-                return "UNKNOWN".into();
-            };
-            let cmd = format!(
-                "(Get-FileHash -LiteralPath '{}' -Algorithm SHA256 -ErrorAction Stop).Hash",
-                p.to_string_lossy().replace('\'', "''")
-            );
-            crate::ps_exec::run_powershell(
-                "powershell.exe",
-                &cmd,
-                std::time::Duration::from_secs(30),
-            )
-            .ok()
-            .map(|s| s.trim().trim_start_matches('\u{feff}').to_owned())
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .unwrap_or("UNKNOWN".into())
-        })
-        .clone()
+        Some("CANCELLED") => "CANCELLED",
+        Some("TIMEOUT") => "TIMEOUT",
+        Some("FAILED") => "FAILED",
+        Some("TOOL_LAUNCHED") if !failure => "STARTED",
+        Some("REBOOT_REQUIRED") if !failure => "REBOOT_REQUIRED",
+        _ if failure => "FAILED",
+        _ => "COMPLETED_UNVERIFIED",
     }
 }
 pub fn start(dir: &Path, computer: &str, plan: &Plan, admin: bool) -> Result<(), String> {
     let q = json::string;
     let id = dir.file_name().unwrap_or_default().to_string_lossy();
     let text = format!(
-        "{{\"repair_id\":{},\"computer\":{},\"started_at\":{},\"producer_version\":{},\"exe_sha256\":{},\"check\":{},\"command\":{},\"verification_command\":{},\"initial_admin\":{},\"original_finding\":{},\"status\":\"STARTED\"}}",
+        "{{\"repair_id\":{},\"computer\":{},\"started_at\":{},\"producer_version\":{},\"build_id\":{},\"exe_sha256\":{},\"check\":{},\"command\":{},\"verification_command\":{},\"initial_admin\":{},\"original_finding\":{},\"status\":\"STARTED\"}}",
         q(&id),
         q(computer),
         q(&repair::timestamp()),
         q(crate::APP_VERSION),
+        q(env!("WSD_BUILD_ID")),
         q(&exe_hash()),
         q(plan.check.key()),
         q(&plan.command()),
@@ -205,17 +202,17 @@ pub fn collect(roots: &[PathBuf], computer: &str) -> Vec<EvidenceFile> {
                         .replace('\\', "/");
                     match fs::read(&path) {
                         Ok(bytes) => {
-                            if relative.starts_with("result-") && relative.ends_with(".json") {
-                                if let Some(v) = json::parse(&String::from_utf8_lossy(&bytes)) {
-                                    if !s(&v, "repair_id").is_empty() {
-                                        terminal = true;
-                                        terminal_ids.insert(id.clone());
-                                        files.insert(
-                                            format!("Repair_{}.json", s(&v, "repair_id")),
-                                            bytes.clone(),
-                                        );
-                                    }
-                                }
+                            if relative.starts_with("result-")
+                                && relative.ends_with(".json")
+                                && let Some(v) = json::parse(&String::from_utf8_lossy(&bytes))
+                                && !s(&v, "repair_id").is_empty()
+                            {
+                                terminal = true;
+                                terminal_ids.insert(id.clone());
+                                files.insert(
+                                    format!("Repair_{}.json", s(&v, "repair_id")),
+                                    bytes.clone(),
+                                );
                             }
                             files.insert(format!("RepairHistory/{id}/{relative}"), bytes);
                         }
@@ -224,12 +221,16 @@ pub fn collect(roots: &[PathBuf], computer: &str) -> Vec<EvidenceFile> {
                 }
             }
             if !terminal {
-                let q = json::string;
-                let unknown = format!(
-                    "{{\"repair_id\":{},\"check\":{},\"status\":\"COMPLETED_UNVERIFIED\",\"repair_status\":\"RESULT_UNKNOWN\",\"message\":\"Итог операции не сохранён; неизвестно, завершилась ли команда. Повторить диагностику\"}}",
-                    q(&id),
-                    q(s(&context, "check"))
-                );
+                let result = files
+                    .get(&format!("RepairHistory/{id}/result.txt"))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let failure = files
+                    .get(&format!("RepairHistory/{id}/failure.txt"))
+                    .is_some_and(|b| !b.is_empty());
+                let status = recovered_status(result, failure);
+                let unknown=serde_json::json!({"repair_id":id,"check":context.get("check").or_else(||context.get("kind")).and_then(|v|if let Value::Str(s)=v{Some(s.as_str())}else{None}),
+                "status":status,"repair_status":"RESULT_UNKNOWN","origin":"RECOVERED_OPERATION","verification":"UNKNOWN","started_at":s(&context,"started_at"),"evidence":format!("RepairHistory/{id}/"),"message":if status=="COMPLETED_UNVERIFIED"{"Итог операции не сохранён"}else{"Восстановлено по журналу операции"}}).to_string();
                 files.insert(format!("Repair_{id}_recovered.json"), unknown.into_bytes());
             }
         }
@@ -255,4 +256,17 @@ pub fn collect(roots: &[PathBuf], computer: &str) -> Vec<EvidenceFile> {
         .into_iter()
         .map(|(n, b)| EvidenceFile::new(n, b))
         .collect()
+}
+
+#[test]
+fn recovered_terminal_is_not_a_repair_claim() {
+    assert_eq!(
+        recovered_status(br#"WSD_REPAIR_CENTER {"Status":"FAILED"}"#, true),
+        "FAILED"
+    );
+    assert_eq!(
+        recovered_status(br#"WSD_REPAIR_CENTER {"Status":"TOOL_LAUNCHED"}"#, false),
+        "STARTED"
+    );
+    assert_eq!(recovered_status(b"", false), "COMPLETED_UNVERIFIED");
 }

@@ -278,7 +278,7 @@ where
     let drive = inspect_drive(&directory)?;
     if drive.available_bytes < DIAGNOSTIC_REQUIRED_BYTES {
         return Err(io::Error::other(format!(
-            "insufficient free space: {} bytes available, {} bytes plus 128 MiB reserve required",
+            "insufficient free space: {} bytes available, {} bytes plus 134.22 MB reserve required",
             drive.available_bytes, profile.test_file_size
         )));
     }
@@ -485,7 +485,7 @@ fn aggregate_diagnostic_passes(
         && write_variation_percent <= profile.stable_spread_limit_percent;
     Ok(StorageDiagnosticSummary {
         profile,
-        preparation_method: "one unmeasured 512 MiB QD4 OVERLAPPED write plus FlushFileBuffers",
+        preparation_method: "one unmeasured 536.87 MB QD4 OVERLAPPED write plus FlushFileBuffers",
         preparation_elapsed,
         summary_read_mib_s,
         summary_write_mib_s,
@@ -522,7 +522,7 @@ pub fn run_with_cancel(
     let drive = inspect_drive(&config.directory)?;
     if drive.available_bytes < config.test_file_size.saturating_add(128 * 1024 * 1024) {
         return Err(io::Error::other(format!(
-            "insufficient free space: {} bytes available, {} bytes plus 128 MiB reserve required",
+            "insufficient free space: {} bytes available, {} bytes plus 134.22 MB reserve required",
             drive.available_bytes, config.test_file_size
         )));
     }

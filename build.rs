@@ -132,6 +132,9 @@ fn embed_app_manifest() {
 /// by the title, the manifest, the EXE VERSIONINFO strings and the release
 /// folder.
 fn display_version(semver: &str) -> String {
+    if cfg!(feature = "satin-soft") && semver == "1.47.0" {
+        return "1.47a".to_owned();
+    }
     let parts: Vec<&str> = semver.split('.').collect();
     match parts.as_slice() {
         [major, minor, "0"] => format!("{major}.{minor}"),
@@ -176,6 +179,18 @@ fn main() {
     println!("cargo:rustc-env=WSD_DISPLAY_VERSION={display}");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rustc-env=WSD_BUILD_DATE={}", build_date());
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=embedded/WinStateDiag");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    println!("cargo:rustc-env=WSD_BUILD_EPOCH={}", now.as_secs());
+    println!(
+        "cargo:rustc-env=WSD_BUILD_ID={display}-{}-{}-{:x}",
+        commit.get(..10).unwrap_or(&commit),
+        if dirty == Some(true) { "dirty" } else { "tree" },
+        now.as_nanos()
+    );
     embed_graphic_report_template();
     embed_lhm_bundle();
     embed_portable_payload();

@@ -15,7 +15,15 @@ pub fn ram_check(files: &[EvidenceFile]) -> Option<crate::deep_checks::ExpcCheck
     files.iter().filter(|f| f.name.starts_with("Hardware_") && f.name.ends_with(".json")).rev().find_map(|f| {
         let text = std::str::from_utf8(&f.bytes).ok()?;
         let h = json::parse(text.trim_start_matches('\u{feff}'))?;
-        let i = h.get("Ram")?.get("Intelligence")?;
+        let ram = h.get("Ram")?;
+        let i = ram.get("Intelligence")?;
+        if s(ram, "Topology") == "ONBOARD_LPDDR" || s(i, "XmpActive") == "NOT_APPLICABLE" {
+            return Some(crate::deep_checks::ExpcCheck {
+                key: "RAM configuration".into(),
+                status: if s(i,"Status")=="ATTENTION" {"ATTENTION"}else{"INFO"}.into(),
+                detail: format!("LPDDR · профиль XMP неприменим · скорость по SMBIOS {} MT/s · {}", i.get("CurrentMTs").map(compact).unwrap_or_default(), i.get("Notes").map(compact).unwrap_or_default()),
+            });
+        }
         Some(crate::deep_checks::ExpcCheck {
             key: "RAM configuration".into(),
             status: match s(i,"Status") { "ATTENTION" => "ATTENTION", "CONFIGURATION_MATCH" => "INFO", _ => "UNKNOWN" }.into(),

@@ -5,7 +5,7 @@ use crate::crash_dump::{BugcheckEvent, BugcheckSource, Inventory, is_generic_mod
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const RULES_VERSION: &str = "IntelliBSOD-correlation-3.0.1";
+pub(super) const RULES_VERSION: &str = "IntelliBSOD-correlation-3.0.2";
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Evidence {
@@ -368,9 +368,9 @@ pub(super) fn related<'a>(
         return vec![];
     };
     let boot = event.boot.as_ref().and_then(|b| b.unix_seconds);
-    let not_before = boot.unwrap_or(i64::MIN).max(epoch.saturating_sub(300));
+    let not_before = boot.unwrap_or(i64::MIN).max(epoch.saturating_sub(1800));
     let begin = index.partition_point(|&(t, _)| t < not_before);
-    let end = index.partition_point(|&(t, _)| t <= epoch.saturating_add(300));
+    let end = index.partition_point(|&(t, _)| t <= epoch.saturating_add(600));
     let host = event
         .evidence
         .iter()
@@ -405,8 +405,12 @@ pub(super) fn related<'a>(
             })
         })
         .collect();
-    matches.sort_by_key(|item| item.seconds_apart.abs());
-    matches.truncate(12);
+    // Keep the nearest context bounded for a storm of events. Full records live in associated_events.
+    if matches.len() > 100 {
+        matches.sort_by_key(|item| item.seconds_apart.abs());
+        matches.truncate(100);
+        matches.sort_by_key(|item| item.seconds_apart);
+    }
     matches
 }
 

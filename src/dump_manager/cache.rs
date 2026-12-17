@@ -18,7 +18,15 @@ pub(super) fn root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("user profile is not available"))?;
     wer::plain_directory(&profile)?;
     let mut root = profile;
-    for segment in ["EXPC", "WinStateDiag", "IntelliBSOD"] {
+    for segment in [
+        "EXPC",
+        if cfg!(feature = "development") {
+            "WinDiagDevelopment"
+        } else {
+            "WinStateDiag"
+        },
+        "IntelliBSOD",
+    ] {
         root.push(segment);
         match fs::create_dir(&root) {
             Ok(()) => {}

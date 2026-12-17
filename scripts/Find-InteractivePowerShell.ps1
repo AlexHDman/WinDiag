@@ -69,3 +69,4 @@ foreach ($raw in $roots) {
     })
 }
 Write-Output ('WSD_SHELL ' + (ConvertTo-Json -InputObject $result.ToArray() -Compress))
+

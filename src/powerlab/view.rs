@@ -451,7 +451,21 @@ impl Monitor {
                 .filter(|m| in_group(m, self.view.group))
                 .take(4)
                 .collect();
-            if cards.is_empty() {
+            let fallback = matches!(self.view.group, None | Some(Group::Battery))
+                && !self.passport_batteries.is_empty();
+            if fallback {
+                for row in &self.passport_batteries {
+                    ui.label(format!(
+                        "{} · {row}",
+                        if ru {
+                            "Снимок оборудования"
+                        } else {
+                            "Hardware snapshot"
+                        }
+                    ));
+                }
+            }
+            if cards.is_empty() && !fallback {
                 ui.label(l("Нет доступных показаний выбранного раздела"));
             }
             for m in cards {

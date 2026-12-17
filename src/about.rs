@@ -11,16 +11,16 @@ const BUILD_DATE: &str = env!("WSD_BUILD_DATE");
 
 const CHANGES: &[(&str, &str)] = &[
     (
-        "Более компактная страница ремонта и просмотр лицензий",
-        "Compact repair page and license viewer",
+        "IntelliStorage 3.0 · выбор диска, SMART и история",
+        "IntelliStorage 3.0 · drive selection, SMART and history",
     ),
     (
-        "Уточнённые источники и счётчики аварий Windows",
-        "Windows crash sources and clearer counters",
+        "Сравнение с CrystalDiskInfo и импорт из Victoria",
+        "CrystalDiskInfo comparison and Victoria import",
     ),
     (
-        "Исправления окон накопителей и запуска PowerShell",
-        "Drive window and PowerShell launch fixes",
+        "Единый отчёт SMART и замеров B5",
+        "SMART and B5 results in one report",
     ),
 ];
 
@@ -182,14 +182,22 @@ impl AboutUi {
 
     fn information(&self, ru: bool) -> String {
         format!(
-            "EXPC WinDiag {}\n{}: {BUILD_DATE} UTC\nGitHub: {}",
+            "EXPC WinDiag {}\n{}: {BUILD_DATE} UTC\nGitHub: {}\n{}",
             github::installed(),
             tr(ru, "Дата сборки", "Build date"),
-            self.release.text(ru)
+            self.release.text(ru),
+            crate::manifest::build_identity()
         )
     }
 
     fn version_view(&self, ui: &mut Ui, ru: bool, light: bool) {
+        egui::CollapsingHeader::new(tr(ru, "Данные сборки", "Build identity")).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(crate::manifest::build_identity())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
         let logo = expc_header_logo(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             ui.image((logo.id(), vec2(110., 42.)));

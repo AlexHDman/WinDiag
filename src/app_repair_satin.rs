@@ -112,73 +112,48 @@ fn repair_dialog(
     open: &mut bool,
     mut add: impl FnMut(&mut egui::Ui),
 ) {
-    let scale = ctx.pixels_per_point();
-    let work = crate::window_placement::own_monitor_work_area();
-    let viewport = ctx.content_rect();
-    let available = work
-        .map(|area| egui::vec2(area.width as f32, area.height as f32) / scale)
-        .unwrap_or_else(|| viewport.size());
-    let margin = egui::vec2(36., 66.);
-    let size = egui::Vec2::from(preferred).min((available - margin).max(egui::vec2(300., 245.)));
-    let frame = repair_modal_frame(ctx);
-    let contents = |ui: &mut egui::Ui| {
-        repair_surface(ui);
-        repair_window_heading(ui, title, icon);
-        add(ui);
-    };
-    if ctx.embed_viewports() {
-        let mut close = false;
-        let mut contents = contents;
-        egui::Window::new(title)
-            .id(egui::Id::new(("repair-dialog", key)))
-            .title_bar(false)
-            .frame(frame)
-            .default_pos(viewport.center() - size * 0.5)
-            .default_size(size - egui::Vec2::splat(36.))
-            .max_size(size)
-            .resizable(true)
-            .open(open)
-            .show(ctx, |ui| {
-                let before = ui.available_rect_before_wrap();
-                contents(ui);
-                let rect = egui::Rect::from_min_size(
-                    before.right_top() + egui::vec2(-29., -7.),
-                    egui::Vec2::splat(28.),
-                );
-                let response = ui::satin::button(
-                    ui,
-                    rect,
-                    egui::Id::new(("repair-close", key)),
-                    "×",
-                    None,
-                    true,
-                    ui::satin::TOOL,
-                    17.,
-                );
-                close = response.clicked();
-            });
-        if close {
-            *open = false;
-        }
-        return;
-    }
-    let mut builder = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_inner_size(size)
-        .with_min_inner_size(egui::vec2(320., 270.).min(size))
-        .with_resizable(true);
-    if let Some(area) = work {
-        let monitor_origin = egui::pos2(area.left as f32 / scale, area.top as f32 / scale);
-        builder =
-            builder.with_position(monitor_origin + (available - size - egui::vec2(0., 26.)) * 0.5);
-    }
-    let mut contents = contents;
-    detail_window_configured(ctx, key, builder, open, |ui| {
-        frame.show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            contents(ui);
+    // Use the actual WinDiag owner for the tool and its confirmation.
+    // Only one layer is submitted by repair_center_page each frame.
+    let size = egui::Vec2::from(preferred)
+        .min((ctx.content_rect().size() - egui::vec2(60., 66.)).max(egui::vec2(160., 140.)));
+    let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    egui::Modal::new(egui::Id::new(("repair-dialog", key)))
+        .frame(repair_modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_width(size.x);
+            ui.set_height(size.y);
+            repair_surface(ui);
+            let top = ui.cursor().min;
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                    top,
+                    egui::vec2(size.x - 40., 42.),
+                )),
+                |ui| repair_window_heading(ui, title, icon),
+            );
+            let rect = egui::Rect::from_min_size(
+                top + egui::vec2(size.x - 32., 0.),
+                egui::Vec2::splat(32.),
+            );
+            close |= ui::satin::button(
+                ui,
+                rect,
+                egui::Id::new(("repair-close", key)),
+                "×",
+                None,
+                true,
+                ui::satin::TOOL,
+                18.,
+            )
+            .clicked();
+            if !close {
+                add(ui);
+            }
         });
-    });
+    if close {
+        *open = false;
+        ctx.request_repaint();
+    }
 }
 
 fn repair_modal_frame(ctx: &egui::Context) -> egui::Frame {

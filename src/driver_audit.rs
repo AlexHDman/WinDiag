@@ -2813,6 +2813,7 @@ pub fn progress_text(line: &str) -> Option<String> {
         format!("{}; {elapsed:.1} s", fields[1])
     })
 }
+#[cfg(test)]
 pub fn run_audit_with_cancel(
     work_dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,

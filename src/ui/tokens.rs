@@ -448,24 +448,60 @@ pub mod color {
         Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
     }
 
-    pub const BG_ROOT: Color32 = hex(0x000c18);
-    pub const BG_CARD: Color32 = hex(0x071928);
-    pub const BG_CARD_INNER: Color32 = hex(0x0a1b2d);
-    pub const BG_ROW: Color32 = hex(0x0b1e32);
+    pub const BG_ROOT: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x0b1421)
+    } else {
+        hex(0x000c18)
+    };
+    pub const BG_CARD: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x142438)
+    } else {
+        hex(0x071928)
+    };
+    pub const BG_CARD_INNER: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x102033)
+    } else {
+        hex(0x0a1b2d)
+    };
+    pub const BG_ROW: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x192e44)
+    } else {
+        hex(0x0b1e32)
+    };
     pub const BG_ROW_ACTIVE: Color32 = hex(0x012041);
     pub const BG_ROW_ACTIVE_SOFT: Color32 = hex(0x0b1f36);
-    pub const BG_FIELD: Color32 = hex(0x0f263b);
-    pub const BG_JOURNAL: Color32 = hex(0x041321);
+    pub const BG_FIELD: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x182e44)
+    } else {
+        hex(0x0f263b)
+    };
+    pub const BG_JOURNAL: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x0b192a)
+    } else {
+        hex(0x041321)
+    };
 
-    pub const BORDER_NORMAL: Color32 = hex(0x264864);
+    pub const BORDER_NORMAL: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x38556e)
+    } else {
+        hex(0x264864)
+    };
     pub const BORDER_INNER: Color32 = hex(0x132a3f);
-    pub const BORDER_FIELD: Color32 = hex(0x244560);
+    pub const BORDER_FIELD: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0x456480)
+    } else {
+        hex(0x244560)
+    };
     pub const BORDER_ACTIVE: Color32 = hex(0x3d7bb0);
     pub const BORDER_JOURNAL: Color32 = hex(0x10273b);
 
     pub const TEXT_PRIMARY: Color32 = hex(0xf4f7fa);
     pub const TEXT_BODY: Color32 = hex(0xc8d6e3);
-    pub const TEXT_SECONDARY: Color32 = hex(0xa3bbd2);
+    pub const TEXT_SECONDARY: Color32 = if cfg!(feature = "satin-soft") {
+        hex(0xb4c9dc)
+    } else {
+        hex(0xa3bbd2)
+    };
     pub const TEXT_MUTED: Color32 = hex(0x8ba7c4);
     pub const TEXT_SLOGAN: Color32 = hex(0x6688a8);
     pub const TEXT_TITLE: Color32 = hex(0x5ef7ff);

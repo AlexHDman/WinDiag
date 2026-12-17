@@ -147,30 +147,39 @@ mod ai_export_flow_tests {
         }
         assert!(app.ai_export.rx.is_none());
     }
-    fn click_a6() -> Vec<Action> {
+    fn click_a6(label: &str) -> Vec<Action> {
         let ctx = egui::Context::default();
         crate::ui::fonts::install(&ctx);
         let vm = crate::ui::fixture::master_vm();
         let mut actions = Vec::new();
         let mut vm = vm;
         vm.markdown_ready = true;
+        vm.session_zip_ready = true;
         vm.lang = Language::Ru;
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1200.))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600., 1200.),
+            )),
             ..Default::default()
         };
         let mut rendered = ctx.run_ui(input, |ui| {
             crate::ui::pages::draw_journal_compact(ui, egui::Pos2::ZERO, &vm, &mut actions);
         });
-        fn title_center(shape: &egui::Shape) -> Option<egui::Pos2> {
+        fn title_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
-                egui::Shape::Text(text) if text.galley.text() == "ИИ" =>
-                    Some(text.pos + text.galley.size() / 2.),
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(title_center),
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| title_center(s, label)),
                 _ => None,
             }
         }
-        let at = rendered.shapes.iter().find_map(|shape| title_center(&shape.shape)).expect("A6 AI button");
+        let at = rendered
+            .shapes
+            .iter()
+            .find_map(|shape| title_center(&shape.shape, label))
+            .expect("A6 visible action");
         rendered.textures_delta.clear();
         for pressed in [None, Some(true), Some(false)] {
             let mut input = egui::RawInput {
@@ -224,7 +233,19 @@ mod ai_export_flow_tests {
     fn action_worker_result_repeat_never_starts_diagnostics() {
         let (mut app, zip) = fixture();
         let before = std::fs::read(&zip).unwrap();
-        let actions = click_a6();
+        assert!(matches!(
+            click_a6("Постер 1").as_slice(),
+            [Action::CreatePoster(true)]
+        ));
+        assert!(matches!(
+            click_a6("Постер 2").as_slice(),
+            [Action::CreatePoster(false)]
+        ));
+        assert!(matches!(
+            click_a6("Отчёты").as_slice(),
+            [Action::OpenFolder]
+        ));
+        let actions = click_a6("ZIP");
         assert!(matches!(actions.as_slice(), [Action::ExportReportZip]));
         // The legacy contextual AI.zip stays available and never launches diagnostics.
         app.apply(Action::ExportAi);

@@ -608,7 +608,9 @@ pub fn show(
         }
     });
     let configured = rate(unique(dimms.iter().map(|d| d.configured_mt_s)), ru);
+    let lpddr = generation.to_ascii_uppercase().contains("LPDDR");
     let sockets = passport
+        .filter(|_| !lpddr)
         .and_then(|p| p.ram_slots)
         .map(|n| {
             let label = tr("Занято / свободно", "Occupied / free");
@@ -676,7 +678,8 @@ pub fn show(
             ui.label(format!("{size} · {generation} · {} {configured}", tr("Настроено", "Configured")));
             ui.label(&sockets);
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr("XMP/EXPO · чтение SPD недоступно", "XMP/EXPO · SPD unavailable"));
+                if lpddr {ui.label(tr("LPDDR · записи SMBIOS, физические слоты не подтверждены. XMP не применяется.","LPDDR · SMBIOS records, sockets unconfirmed. XMP not applicable."));}
+                else {ui.label(tr("XMP/EXPO · чтение SPD недоступно", "XMP/EXPO · SPD unavailable"));}
                 ui.label(tr("Фактическая частота · нет замера", "Live frequency · not measured"));
             });
             if dimms.iter().any(conflicting_rates) {

@@ -320,7 +320,25 @@ fn single_click_process_pipeline_and_failures() {
         assert!(app.repair_busy(), "did not start {name}");
         assert_eq!(app.repair_ui.elevation_requests, usize::from(!admin));
         let vm = app.build_vm(0.016, 1.0);
-        assert_eq!(vm.stages[check.step_index()].right_text, "RUNNING");
+        let row = &vm.stages[check.step_index()];
+        assert_eq!(row.state, RowState::Running);
+        assert_eq!(row.right_text, i18n::t(app.language).stage_running);
+        assert!(!app.repair_ui.open);
+        assert!(row.active && row.started && row.full_label.contains('/'));
+        app.apply(Action::ShowStageDetails(check.step_index()));
+        assert!(app.repair_ui.detail);
+        for page in [Page::Hardware, Page::Repair, Page::Diagnostics] {
+            app.apply(Action::SetPage(page));
+            assert!(app.page == page);
+        }
+        app.repair_ui.detail = false;
+        assert!(
+            app.repair_busy()
+                && !app
+                    .repair_ui
+                    .cancel
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        );
         assert!(!vm.stages[check.step_index()].repair_available);
         assert!(
             frame(&mut app, &ctx, vec![])
@@ -518,9 +536,20 @@ fn c1_repair_details_run_real_process_plumbing_from_an_empty_session() {
         assert_eq!(app.repair_ui.elevation_requests, usize::from(!elevated));
         assert!(app.repair_ui.active.as_ref().unwrap().1.before.is_none());
         assert!(
-            app.build_vm(0.016, 1.).stages.iter().all(|row| {
-                row.state == RowState::Pending && !row.started && row.result.is_none()
-            })
+            app.build_vm(0.016, 1.)
+                .stages
+                .iter()
+                .enumerate()
+                .all(|(i, row)| {
+                    if i == check.step_index() {
+                        row.state == RowState::Running
+                            && row.started
+                            && row.active
+                            && row.result.is_none()
+                    } else {
+                        row.state == RowState::Pending && !row.started && row.result.is_none()
+                    }
+                })
         );
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut observed = false;

@@ -1,5 +1,17 @@
 # Changelog
 
+## WinDiag 1.50 Production · 17.12.2026
+
+- A9 показывает команду и прогресс без блокирующего окна. Таймер диагностики останавливается после завершения. Исходное нарушение SFC остаётся в истории после подтверждённого восстановления.
+- Исправлен расчёт объёма записи Samsung 860 EVO 250 ГБ. Накопленные CRC отделены от новых ошибок интерфейса. B5 сообщает причину недоступности теста.
+- При переходе с 1.44 также доступны обслуживание файла hosts, проверка готовности WinDbg, обновлённая консоль PowerShell и единый диагностический ZIP.
+- Ручная проверка обновления остаётся открытой. [Заметки о выпуске и ограничения](docs/releases/v1.50.md).
+
+- A9 displays the command and progress without a blocking dialog. The timer stops on completion. Verified SFC repairs keep the original finding in history.
+- Corrected the Samsung 860 EVO 250 GB write counter, distinguished historical CRC counts from new interface errors and added specific B5 availability messages.
+- Changes since 1.44 also include hosts file maintenance, WinDbg readiness checks, an updated PowerShell console and a unified diagnostic ZIP.
+- Manual updater acceptance is pending. [Release notes and limitations](docs/releases/v1.50.md).
+
 ## WinDiag 1.44 · Доступ к Microsoft CDB · 09.12.2026
 
 - Проверка обновлений обращается к GitHub-репозиторию AlexHDman/WinDiag.

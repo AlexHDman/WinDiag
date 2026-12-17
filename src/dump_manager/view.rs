@@ -100,11 +100,32 @@ impl Manager {
         blocked: bool,
         audit: Option<&crate::driver_audit::AuditReport>,
     ) {
+        self.tools.prepare(root);
         if !self.open {
             return;
         }
         if !self.completed && !self.busy() && !blocked {
             self.scan_overview(ctx, existing.cloned(), false);
+        }
+        if self.completed && !blocked && !self.install_running && !self.busy() && !cfg!(test) {
+            if std::mem::take(&mut self.tools.auto_pending)
+                && self.tools.auto_analysis
+                && matches!(
+                    self.analyzer_check(),
+                    Some(super::analyzer::AnalyzerCheck::Ready { .. })
+                )
+            {
+                let queue = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| (r.local && self.queueable(i)).then_some(i))
+                    .collect();
+                self.analysis(ctx, queue, false, root.join("Symbols"), audit);
+            } else if self.page == Page::Analyzer && !self.tools.inspected {
+                self.tools.inspected = true;
+                self.tools.inspect(ctx, 0);
+            }
         }
         if !self.cleanup.open
             && (self.page != Page::Overview || self.result_journal)

@@ -74,6 +74,7 @@ fn compact_body_scroll_leaves_dock_stop_fixed_and_cancellation_pending_until_res
     *app.repair_center.progress.lock().unwrap() = crate::repair_center::OperationProgress {
         phase: "TOOL".into(),
         percent: Some(42.),
+        ..Default::default()
     };
     let ctx = egui::Context::default();
     fonts::install(&ctx);
@@ -364,4 +365,83 @@ fn source_requires_proven_index_and_keeps_distinct_architectures_and_paths() {
     assert_eq!(dism_source_status("MISMATCH", true), "Различается");
     assert_eq!(dism_source_status("MISMATCH", false), "Differs");
     assert!(verified_source_index(&settings, None).is_none());
+}
+
+#[test]
+fn repair_escape_returns_to_parent_and_never_authorizes() {
+    let ctx = egui::Context::default();
+    fonts::install(&ctx);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("repair-trace-enabled"), true));
+    let mut app = WinStateDiagApp {
+        page: Page::Repair,
+        ..Default::default()
+    };
+    let mut time = 0.;
+    let esc = || Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for detail in [
+        RepairDetail::Stabilization,
+        RepairDetail::Thumbnails,
+        RepairDetail::Update,
+        RepairDetail::Windows(DeepCheck::Chkdsk),
+        RepairDetail::Windows(DeepCheck::Dism),
+        RepairDetail::Windows(DeepCheck::Sfc),
+        RepairDetail::PreviousWindows,
+    ] {
+        for _ in 0..16 {
+            app.repair_center.detail = Some(detail);
+            captured(&mut app, &ctx, &mut time, vec![]);
+            app.stage_center_plan(CenterOp::UpdateDeepCleanup);
+            captured(&mut app, &ctx, &mut time, vec![]);
+            captured(&mut app, &ctx, &mut time, vec![esc()]);
+            assert!(
+                app.repair_center.plan.is_none()
+                    && app.repair_center.active_op.is_none()
+                    && !app.repair_center.confirmed
+            );
+            assert!(app.repair_center.detail == Some(detail));
+            captured(&mut app, &ctx, &mut time, vec![esc()]);
+            assert!(app.repair_center.detail.is_none());
+        }
+    }
+}
+
+#[test]
+fn window_close_request_rejects_nested_repair_without_exiting() {
+    let ctx = egui::Context::default();
+    fonts::install(&ctx);
+    let mut app = WinStateDiagApp {
+        page: Page::Repair,
+        ..Default::default()
+    };
+    for _ in 0..12 {
+        app.repair_center.detail = Some(RepairDetail::Stabilization);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut frame = ctx.run_ui(input, |_| {
+            assert!(!app.advance_exit(&ctx));
+        });
+        frame.textures_delta.clear();
+        assert!(
+            frame.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose))
+        );
+        assert!(
+            app.repair_center.detail.is_none()
+                && app.exit_request.is_none()
+                && !app.repair_center.confirmed
+        );
+    }
 }

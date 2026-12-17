@@ -727,6 +727,40 @@ function Invoke-NativeWithProgress {
     $lastPercent = $null
     $chkdskStage=''
     $exitCode=$null; $exitCodeKnown=$false
+    # Keep the final command transcript intact. Send only new text to the A9 viewer.
+    $streamState=@{stdout='';stderr='';phase=$null;pct=$null}
+    $emitFrame={
+        param([string]$outText,[string]$errText,[bool]$isEnd)
+        if(!$isEnd -and $outText -ceq $streamState.stdout -and $errText -ceq $streamState.stderr){return}
+        $restart=(!$outText.StartsWith($streamState.stdout,[StringComparison]::Ordinal) -or !$errText.StartsWith($streamState.stderr,[StringComparison]::Ordinal))
+        $outDelta=if($restart){$outText}else{$outText.Substring($streamState.stdout.Length)}
+        $errDelta=if($restart){$errText}else{$errText.Substring($streamState.stderr.Length)}
+        $streamState.stdout=$outText
+        $streamState.stderr=$errText
+        $phaseText=$outText
+        if($Chkdsk){
+            $hits=[regex]::Matches($outText,'(?im)(?:^|[\r\n])\s*(?:Stage|Этап|Стадия)\s+(\d+)\s*[:.]')
+            if($hits.Count){
+                $hit=$hits[$hits.Count-1]; $phaseText=$outText.Substring($hit.Index)
+                $streamState.phase=[int]$hit.Groups[1].Value
+            }
+            # Keep stage-local progress separate from a reported Total percentage.
+            $phaseText=$phaseText -replace '(?i)(?:Total|Всего|Общий прогресс)\s*[:=]?\s*\d+(?:[.,]\d+)?\s*%',''
+        }
+        $v=Get-LatestPercentFromText -Text $phaseText
+        if($errDelta -and !$outDelta){$ev=Get-LatestPercentFromText -Text $errText;if($null -ne $ev){$v=$ev}}
+        $streamState.pct=$v
+        $n=[Math]::Max($outDelta.Length,$errDelta.Length)
+        for($j=0;$j -lt [Math]::Max(1,$n);$j+=8192){
+            $obj=[ordered]@{label=$Label;phase=$streamState.phase;pct=$v;reset=($restart -and $j -eq 0);end=$isEnd;code=$exitCode
+                out=if($j -lt $outDelta.Length){$outDelta.Substring($j,[Math]::Min(8192,$outDelta.Length-$j))}else{''}
+                err=if($j -lt $errDelta.Length){$errDelta.Substring($j,[Math]::Min(8192,$errDelta.Length-$j))}else{''}
+            }
+            [Console]::Out.WriteLine('WSD_A9|'+($obj|ConvertTo-Json -Compress))
+        }
+        [Console]::Out.Flush()
+    }
+
 
     try {
         Write-Host ''
@@ -752,12 +786,10 @@ function Invoke-NativeWithProgress {
             Start-Sleep -Milliseconds 350
 
             $textNow = Read-TextFileAuto -Path $stdoutPath
-            $pct = Get-LatestPercentFromText -Text $textNow
-            if ($null -ne $pct) { $lastPercent = [double]$pct }
-            if ($Chkdsk) {
-                $reports=[regex]::Matches($textNow,'(?im)^\s*(?:Stage|Этап)\s+(\d+)\s*[.:]')
-                if ($reports.Count) { $chkdskStage=' ['+$reports[$reports.Count-1].Groups[1].Value+']' }
-            }
+            $errNow=Read-TextFileAuto -Path $stderrPath
+            & $emitFrame $textNow $errNow $false
+            $lastPercent=$streamState.pct
+            if($null -ne $streamState.phase){$chkdskStage=' ['+$streamState.phase+']'}
 
             Show-LiveProgress -Label $Label -Percent $lastPercent -Elapsed $sw.Elapsed
 
@@ -827,6 +859,7 @@ function Invoke-NativeWithProgress {
             $finalOut=Read-TextFileAuto -Path $stdoutPath
             $finalErr=Read-TextFileAuto -Path $stderrPath
         }
+        & $emitFrame $finalOut $finalErr $true
         $combined = $finalOut
 
         if (-not [string]::IsNullOrWhiteSpace($finalErr)) {
@@ -3130,12 +3163,32 @@ $continue = Invoke-Step -Number 8 -Title 'Ошибки приложений за
     try {$app = @(Get-WinEvent -FilterHashtable @{LogName='Application';Level=1,2;StartTime=$start} -ErrorAction Stop)}
     catch {if([string]$_.FullyQualifiedErrorId -match 'NoMatchingEventsFound'){$app=@()}else{Set-CheckStatus -Key 'Applications' -Status 'UNKNOWN' -Detail $_.Exception.Message;return}}
 
+    $shutdownHistory = @{}
+    if ($env:WSD_APPLICATION_SHUTDOWN_HISTORY) {
+        try {
+            foreach ($entry in @(Get-Content -LiteralPath $env:WSD_APPLICATION_SHUTDOWN_HISTORY -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)) {
+                if ($entry.computer -and $entry.log -and $entry.record_id -and $entry.utc) {
+                    # PowerShell 7 converts ISO strings into DateTime. Keep the same UTC precision as EventLog.
+                    $recordUtc = if ($entry.utc -is [datetime]) { $entry.utc.ToUniversalTime().ToString('o') } else { [string]$entry.utc }
+                    $shutdownHistory["$($entry.computer)|$($entry.log)|$($entry.record_id)|$recordUtc"] = $true
+                }
+            }
+        } catch {
+            $shutdownHistory.Clear()
+            Write-Log 'Applications: planned shutdown classification unavailable.'
+        }
+    }
     $classified = @(
         foreach ($event in $app) {
             $category = Get-ApplicationEventCategory -Event $event
             if (-not [string]::IsNullOrWhiteSpace($category)) {
                 [PSCustomObject]@{
                     Category     = $category
+                    Computer     = [string]$event.MachineName
+                    Channel      = [string]$event.LogName
+                    RecordId     = $event.RecordId
+                    Utc          = $(if ($event.TimeCreated) { $event.TimeCreated.ToUniversalTime().ToString('o') })
+                    ShutdownHistory = ($category -eq 'CrashHang' -and $event.TimeCreated -and $shutdownHistory.ContainsKey("$($event.MachineName)|$($event.LogName)|$($event.RecordId)|$($event.TimeCreated.ToUniversalTime().ToString('o'))"))
                     Signature    = Get-ApplicationIssueSignature -Event $event
                     TimeCreated  = $event.TimeCreated
                     Id           = $event.Id
@@ -3147,7 +3200,10 @@ $continue = Invoke-Step -Number 8 -Title 'Ошибки приложений за
         }
     )
 
-    $crashEvents = @($classified | Where-Object { $_.Category -eq 'CrashHang' })
+    $rawCrashEvents = @($classified | Where-Object Category -eq 'CrashHang')
+    $crashEvents = @($rawCrashEvents | Where-Object { -not $_.ShutdownHistory })
+    $shutdownCount = $rawCrashEvents.Count - $crashEvents.Count
+    Write-Log ("Applications: raw={0}; planned shutdown history={1}; eligible={2}." -f $rawCrashEvents.Count, $shutdownCount, $crashEvents.Count)
     $componentEvents = @($classified | Where-Object { $_.Category -eq 'SoftwareComponent' })
 
     $crashGroups = @(
@@ -3235,6 +3291,8 @@ $continue = Invoke-Step -Number 8 -Title 'Ошибки приложений за
         Add-Attention $msg
         $msg += ' Это события приложений, а не доказательство неисправности ОС или оборудования.'
         Set-CheckStatus -Key 'Applications' -Status 'ATTENTION' -Detail $msg
+    } elseif ($shutdownCount -gt 0 -and $componentEvents.Count -eq 0 -and $crashEvents.Count -eq 0) {
+        Set-CheckStatus -Key 'Applications' -Status 'INFO' -Detail ("ИСТОРИЯ · завершение работы Windows: {0}; первичные события сохранены." -f $shutdownCount)
     } elseif ($crashEvents.Count -gt 0 -and $componentEvents.Count -eq 0) {
         Set-CheckStatus -Key 'Applications' -Status 'INFO' -Detail ('Исторические события / известный шум / тестовые инструменты: '+$crashEvents.Count+'; исходные события сохранены, самостоятельный отказ Windows не доказан.')
     } elseif ($componentEvents.Count -gt 0) {

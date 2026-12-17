@@ -713,6 +713,38 @@ fn draw_diagnostic(ui: &mut Ui, o: Pos2, vm: &DashboardVm, ctl: &mut Controls<'_
             col,
         );
     }
+    if *ctl.mode == DiagnosticMode::Full {
+        let id = egui::Id::new("full.disk.selection");
+        let (mut yes, count) = ui.data(|d| d.get_temp::<(bool, usize)>(id).unwrap_or_default());
+        let ru = vm.lang == crate::i18n::Language::Ru;
+        let check = mrect(o, 152., 255., 197., 36.);
+        let select = mrect(o, 152., 319., 197., 27.);
+        ui.add_enabled_ui(vm.controls_enabled, |ui| {
+            let text = if ru {
+                "Тест производительности дисков"
+            } else {
+                "Disk performance benchmark"
+            };
+            let resp = ui.put(
+                check,
+                egui::Checkbox::new(&mut yes, egui::RichText::new(text).size(13.)),
+            );
+            let btn = ui.put(
+                select,
+                egui::Button::new(format!(
+                    "{} ({count})",
+                    if ru {
+                        "Выбрать диски…"
+                    } else {
+                        "Select disks…"
+                    }
+                )),
+            );
+            if resp.changed() || btn.clicked() {
+                ui.data_mut(|d| d.insert_temp(id.with("change"), (yes, btn.clicked() || yes)));
+            }
+        });
+    }
     // Custom deep checks: a compact column (one per row) at the right of
     // the narrowed card, so the card never grows and never overflows into
     // the CryptoPro card (they only exist in that mode).
@@ -1252,8 +1284,19 @@ fn draw_stages(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action>
                 col,
             );
         }
-        ui.interact(row_rect, ui.id().with(("stage_row", i)), Sense::hover())
-            .on_hover_text(&row.full_label);
+        let live = row.active && (11..=13).contains(&row.number);
+        if ui
+            .interact(
+                row_rect,
+                ui.id().with(("stage_row", i)),
+                if live { Sense::click() } else { Sense::hover() },
+            )
+            .on_hover_text(&row.full_label)
+            .clicked()
+            && live
+        {
+            actions.push(Action::ShowStageDetails(row.number - 1));
+        }
     }
     // "…" row: the stages outside the window, listed on hover.
     let top = l::STAGE_ROW_FIRST_Y + l::STAGE_VISIBLE_ROWS as f32 * l::STAGE_ROW_PITCH;
@@ -1905,6 +1948,11 @@ fn draw_start_at(
     };
     match vm.start {
         StartVm::Start { enabled } => {
+            #[cfg(feature = "development")]
+            if enabled {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("qa-start"), rect.center()));
+            }
             let button = super::satin::button(
                 ui,
                 rect,
@@ -1993,56 +2041,62 @@ fn draw_overall(ui: &mut Ui, o: Pos2, vm: &DashboardVm, actions: &mut Vec<Action
     let center = mpos(o, l::OVERALL_RING_CENTER[0], l::OVERALL_RING_CENTER[1]);
     let th = l::OVERALL_RING_ACTIVE_THICKNESS;
     let r_mid = l::OVERALL_RING_OUTER_DIAMETER / 2.0 - th / 2.0;
-    paint::ring_track(
-        &p,
-        center,
-        r_mid,
-        l::OVERALL_RING_TRACK_THICKNESS,
-        c::RING_TRACK,
-    );
-    let frac = ov.fraction.clamp(0.0, 1.0);
-    if frac > 0.0005 {
-        let a0 = l::OVERALL_RING_START_DEG;
-        let a1 = a0 + 360.0 * frac;
-        let tone = ov.tone;
-        let color_at = move |deg: f32| -> Color32 {
-            // Restrained ring: the 100% / status text carries the message.
-            let k = c::OVERALL_RING_INTENSITY;
-            match tone {
-                Tone::Success => paint::intensity(c::GREEN_SUCCESS, k),
-                Tone::Error => paint::intensity(c::RED_ERROR, k.max(0.8)),
-                // v1.1: a finished run with findings / gaps is amber.
-                Tone::Warning => paint::intensity(c::YELLOW_WARNING, k.max(0.8)),
-                _ => {
-                    let base = paint::conic(
-                        &[
-                            (0.0, c::RING_BLUE_START),
-                            (45.0, Color32::from_rgb(0x00, 0x7a, 0xff)),
-                            (90.0, Color32::from_rgb(0x00, 0xbe, 0xfd)),
-                            (180.0, c::RING_BLUE_PEAK),
-                            (360.0, c::RING_BLUE_PEAK),
-                        ],
-                        deg,
-                    );
-                    // The master darkens slightly towards the leading end.
-                    let tail = ((deg - (a1 - 18.0)) / 18.0).clamp(0.0, 1.0);
-                    paint::intensity(
-                        paint::lerp(base, Color32::from_rgb(0x00, 0x9c, 0xfc), tail),
-                        k,
-                    )
+    #[cfg(feature = "satin-soft")]
+    let caption = super::soft::ring(&p, center, r_mid, ov, vm.time);
+    #[cfg(not(feature = "satin-soft"))]
+    let caption = {
+        paint::ring_track(
+            &p,
+            center,
+            r_mid,
+            l::OVERALL_RING_TRACK_THICKNESS,
+            c::RING_TRACK,
+        );
+        let frac = ov.fraction.clamp(0.0, 1.0);
+        if frac > 0.0005 {
+            let a0 = l::OVERALL_RING_START_DEG;
+            let a1 = a0 + 360.0 * frac;
+            let tone = ov.tone;
+            let color_at = move |deg: f32| -> Color32 {
+                // Restrained ring: the 100% / status text carries the message.
+                let k = c::OVERALL_RING_INTENSITY;
+                match tone {
+                    Tone::Success => paint::intensity(c::GREEN_SUCCESS, k),
+                    Tone::Error => paint::intensity(c::RED_ERROR, k.max(0.8)),
+                    // v1.1: a finished run with findings / gaps is amber.
+                    Tone::Warning => paint::intensity(c::YELLOW_WARNING, k.max(0.8)),
+                    _ => {
+                        let base = paint::conic(
+                            &[
+                                (0.0, c::RING_BLUE_START),
+                                (45.0, Color32::from_rgb(0x00, 0x7a, 0xff)),
+                                (90.0, Color32::from_rgb(0x00, 0xbe, 0xfd)),
+                                (180.0, c::RING_BLUE_PEAK),
+                                (360.0, c::RING_BLUE_PEAK),
+                            ],
+                            deg,
+                        );
+                        // The master darkens slightly towards the leading end.
+                        let tail = ((deg - (a1 - 18.0)) / 18.0).clamp(0.0, 1.0);
+                        paint::intensity(
+                            paint::lerp(base, Color32::from_rgb(0x00, 0x9c, 0xfc), tail),
+                            k,
+                        )
+                    }
                 }
-            }
-        };
-        paint::arc_band(&p, center, r_mid, th, a0, a1, color_at);
-        // Round leading cap, flat start (as in the master).
-        p.circle_filled(paint::polar(center, r_mid, a1), th / 2.0, color_at(a1));
-    }
+            };
+            paint::arc_band(&p, center, r_mid, th, a0, a1, color_at);
+            // Round leading cap, flat start (as in the master).
+            p.circle_filled(paint::polar(center, r_mid, a1), th / 2.0, color_at(a1));
+        }
+        ov.percent_text.clone()
+    };
     paint::text(
         &p,
         center.x,
         my(o, l::OVERALL_PERCENT_BASELINE),
         Align::Center,
-        &ov.percent_text,
+        &caption,
         t::METRIC_LARGE,
         c::TEXT_HEADLINE,
     );
@@ -2715,11 +2769,11 @@ fn draw_ssd(
     let wc = mpos(o, l::WRITE_RING_CENTER[0], l::WRITE_RING_CENTER[1]);
     let free_note = selected_disk.and_then(|disk| {
         disk.free_bytes.map(|free| {
-            let gib = free as f64 / (1024_f64 * 1024. * 1024.);
+            let gib = free as f64 / 1e9;
             if vm.lang == i18n::Language::Ru {
-                format!("Том {} · свободно {:.1} ГиБ", disk.drive_letter, gib).replace('.', ",")
+                format!("Том {} · свободно {:.1} GB", disk.drive_letter, gib).replace('.', ",")
             } else {
-                format!("Volume {} · {:.1} GiB free", disk.drive_letter, gib)
+                format!("Volume {} · {:.1} GB free", disk.drive_letter, gib)
             }
         })
     });

@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod external;
+mod intelli;
 mod inventory;
 mod live;
 mod panel;
@@ -46,6 +48,8 @@ pub(super) struct Disk {
     direct: bool,
     size: u64,
     health_state: String,
+    #[serde(default)]
+    firmware: String,
     #[serde(skip_serializing)]
     serial: String,
 }
@@ -323,6 +327,8 @@ struct Health {
     nvme_critical_c: Option<f64>,
     #[serde(default)]
     nvme_written_units: Option<String>,
+    #[serde(default)]
+    counters: BTreeMap<String, String>,
     errors: BTreeMap<String, String>,
     warnings: Vec<String>,
     critical: bool,
@@ -342,6 +348,28 @@ fn nvme_reading(h: &nvme_health::NvmeHealth) -> Health {
         ..Health::default()
     };
     if let Some(s) = &h.smart {
+        for (k, v) in [
+            ("Data units read", s.data_units_read),
+            ("Data units written", s.data_units_written),
+            ("Host reads", s.host_read_commands),
+            ("Host writes", s.host_write_commands),
+            ("Busy · min", s.controller_busy_time_minutes),
+            ("Warning · min", s.warning_temperature_time_minutes as u128),
+            (
+                "Critical · min",
+                s.critical_temperature_time_minutes as u128,
+            ),
+        ] {
+            r.counters.insert(k.into(), v.to_string());
+        }
+        for (i, t) in s.temperature_sensors_k.iter().enumerate() {
+            if let Some(k) = t.filter(|k| *k > 0) {
+                r.counters.insert(
+                    format!("Sensor {} · °C", i + 1),
+                    format!("{:.1}", k as f64 - 273.15),
+                );
+            }
+        }
         r.nvme_temperature_k =
             (s.composite_temperature_k != 0).then_some(s.composite_temperature_k);
         r.nvme_critical_c = h.temp_critical_c;
@@ -385,12 +413,23 @@ fn nvme_reading(h: &nvme_health::NvmeHealth) -> Health {
     r
 }
 
-fn ata_reading(at: &str, s: &ata_smart::AtaSmart) -> Health {
+fn ata_reading(at: &str, s: &ata_smart::AtaSmart, model: &str) -> Health {
     let thresholds = s.threshold_exceeded();
     let mut r = Health {
         at: at.into(),
-        source: "ATA SMART / SMART_READ_DATA".into(),
-        status: if s.detail.ends_with("(code 5)") {
+        source: if s.detail.contains("StoragePredictFailure=") {
+            "ATA SMART / IOCTL_STORAGE_PREDICT_FAILURE"
+        } else {
+            "ATA SMART / SMART_READ_DATA"
+        }
+        .into(),
+        status: if s.detail.contains("StoragePredictFailure=1") {
+            "ATTENTION".into()
+        } else if !s.attributes.is_empty() && s.attributes.iter().all(|a| a.threshold.is_none()) {
+            "PARTIAL".into()
+        } else if s.detail.ends_with("(code 5)")
+            || (s.attributes.is_empty() && s.detail.contains("error 5;"))
+        {
             "ACCESS_DENIED".into()
         } else {
             s.state.code().into()
@@ -398,9 +437,14 @@ fn ata_reading(at: &str, s: &ata_smart::AtaSmart) -> Health {
         detail: Some(s.detail.clone()).filter(|v| !v.is_empty()),
         temperature_c: s.temperature_c().map(f64::from),
         hours: s.power_on_hours().map(|n| n.to_string()),
+        power_cycles: s.count(12).map(|v| v.to_string()),
         vendor_wear: s.wear_indicator(),
+        written_bytes: ata_smart::host_writes(
+            model,
+            s.attributes.iter().find(|a| a.id == 241).map(|a| a.raw),
+        ),
         ata_attributes: s.attributes.clone(),
-        critical: !thresholds.is_empty(),
+        critical: !thresholds.is_empty() || s.detail.contains("StoragePredictFailure=1"),
         ..Health::default()
     };
     for (id, name) in [
@@ -439,24 +483,56 @@ fn unavailable_health(detail: &str) -> Health {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn benchmark_health(
+    disk: &crate::storage_topology::PhysicalDiskInfo,
+) -> Option<(bool, Option<f64>)> {
+    let health = if disk.bus_type.eq_ignore_ascii_case("nvme") {
+        let h = nvme_health::collect(
+            &nvme_health::windows_source::WindowsNvmeReader,
+            disk,
+            &now(),
+        );
+        if h.smart.is_none() {
+            return None;
+        }
+        nvme_reading(&h)
+    } else {
+        let h = ata_smart::read(disk.index);
+        if h.attributes.is_empty() {
+            return None;
+        }
+        ata_reading(&now(), &h, &disk.model)
+    };
+    Some((
+        !health.critical && health.temperature_c.is_none_or(|v| v < 70.),
+        health.temperature_c,
+    ))
+}
+
+#[cfg(windows)]
+fn same_device(disk: &Disk) -> bool {
+    use crate::storage_topology::{TopologySource, windows_source::WindowsTopologySource};
+    let devices = WindowsTopologySource.physical_disks();
+    disk.fingerprint().is_some()
+        && devices
+            .iter()
+            .filter(|d| d.serial.trim().eq_ignore_ascii_case(disk.serial.trim()))
+            .count()
+            == 1
+        && devices.iter().any(|dev| disk.matches_native_device(dev))
+}
+
+#[cfg(not(windows))]
+fn same_device(_: &Disk) -> bool {
+    false
+}
+
 fn read_health(disk: &Disk) -> Health {
     #[cfg(windows)]
     {
-        use crate::storage_topology::{TopologySource, windows_source::WindowsTopologySource};
         let target = disk.physical();
-        let same_disk = || {
-            // Windows Storage and IOCTL can use different names for the
-            // same product. Byte length can be unavailable without elevation.
-            let devices = WindowsTopologySource.physical_disks();
-            let matching_serial = devices.iter().filter(|d| {
-                d.serial.trim().eq_ignore_ascii_case(target.serial.trim())
-                    && d.bus_type.eq_ignore_ascii_case(&target.bus_type)
-            });
-            matching_serial.count() == 1
-                && devices
-                    .iter()
-                    .any(|device| disk.matches_native_device(device))
-        };
+        let same_disk = || same_device(disk);
         if disk.can_read_smart() && same_disk() {
             let at = now();
             let health = if disk.bus == "NVMe" {
@@ -470,7 +546,7 @@ fn read_health(disk: &Disk) -> Health {
                         .remove(&target.index);
                 nvme_reading(&nvme)
             } else {
-                ata_reading(&at, &ata_smart::read(disk.index))
+                ata_reading(&at, &ata_smart::read(disk.index), &disk.model)
             };
             return if same_disk() {
                 health
@@ -790,6 +866,7 @@ struct InventoryUpdate {
 
 #[derive(Default)]
 pub(super) struct Window {
+    intel: intelli::Center,
     pub open: bool,
     home: PathBuf,
     snapshot: Option<Snapshot>,
@@ -842,7 +919,7 @@ impl Window {
         self.inventory_error = None;
         if reset_health {
             self.force_health = true;
-            self.health.clear();
+            self.intel.previous.extend(std::mem::take(&mut self.health));
         }
         let (tx, rx) = mpsc::channel();
         self.inventory_rx = Some(rx);
@@ -898,6 +975,7 @@ impl Window {
             return;
         }
         self.select.choose_disk(disk);
+        self.intel.selected = None;
         self.monitor.clear_target();
         if let Some(s) = &self.snapshot
             && let Some(v) = s.volumes.iter().find(|v| {
@@ -915,6 +993,52 @@ impl Window {
 
     pub fn inventory_revision(&self) -> u64 {
         self.inventory_revision
+    }
+
+    pub fn test_targets(&self) -> Vec<(u32, String, bool)> {
+        let Some(s) = &self.snapshot else {
+            return Vec::new();
+        };
+        s.disks
+            .iter()
+            .map(|d| {
+                let letters = s
+                    .volumes
+                    .iter()
+                    .filter(|v| v.disk_index == Some(d.index) && inventory::valid_letter(&v.letter))
+                    .map(|v| format!("{}:", v.letter))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let sample = d.key.as_ref().and_then(|id| self.health.get(id));
+                let smart = sample
+                    .map(|h| {
+                        format!(
+                            " · SMART {}{}",
+                            h.status,
+                            h.temperature_c
+                                .map(|c| format!(" · {c:.0} °C"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_default();
+                let eligible = matches!(d.health_state.as_str(), "Healthy" | "Unknown" | "")
+                    && !sample
+                        .is_some_and(|h| h.critical || h.temperature_c.is_some_and(|v| v >= 70.));
+                (
+                    d.index,
+                    format!(
+                        "#{}  {} · {} · {:.1} GB · {} · {}{smart}",
+                        d.index,
+                        d.model,
+                        d.bus,
+                        d.size as f64 / 1e9,
+                        letters,
+                        d.health_state
+                    ),
+                    d.can_read_smart() && d.media == Media::Ssd && eligible,
+                )
+            })
+            .collect()
     }
 
     pub fn benchmark_candidates(&self) -> Option<Vec<crate::storage_topology::DiskCandidate>> {
@@ -1039,13 +1163,17 @@ impl Window {
             && let Some(key) = d.key.clone()
         {
             if !self.health.contains_key(&key) {
-                self.remember_health(key, ata_reading(at, smart));
+                self.remember_health(key, ata_reading(at, smart, model));
             }
         }
     }
 
     pub fn refresh_health(&mut self) {
-        if self.health_rx.is_some() || self.inventory_rx.is_some() || self.running() {
+        if self.intel.job.is_some()
+            || self.health_rx.is_some()
+            || self.inventory_rx.is_some()
+            || self.running()
+        {
             return;
         }
         let Some(disk) = self
@@ -1077,6 +1205,9 @@ impl Window {
     }
 
     fn remember_health(&mut self, key: String, value: Health) {
+        if value.usable() {
+            self.intel.previous.insert(key.clone(), value.clone());
+        }
         let started = Instant::now();
         if let Err(error) = self.samples.add(&self.home, &key, &value) {
             self.notice = Some(format!("SMART_HISTORY: {error}"));
@@ -1141,7 +1272,13 @@ impl Window {
             match rx.try_recv() {
                 Ok((key, value)) => {
                     self.health_rx = None;
-                    self.remember_health(key, value);
+                    if self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.disks.iter().any(|d| d.key.as_ref() == Some(&key)))
+                    {
+                        self.remember_health(key, value);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.health_rx = None,
                 Err(mpsc::TryRecvError::Empty) => {}
